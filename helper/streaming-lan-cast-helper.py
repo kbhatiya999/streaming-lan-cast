@@ -5828,1065 +5828,6 @@ def _make_dir_server(root, tv=""):
     return _DirHandler
 
 
-def run_cast(args):
-    """Cast an HLS stream (live or VOD) to the branded receiver. The helper runs an authenticating HLS
-    reverse-proxy (make_hls_proxy: injects the sniffed headers/token + CORS, rewrites playlist URLs
-    to stay proxied); the receiver's native player handles playback: adaptive sync, gap-jumping,
-    fragment/playlist retries and discontinuity handling. Sources that aren't a direct playlist
-    (Twitch, etc.) are resolved to their HLS with streamlink first. A finite VOD is cast seekable."""
-    import pychromecast
-    from pychromecast.controllers import BaseController
-
-    if not args.managed:
-        kill_previous_proxy()
-    _arm_pidfile_cleanup()
-    ip = lan_ip(args.tv)
-    hdrs = [h for h in os.environ.get("SLC_HEADERS", "").split("\n") if h]
-    hdrs += list(args.add_header or [])
-    hdr_map = {}
-    for h in hdrs:
-        if "=" in h:
-            k, v = h.split("=", 1)
-            hdr_map[k] = v
-
-    source_url = args.media_url or args.url
-    if not source_url:
-        log("cast: no source URL to proxy")
-        _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
-
-    # Sites like Twitch/Kick/YouTube aren't a fetchable .m3u8: their stream URL is resolved fresh from
-    # the page each time (a sniffed Twitch playlist URL expires quickly). Resolve those with streamlink
-    # (Twitch gives its low-latency HLS); a direct .m3u8 is proxied directly. If a listed site can't be
-    # resolved, fall back to proxying the given URL.
-    _page = args.url or ""
-    _low_latency = False
-    _win_url, _win_open = "", False   # a window over a recording, opened only by the HLS path below
-    _relink = None      # resolves the page again when the source refuses the url being served
-    _yt_dir = None      # temp dir + ffmpeg proc, set when a YouTube VOD is remuxed locally
-    _yt_ff = None
-    _yt_dl = None       # parallel yt-dlp download of the complete file (full-seek hand-off)
-    _tc_dur = None      # source duration (s) when transcoding: declare the full timeline for instant seek
-    _tc_state = None    # transcode server state (current encoder proc + seek-restart epochs)
-    _yt_fname = "full.mp4"   # the downloaded file's name in the serve dir (extension per container)
-    _yt_dash = None     # (mpd, upstreams, ua) when YouTube is served as on-demand DASH
-    _yt_refresh = None  # gets new DASH source URLs when the source refuses the current ones
-    if ("youtube.com" in _page) or ("youtu.be" in _page):
-        # A YouTube VOD is served as on-demand DASH: the receiver gets the complete timeline at once
-        # (total duration + free seek from the first second) and every fragment is range-fetched from
-        # the source on demand, so nothing is remuxed or downloaded ahead and the best rendition the
-        # TV can decode (4K included) plays as-is. SLC_YT_REMUX=1 forces the H.264 remux path
-        # instead; a failed index probe falls back to it on its own. A live YouTube stays on
-        # streamlink below (it gives the 1080p HLS ladder).
-        _qsel = getattr(args, "quality", "best") or "best"
-        _im = re.match(r"itag:(\w+)$", _qsel)
-        _qm = re.match(r"(\d+)p", _qsel)
-        _maxh = int(_qm.group(1)) if _qm else int(os.environ.get("SLC_YT_MAXH", "2160") or 2160)
-        yt = None
-        if not os.environ.get("SLC_YT_REMUX"):
-            yt = _resolve_youtube(_page, itag=_im.group(1), codecs="any") if _im else None
-            if not (yt and yt.get("kind") in ("vod", "live")):
-                yt = _resolve_youtube(_page, _maxh, codecs="any")
-            if yt and yt.get("kind") == "vod" and float(yt.get("duration") or 0) > 0:
-                _ar = _probe_dash_ranges(yt["audio"], yt["ua"])
-                _vlist, _ups = [], {"/audio.mp4": yt["audio"]}
-                _fids = {"/audio.mp4": yt["a"].get("format_id")}
-                for _vf in (yt["v"], yt.get("v_avc")):
-                    if not _vf:
-                        continue
-                    _vr = _probe_dash_ranges(_vf["url"], yt["ua"])
-                    if _vr:
-                        _vf["_ranges"] = _vr
-                        _ups[f"/video{len(_vlist)}.mp4"] = _vf["url"]
-                        _fids[f"/video{len(_vlist)}.mp4"] = _vf.get("format_id")
-                        _vlist.append(_vf)
-                if _vlist and _ar:
-                    yt["a"]["_ranges"] = _ar
-                    _yt_dash = (_build_mpd(yt["duration"], _vlist, yt["a"]), _ups, yt["ua"])
-                    _yt_refresh = _dash_url_refresher(
-                        _page, {k: v for k, v in _fids.items() if v}, _ups)
-                    _hs = "+".join(f"{int(_vf.get('height') or 0)}p" for _vf in _vlist)
-                    log(f"cast: youtube VOD -> on-demand DASH ({_hs}, full timeline)")
-                else:
-                    log("cast: DASH index probe failed; using the local remux instead")
-        if _yt_dash is None and (yt is None or yt.get("kind") == "vod"):
-            yt = _resolve_youtube(_page, itag=_im.group(1)) if _im else None   # H.264 pair for the remux
-            if not (yt and yt.get("kind") == "vod"):
-                yt = _resolve_youtube(_page, _maxh)
-        if _yt_dash is None and yt and yt.get("kind") == "vod":
-            _yt_dir = tempfile.mkdtemp(prefix="slc-yt-")
-            _yt_ff = _start_youtube_remux(yt, _yt_dir)
-            if _yt_ff:
-                log(f"cast: youtube VOD -> yt-dlp + ffmpeg HLS remux ({yt.get('height')}p)")
-                # In parallel, download the COMPLETE file with yt-dlp: its chunked fetches run at line
-                # rate, while the streamed remux above is throttled by the host to ~playback speed. Once
-                # the file lands, the cast is reloaded onto it (a local .mp4 served with byte ranges), so
-                # the receiver gets the total duration and free seeking well before the remux would end.
-                _ytcmd = _ytdlp_cmd()
-                _dlf = yt.get("fmt")
-                if _ytcmd and _dlf:
-                    try:
-                        _dlcmd = _ytcmd + ["-f", _dlf, "--no-playlist",
-                                           "--merge-output-format", "mp4",
-                                           "-o", os.path.join(_yt_dir, _yt_fname)]
-                        _ffb = _ffmpeg_bin()
-                        if _ffb:
-                            _dlcmd += ["--ffmpeg-location", _ffb]
-                        _dllog = open(os.path.join(_yt_dir, "yt-dlp.log"), "w")
-                        _yt_dl = subprocess.Popen(_dlcmd + ["--", _page], stdin=subprocess.DEVNULL,
-                                                  stdout=_dllog, stderr=subprocess.STDOUT,
-                                                  creationflags=NO_WINDOW, preexec_fn=_PDEATHSIG)
-                        _dllog.close()
-                        log(f"cast: downloading the full video in parallel "
-                            f"({yt.get('height')}p file; free seek once it lands)")
-                    except Exception as e:
-                        _yt_dl = None
-                        log(f"cast: parallel download not started: {type(e).__name__}")
-            else:
-                shutil.rmtree(_yt_dir, ignore_errors=True)
-                _yt_dir = None
-                log("cast: ffmpeg not found; falling back to streamlink (360p)")
-    if _yt_dash is None and _yt_dir is None and any(
-            site in _page for site in ("twitch.tv", "kick.com", "youtube.com", "youtu.be")):
-        resolved = _resolve_hls_url(_page, getattr(args, "quality", None), hdr_map)
-        if not resolved:
-            # The site answers slowly or not at all now and then; one more ask a moment later
-            # usually gets the stream that is there.
-            time.sleep(2.0)
-            resolved = _resolve_hls_url(_page, getattr(args, "quality", None), hdr_map)
-        if resolved:
-            log(f"cast: streamlink resolved {_page.split('//')[-1][:34]} -> HLS (native player)")
-            source_url = resolved
-            _low_latency = True   # these sources are stable enough to ride closer to the live edge
-            _relink = lambda: _resolve_hls_url(_page, getattr(args, "quality", None), hdr_map)
-        else:
-            # A broadcast that has ended leaves nothing to resolve. Record that this cast has no live
-            # edge behind it, whatever it ends up playing, so nothing offers a way back to one.
-            try:
-                open(PROXY_NOLIVE_FILE, "w").close()
-            except OSError:
-                pass
-            if getattr(args, "dvr_media", "") and getattr(args, "dvr_start", -1) < 0:
-                # The recording of it is right here, so open that from its beginning rather than
-                # proxying a page url that serves no media. A named starting point is kept as asked.
-                args.dvr_start = 0.0
-                log(f"cast: no live stream at {_page[:44]}; opening its recording instead")
-            else:
-                # The page itself serves no media, so a cast of it can only fail on the television.
-                # Report the failure to the popup instead, where it reads as the source being down.
-                log(f"cast: could not resolve {_page[:48]} via streamlink; nothing to cast")
-                try:
-                    with open(PROXY_ERR_FILE, "w", encoding="utf-8") as _ef:
-                        json.dump({"code": 503, "ts": time.time()}, _ef)
-                except Exception:
-                    pass
-                _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
-
-    # A sniffed HLS master + a resolution picked in the menu -> serve just that variant (no adaptive).
-    # Skip this when the control server already resolved the exact media to cast (--src-kind): re-resolving
-    # would refetch the source and walk sibling-master guesses again, delaying the cast for no gain.
-    _vq = getattr(args, "quality", "best") or "best"
-    if _yt_dir is None and args.media_url and re.match(r"\d+p", _vq) and not getattr(args, "src_kind", ""):
-        for v in _hls_variants(source_url, hdr_map):
-            if v["quality"] == _vq:
-                source_url = v["url"]; log(f"cast: sniffed HLS -> variant {_vq}"); break
-
-    # A direct progressive MP4 whose moov sits after mdat never starts on a Cast device (the native
-    # player waits forever for the index). Remux it to a growing, immediately-playable HLS (seekable
-    # once it ends), reusing the same local-VOD serve path as a YouTube VOD (the elif branch below).
-    # Fast-start and fragmented files, and all HLS sources, keep the direct reverse-proxy. The
-    # classification is stashed so the else branch below doesn't re-probe (and re-spend) the source URL.
-    _src_cls = None
-    if _yt_dash is None and _yt_dir is None:
-        if getattr(args, "src_kind", ""):
-            _src_cls = (args.src_kind, args.src_vod, "mp4", args.src_ll)
-        else:
-            _src_cls = _classify_source(source_url, hdr_map)
-        if (_src_cls[0] == "file" and _src_cls[2] in ("mp4", "m4v", "mov")
-                and _mp4_moov_at_end(source_url, hdr_map)):
-            _rf = tempfile.mkdtemp(prefix="slc-ff-")
-            _ff = _start_file_remux(source_url, hdr_map, _rf)
-            if _ff:
-                _yt_dir, _yt_ff = _rf, _ff
-                log("cast: direct MP4 is not fast-start (moov at end) -> ffmpeg HLS remux")
-            else:
-                shutil.rmtree(_rf, ignore_errors=True)
-                log("cast: MP4 not fast-start but ffmpeg is unavailable; casting as-is (may not start)")
-        elif _src_cls[0] == "hls" and not os.environ.get("SLC_ALLOW_AV1"):
-            # A Cast target that can't decode the source codec (AV1 on most TVs) fails the LOAD with a
-            # decode error, not a proxy/manifest problem. Transcode an AV1 source to H.264 on the fly so
-            # it plays; H.264 and unknown codecs keep the direct reverse-proxy (no needless transcode).
-            # SLC_ALLOW_AV1=1 opts out for a TV that does decode AV1.
-            if _hls_video_codec(source_url, hdr_map) == "av1":
-                _rf = tempfile.mkdtemp(prefix="slc-tc-")
-                _tc = _start_transcode_h264(source_url, hdr_map, _rf)
-                if _tc:
-                    _yt_dir, _yt_ff = _rf, _tc[0]
-                    _d = _hls_duration(source_url, hdr_map)
-                    if _d > 0:
-                        _tc_dur = _d      # known duration -> full VOD playlist (instant seek); else event+reload
-                    log("cast: source is AV1 (this TV can't decode it) -> transcoding to H.264"
-                        + (f" ({int(_d)}s VOD, instant seek)" if _d > 0 else ""))
-                else:
-                    _tc = None
-                    shutil.rmtree(_rf, ignore_errors=True)
-                    log("cast: AV1 source but ffmpeg is unavailable; casting as-is (may not play)")
-
-    _ct_load = "application/x-mpegurl"
-    if _tc_dur is not None:
-        # AV1 transcode with a known duration: serve a static DASH MPD (full timeline up front =
-        # instant duration + seek bar) over long-polled segments, audio and video as separate
-        # representations so A/V sync holds. Pre-buffer a lead of BOTH before LOAD so playback starts
-        # behind the audio frontier (the source interleaves audio late); a far seek relaunches the
-        # encoder at the target (epoch subdirs, re-timed while serving).
-        _tc_state = {"proc": _yt_ff}
-        httpd = ThreadingHTTPServer((ip, args.port),
-                                    _make_transcode_server(_yt_dir, _tc_dur, source_url, hdr_map,
-                                                           tv=args.tv, state=_tc_state))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        _is_vod, _stream_type = True, "BUFFERED"
-        _ct_load = "application/dash+xml"
-        hls_url = f"http://{ip}:{args.port}/manifest.mpd?vod=1&tc=1"
-        _lead = min(8, max(0, int(_tc_dur // 4) - 1))   # audio+video segment index to pre-buffer to
-        for _ in range(160):     # up to ~80s for the encoder to build an audio+video lead
-            _av = (os.path.exists(os.path.join(_yt_dir, f"seg_v_{_lead:05d}.m4s"))
-                   and os.path.exists(os.path.join(_yt_dir, f"seg_a_{_lead:05d}.m4s")))
-            if _av or _yt_ff.poll() is not None:
-                break
-            time.sleep(0.5)
-        if not os.path.exists(os.path.join(_yt_dir, "seg_v_00000.m4s")):
-            log("cast: transcode produced no output (ffmpeg failed); aborting")
-            try:
-                _yt_ff.terminate()
-            except Exception:
-                pass
-            shutil.rmtree(_yt_dir, ignore_errors=True)
-            httpd.shutdown(); _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
-        log(f"transcode DASH at {hls_url} -> cast (VOD, instant seek) to {args.cast_name or args.tv}")
-    elif _yt_dash is not None:
-        httpd = ThreadingHTTPServer((ip, args.port), _make_dash_server(*_yt_dash, tv=args.tv,
-                                                                       refresh=_yt_refresh))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        _is_vod, _stream_type = True, "BUFFERED"
-        _ct_load = "application/dash+xml"
-        hls_url = f"http://{ip}:{args.port}/manifest.mpd?vod=1"
-        log(f"youtube DASH at {hls_url} -> cast (VOD, instant full seek) to {args.cast_name or args.tv}")
-    elif _yt_dir is not None:
-        # Local ffmpeg HLS remux (a YouTube VOD, or a non-fast-start direct file): serve the growing
-        # output dir; wait for the first segment before LOAD.
-        httpd = ThreadingHTTPServer((ip, args.port), _make_dir_server(_yt_dir, tv=args.tv))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        # Cast the remux as a seekable BUFFERED VOD (?vod=1 tells the receiver to use BUFFERED and
-        # drop the live delay). The playlist grows while ffmpeg writes; the cast gains its full seek
-        # range from the parallel-download hand-off in the steady loop (or from ffmpeg's own
-        # #EXT-X-ENDLIST when the remux finishes first).
-        _is_vod, _stream_type = True, "BUFFERED"
-        hls_url = f"http://{ip}:{args.port}/index.m3u8?vod=1"
-        _ready = False
-        for _ in range(60):     # up to ~30s for ffmpeg to lay down the init + first segment
-            if os.path.exists(os.path.join(_yt_dir, "index.m3u8")) and \
-               any(fn.startswith("seg") for fn in os.listdir(_yt_dir)):
-                _ready = True
-                break
-            if _yt_ff.poll() is not None:     # ffmpeg exited before producing a segment
-                break
-            time.sleep(0.5)
-        if not _ready:
-            log("cast: remux produced no output (ffmpeg failed); aborting cast")
-            try:
-                _yt_ff.terminate()
-            except Exception:
-                pass
-            shutil.rmtree(_yt_dir, ignore_errors=True)
-            httpd.shutdown(); _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
-        log(f"ffmpeg HLS remux at {hls_url} -> cast (VOD/seekable) to {args.cast_name or args.tv}")
-    else:
-        # Classify the source once: a direct media file (mp4/webm) is served with byte-range seeking; an
-        # HLS playlist keeps the reverse-proxy path. A finite VOD (a file, or an HLS with #EXT-X-ENDLIST)
-        # is cast as a seekable BUFFERED stream; a live source stays LIVE. ?vod=1 / ?ll=1 carry that to
-        # the receiver (ll=1 also rides closer to the live edge). The proxy ignores the query.
-        # The control server passes its own classification (--src-kind) for a sniffed HLS source, so reuse
-        # it instead of refetching the source to re-probe (faster start; and it doesn't spend a single-use
-        # token). Fall back to probing here for the single-URL path that carried no classification.
-        if _src_cls is not None:
-            _kind, _is_vod, _container, _ll = _src_cls
-        elif getattr(args, "src_kind", ""):
-            _kind, _is_vod, _container, _ll = args.src_kind, args.src_vod, "mp4", args.src_ll
-        else:
-            _kind, _is_vod, _container, _ll = _classify_source(source_url, hdr_map)
-        if _ll and not _is_vod:
-            _low_latency = True   # LL-HLS live: ride near the edge with a shallow buffer so it can start
-        # A live stream asked to open behind its edge is replayed from there, when its own segments are
-        # numbered and the numbers still answer. Settled here, before the cast url is built and before
-        # anything is loaded, so a source that cannot do it simply casts its live edge as it always has
-        # and nothing downstream is left describing a replay that is not happening.
-        _replay_anchor = None
-        _back = getattr(args, "dvr_back", 0) or 0
-        if (_back > 0 or (getattr(args, "dvr_window", 0) or 0) > 0) and _kind == "hls" and not _is_vod:
-            _pl = _fetch_playlist(source_url, hdr_map)
-            if _pl:
-                # Anchored at least a minute back even when the cast opens at the edge: the anchor
-                # has to be a segment the source answers for behind the edge.
-                _replay_anchor = _dvr_anchor(_pl, source_url, max(_back, 60.0),
-                                             lambda u: _seg_answers(u, hdr_map))
-            if _replay_anchor:
-                _is_vod = True     # it offers a window to move through, not only an edge
-                # The window the source itself publishes, which is what the page can move through and
-                # therefore all this should offer. Given by the page when it knows; otherwise half a
-                # day, which is the order these broadcasts keep.
-                _win = getattr(args, "dvr_window", 0.0) or 43200.0
-                _REPLAY.update(window=_win, live=_replay_anchor["live"], at=0.0, text="")
-                _span = max(1, int(round(_win / _replay_anchor["dur"])))
-                _first = max(1, _replay_anchor["live"] - _span + 1)
-                if _back > 60:
-                    # Where in that window the viewer asked to be.
-                    args.start_at = max(0.0, (_replay_anchor["seq"] - _first) * _replay_anchor["dur"])
-                    log(f"cast: window {_win / 3600:.1f}h, opening {_back / 3600:.1f}h behind its edge")
-                    _got = int((_replay_anchor["live"] - _replay_anchor["seq"]) * _replay_anchor["dur"])
-                    log(f"cast: replaying this live stream from {_got}s behind its edge, segment "
-                        f"{_replay_anchor['seq']}"
-                        + (f" ({int(_back)}s was asked for; it keeps no more)"
-                           if _replay_anchor["seq"] > _replay_anchor["want"] else ""))
-                else:
-                    # A page at the edge opens the window at its edge, where a live load starts.
-                    args.start_at = -1.0
-                    log(f"cast: window {_win / 3600:.1f}h, opening at its edge")
-            else:
-                log("cast: this live source cannot be replayed from behind its edge; casting the edge")
-        try:
-            _fbs = json.loads(args.fallback_media) if args.fallback_media else []
-        except Exception:
-            _fbs = []
-        try:
-            _dvrs = json.loads(args.dvr_media) if args.dvr_media else []
-        except Exception:
-            _dvrs = []
-        # A Kick broadcast keeps a recording that grows while it runs. Served open, it is one window
-        # from the start of the broadcast to the recording's edge, which trails the live edge by up to
-        # half a minute, and the points asked for are seeks within it rather than loads. A cast asked
-        # to open at a point starts in the window; a cast of the edge keeps the low-latency live and
-        # moves into the window the first time a point is asked for.
-        _win_url, _win_open = "", False
-        # Unless the cast was asked to let other devices on the network control it, the receiver
-        # takes media commands from this sender alone; the load's url says so.
-        _guard_q = "" if getattr(args, "others", False) else "&guard=1"
-        if "kick.com" in _page and _kind == "hls" and not _is_vod and not _replay_anchor:
-            _qsel = "" if args.quality == "best" else (args.quality or "")
-            _rec = ""
-            if _dvrs:
-                _rec = _recording_among(_dvrs, lambda u: _fetch_playlist(u, hdr_map), _qsel) or ""
-            if not _rec:
-                _rec = _kick_recording(_page, _qsel)
-            if _rec:
-                # The window is stitched to the live edge: the recording as it stands when the cast
-                # starts, then every live segment from there on, kept by the proxy for as long as
-                # the cast runs, so the edge keeps the low-latency live and everything behind it can
-                # be moved through. SLC_KICK_STITCH=0 serves the recording alone, whose edge trails
-                # the live one by up to half a minute.
-                _stitch = os.environ.get("SLC_KICK_STITCH", "1") != "0"
-                _REPLAY.update(rec=_rec, rec_text="", rec_at=0.0, rec_dur=0.0, stitch=_stitch,
-                               base=None, tail=None, tail_seq=-1)
-                _win_url = f"http://{ip}:{args.port}/window.m3u8?rp=1" + ("&ll=1&ts=1" if _stitch else "") + _guard_q
-                _win_open = True
-                _is_vod = True
-                if getattr(args, "dvr_start", -1) >= 0:
-                    args.start_at = max(0.0, float(args.dvr_start))
-                    args.dvr_start = -1.0
-                    log(f"cast: opening the window over the recording at t={int(args.start_at)}s")
-                else:
-                    args.start_at = -1.0
-                    log("cast: opening the window over the recording at its live edge"
-                        if _stitch else "cast: opening the window over the recording at the recording's edge")
-        httpd = ThreadingHTTPServer((ip, args.port),
-                                    make_hls_proxy(source_url, hdr_map, tv=args.tv, media_kind=_kind,
-                                                   dvr_anchor=_replay_anchor,
-                                                   quality="" if args.quality == "best" else args.quality,
-                                                   fallbacks=_fbs, dvr_urls=_dvrs, relink=_relink))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        # A replayed window is loaded as live: the player keeps refetching it, and the cast framework
-        # holds a moving seekable range for it and draws its live bar from that.
-        _stream_type = "LIVE" if (_replay_anchor or _win_open or not _is_vod) else "BUFFERED"
-        # A cast with its own timeline can be moved through, whether that timeline comes from a
-        # finished video or from a live stream being replayed from behind its edge. The popup offers
-        # the points to move to; this is how it learns there are any.
-        if _is_vod:
-            # Which timeline it is, not only that there is one. A recorded video shares its clock with
-            # the page's own player, so a point on one is a point on the other. A live stream being
-            # replayed starts its at the anchor, which is its own count: the page's position names a
-            # moment that does not exist there.
-            try:
-                with open(PROXY_SEEK_FILE, "w", encoding="utf-8") as _sf:
-                    _sf.write("replay" if (_replay_anchor or _win_open) else "vod")
-            except OSError:
-                pass
-        _marks = []
-        if _low_latency and _kind != "file" and not _replay_anchor and (not _win_open or _REPLAY["stitch"]):
-            _marks.append("ll=1")
-        if _replay_anchor or _win_open:
-            _marks.append("rp=1")    # a replayed window: live and a whole window deep, moved by distance
-        elif _is_vod:
-            _marks.append("vod=1")
-        if _win_open and _REPLAY["stitch"]:
-            _marks.append("ts=1")    # its segments are MPEG-TS, so the receiver need not read one to tell
-        if _guard_q:
-            _marks.append("guard=1") # the receiver takes media commands from this sender alone
-        _path = ("/window.m3u8" if _win_open
-                 else (f"/live.{_container}" if _kind in ("file", "dash") else "/live.m3u8"))
-        hls_url = f"http://{ip}:{args.port}{_path}" + ("?" + "&".join(_marks) if _marks else "")
-        log(f"{_kind} proxy at {hls_url} -> cast ({'VOD/seekable' if _is_vod else 'live'}) to {args.cast_name or args.tv}")
-
-    if not _tcp_open(args.tv, args.cast_port):
-        log(f"cast: {args.tv}:{args.cast_port} not reachable. Is the TV on (not in standby)?")
-        if httpd:
-            httpd.shutdown()
-        _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
-    try:
-        cc = _cast_connect(args.tv, args.cast_port, args.cast_uuid, args.cast_model, args.cast_name)
-    except Exception as e:
-        log(f"cast connect failed: {type(e).__name__}: {str(e)[:80]}")
-        if httpd:
-            httpd.shutdown()
-        _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
-    if not getattr(args, "no_awake", False):
-        _held = _keep_awake(f"Casting to {args.cast_name or args.tv}")
-        log(f"cast: keeping the computer awake ({_held})" if _held
-            else "cast: could not ask the system to stay awake; it may sleep during the cast")
-
-    class _SlcChannel(BaseController):
-        """Private receiver channel: sends play/stop, receives {type:'status'} pushes."""
-        def __init__(self):
-            super().__init__("urn:x-cast:slc")
-            self.last = {}
-            self.last_at = 0.0
-
-        def receive_message(self, _message, data):
-            if isinstance(data, dict) and data.get("type") == "status":
-                self.last = data
-                self.last_at = time.time()
-                return True
-            if isinstance(data, dict) and data.get("type") == "tjump":
-                # receiver-detected backward playhead jump (its media element watches itself at
-                # ~250ms, so this catches what the 2s status samples slide past)
-                log(f"cast: playhead jumped back {data.get('from')}s -> {data.get('to')}s")
-                return True
-            return False
-
-    slc = _SlcChannel()
-    try:
-        cc.register_handler(slc)
-    except AttributeError:
-        cc.socket_client.register_handler(slc)
-
-    def _quit():
-        try:
-            if getattr(cc, "app_id", None) == _CAST_RECEIVER_APP:
-                try:
-                    slc.send_message({"type": "stop"})
-                except Exception:
-                    pass
-                cc.quit_app()
-        except Exception:
-            pass
-        try:
-            cc.disconnect()
-        except Exception:
-            pass
-    atexit.register(_quit)
-
-    # Fetch the stream's OWN title (streamlink metadata) in the background while the receiver app
-    # launches below, so it reaches the LOAD with no added latency. Falls back to the sender's tab
-    # title when streamlink has no title for the source (e.g. a raw HLS URL).
-    _stitle = {"t": ""}
-    _title_src = args.url or source_url
-    _title_thr = None
-    if _title_src:
-        _title_thr = threading.Thread(
-            target=lambda: _stitle.__setitem__("t", fetch_stream_title(_title_src) or ""), daemon=True)
-        _title_thr.start()
-
-    # launch the branded receiver and wait for it to come to the foreground
-    if getattr(cc, "app_id", None) != _CAST_RECEIVER_APP:
-        try:
-            cc.start_app(_CAST_RECEIVER_APP)
-        except Exception as e:
-            # a slow cold launch can outlast the ~10s start_app timeout; the app is still coming up,
-            # so wait for it below
-            log(f"cast: start_app slow ({type(e).__name__}); waiting for the receiver to foreground")
-    for _ in range(40):
-        if getattr(cc, "app_id", None) == _CAST_RECEIVER_APP:
-            break
-        time.sleep(0.5)
-    if getattr(cc, "app_id", None) != _CAST_RECEIVER_APP:
-        log("cast: receiver app did not launch")
-        httpd.shutdown(); _safe_unlink(PIDFILE); clear_cast_state(); os._exit(1)
-
-    # title for the receiver's native UI: the stream's own title (fetched above) if streamlink found
-    # one, else the sender's tab title, else a generic label (never the raw CDN host)
-    if _title_thr:
-        _title_thr.join(timeout=4)   # usually already finished (it overlapped the app launch above)
-    _title = _stitle["t"] or (getattr(args, "title", "") or "").strip() or "En vivo"
-    # Standard CAF media LOAD -> the receiver's native player (Shaka) plays the proxied HLS, so the
-    # native UI + TV-remote/phone controls + BACK/exit all work. The receiver's shakaConfig keeps
-    # playback tolerant of segment gaps and stalls (retries / stall-skip / gap-jump / deep buffer).
-    # A cast asked to start inside the recording opens there instead of on the live edge. Opening the
-    # edge first suits a cast that is live and gets rewound later; once the broadcast is over there is
-    # no edge to open, so that first load fails and the recording is never reached.
-    _dvr_base = f"http://{ip}:{args.port}/dvr.m3u8?vod=1" if (httpd and getattr(args, "dvr_media", "")) else ""
-    _start_in_dvr = getattr(args, "dvr_start", -1) >= 0 and bool(_dvr_base)
-    _first = ((_dvr_base, "application/x-mpegurl", "BUFFERED") if _start_in_dvr
-              else (hls_url, _ct_load, _stream_type))
-    # A source carrying its own full timeline opens where the viewer's page was sitting: the LOAD
-    # names the offset and the receiver starts there. A replayed window counts from its oldest
-    # segment, so it takes an offset too; a plain live edge has no earlier point to open at.
-    _sa = getattr(args, "start_at", -1)
-    _open_at = (max(0.0, args.dvr_start) if _start_in_dvr
-                else (max(0.0, _sa) if _sa >= 0 and (_first[2] == "BUFFERED" or _REPLAY["anchor"] or _win_open)
-                      else None))
-    if _start_in_dvr:
-        log(f"cast: opening the recording at t={int(args.dvr_start)}s (not the live edge)")
-    elif _open_at is not None:
-        log(f"cast: opening at t={int(_open_at)}s")
-    mc = cc.media_controller
-    # Every load carries the same card, when the cast was asked to show one: what the receiver
-    # and the cast controls on the other devices of the network display for it.
-    _card = _cast_card(_page or source_url, _title, getattr(args, "thumb", "")) if getattr(args, "meta", False) else None
-    if _card:
-        log(f"cast: card: {_card.get('title', '')[:60]!r}" + (f" / {_card['subtitle'][:40]}" if _card.get("subtitle") else "")
-            + (" with image" if _card.get("images") else ""))
-
-    # Every device on the network can read from the session whatever a load tells the TV about the
-    # cast. So without the card, a load names the cast after the add-on alone and leaves the stream's
-    # title out. Unless the cast lets other devices control it, every load's url tells the receiver to
-    # take media commands from this sender alone, whichever source the load opens.
-    _guard_load = not getattr(args, "others", False)
-
-    def _play(url, ct, **kw):
-        if _card:
-            kw.setdefault("metadata", _card)
-            kw["title"] = _card["title"]      # the card's title names the broadcast; the author is its subtitle
-        else:
-            kw["title"] = "Streaming LAN Cast"
-        if _guard_load and "guard=1" not in url:
-            url += ("&" if "?" in url else "?") + "guard=1"
-        mc.play_media(url, ct, **kw)
-    _open_kw = {"current_time": _open_at} if _open_at is not None else {}
-    try:
-        _play(_first[0], _first[1], title=_title, stream_type=_first[2], **_open_kw)
-        try:
-            mc.block_until_active(timeout=10)
-        except Exception:
-            pass
-        log("cast: LOAD sent (native Shaka player, tolerant config)")
-    except Exception as e:
-        log(f"cast: LOAD failed: {type(e).__name__}: {str(e)[:80]}")
-
-    # ---- steady state, DLNA-simple: the receiver self-heals (reconnect loop); we only tear down
-    # when the user leaves (app change / stop) or the control connection is truly gone. ----
-    POLL = 1.5
-    played = False
-    # A YouTube remux plays with a live-style window while ffmpeg is still writing; once ffmpeg
-    # finishes, index.m3u8 gains #EXT-X-ENDLIST and becomes a finite, fully seekable VOD. Track
-    # whether that hand-off still needs to reach the receiver (True = nothing to do: not a remux,
-    # or the remux already finished before the LOAD so the first LOAD saw the finite playlist).
-    _yt_vod_reloaded = (_yt_ff is None) or (_yt_ff.poll() is not None)
-    _yt_switch_at = 0.0        # when the cast was reloaded onto the downloaded file (0 = not switched)
-    _yt_pos_at_switch = 0.0
-    _yt_file_failed = False    # the switched file didn't play on this TV -> stay on the HLS remux
-    lost_at = 0.0                  # when the control connection to the TV dropped, 0 while it holds
-    lost_log_at = 0.0
-    relaunches = 0                 # receiver relaunches after the TV's cast runtime came back without it
-    RECONNECT_FOR = 90             # how long to wait for a dropped control connection: the library
-                                   # reconnects on its own every few seconds, and a TV whose cast
-                                   # runtime restarts takes up to a minute to answer again
-    MAX_RELAUNCHES = 2
-    ended_idle_since = 0.0         # since when the receiver has had nothing to play after the broadcast ended
-    tele = 0                       # telemetry heartbeat (log latency/buffer every ~10s)
-    last_stalls = 0
-    last_err = None
-    load_attempts = 1              # the initial play_media above is attempt 1
-    last_load_at = time.monotonic()
-    last_progress_at = last_load_at   # when the receiver's buffer last grew under the current LOAD
-    deepest_buf = -1.0                # deepest buffer it has reported under the current LOAD
-    gave_up = False
-    mid_reloads = 0                # mid-play recoveries used (see the watchdog in the loop)
-    MAX_MID_RELOADS = 3
-    playing_since = 0.0            # start of the current uninterrupted playing stretch
-    err_changed_at = 0.0           # when the receiver's error report last changed
-    seen_t = (0.0, "")             # last playhead the receiver reported under a playing load, and its source
-    seen_bk = 0.0                  # how far behind its live edge that playhead was, for a replayed window
-    # Rewind support: the switch between the live edge and the recording is one player LOAD inside
-    # this running cast. sw=1 tells the receiver to keep the screen as is instead of showing the
-    # loading logo, so the swap reads as a brief gap, not a restart.
-    _sw_sep = "&" if "?" in hls_url else "?"
-    hls_url_sw = hls_url + _sw_sep + "sw=1"
-    dvr_url_sw = (_dvr_base + "&sw=1") if _dvr_base else ""
-    cur_src = "win" if _win_open else ("dvr" if _start_in_dvr else "live")   # which source the receiver is on
-    _win_sw = (_win_url + "&sw=1") if _win_url else ""
-
-    def _reload_target():
-        """What to load to carry on with the source the cast is on, and where: the recording, the
-        window or the live edge, with the position the receiver last reported playing. A cast watching
-        the recording is not helped by being dropped at the live edge, hours from where the viewer
-        was; a failed recording with no edge to keep falls back to the live edge."""
-        nonlocal cur_src
-        _on_dvr = cur_src == "dvr" and dvr_url_sw
-        _on_win = cur_src == "win" and _win_sw
-        _re_url = dvr_url_sw if _on_dvr else (_win_sw if _on_win else hls_url_sw)
-        _re_ct = "application/x-mpegurl" if _on_dvr else _ct_load
-        _re_type = "BUFFERED" if _on_dvr else ("LIVE" if _on_win else _stream_type)
-        pos = 0.0
-        if _re_type == "BUFFERED":
-            try:
-                mc.update_status()
-                time.sleep(0.3)
-                pos = float(mc.status.current_time or 0)
-            except Exception:
-                pos = 0.0
-        if not pos and _yt_dash is not None and seen_t[1] == cur_src:
-            # an errored load reports no position of its own; resume the video where the
-            # receiver last reported playing it
-            pos = seen_t[0]
-        if not pos and _on_win and seen_t[1] == "win":
-            pos = seen_t[0]       # the window counts from the start of the broadcast, as the position does
-        if not pos and _REPLAY["anchor"] and not _on_dvr and seen_bk > 30:
-            # a replayed window reopens as far behind its edge as it was playing
-            _dur = _REPLAY["anchor"]["dur"]
-            _span = max(1, int(round(_REPLAY["window"] / _dur)))
-            pos = max(0.0, _span * _dur - seen_bk)
-        if not _on_dvr and not _on_win:
-            cur_src = "live"       # a failed recording with no edge to keep falls back to one
-        _what = ("recording" if _on_dvr else ("window" if (_REPLAY["anchor"] or _on_win)
-                 else ("video" if _is_vod else "live edge")))
-        return _re_url, _re_ct, _re_type, pos, _what
-
-    def _window_move(t=None, behind=None):
-        """Move the window already playing, to t seconds from the start of the broadcast or to a
-        distance behind its edge. A receiver from 1.36 on takes the distance and seeks against the
-        range it holds, so nothing reloads; an older one gets the window loaded again at the point.
-        The span last served converts one into the other; until a listing has been served, a point
-        is asked for as a load."""
-        _span = float(_REPLAY["rec_dur"] or 0)
-        _new = _ver_at_least((slc.last or {}).get("ver"), (1, 36))
-        if _new and (behind is not None or _span > 0):
-            slc.send_message({"type": "behind", "s": behind if behind is not None else max(0.0, _span - t)})
-        else:
-            _at = t if t is not None else max(0.0, _span - behind)
-            _play(_win_sw, _ct_load, title=_title, stream_type="LIVE", current_time=max(0.0, _at))
-    _safe_unlink(PROXY_CTL_FILE)   # a stale switch request from an earlier cast must not fire here
-    _ctl_seen = 0.0
-    MAX_LOAD_ATTEMPTS = 5          # if the receiver reports a load error before playback starts, the
-                                   # session just sits idle; re-send the LOAD ourselves up to this many
-                                   # times (a source that's slow to start often succeeds on a later try)
-    LOAD_RETRY_AFTER = 12          # a LOAD reaches playback anywhere from ~4s to ~25s in, so hold a
-                                   # re-send until well past the usual start, else a source that is
-                                   # merely slow never gets to finish starting
-    LOAD_STUCK_AFTER = 6           # ...and only once the buffer has stopped growing for this long: a
-                                   # LOAD still filling its buffer is working, however long it takes
-    while True:
-        time.sleep(POLL)
-        try:
-            connected = bool(cc.socket_client and cc.socket_client.is_connected)
-        except Exception:
-            connected = True
-        if not connected:
-            # The library reconnects on its own, every few seconds. The proxy keeps serving
-            # meanwhile, so a TV that only lost the control connection plays on, and a TV whose
-            # cast runtime restarted is given the time it takes to answer again.
-            _now = time.monotonic()
-            if lost_at == 0.0:
-                lost_at = lost_log_at = _now
-                log("cast: control connection to the TV dropped; waiting for it to come back")
-            elif _now - lost_at > RECONNECT_FOR:
-                log(f"cast: control connection lost for {RECONNECT_FOR}s; shutting down")
-                break
-            elif _now - lost_log_at > 20:
-                lost_log_at = _now
-                log(f"cast: still waiting for the TV ({int(_now - lost_at)}s)")
-            continue
-        _came_back = lost_at != 0.0
-        if _came_back:
-            log(f"cast: control connection back after {int(time.monotonic() - lost_at)}s")
-            lost_at = 0.0
-            # The receiver's status follows the reconnect by a moment; judge the app on it.
-            for _ in range(10):
-                if getattr(cc, "app_id", None) is not None:
-                    break
-                time.sleep(0.5)
-        app = getattr(cc, "app_id", None)
-        if app != _CAST_RECEIVER_APP:
-            # A TV whose cast runtime restarted comes back on its home screen: launch the
-            # receiver again and carry on where the viewer was. A receiver that went away on its
-            # own (the viewer left it, or it crashed twice) ends the cast.
-            if _came_back and relaunches < MAX_RELAUNCHES and played:
-                relaunches += 1
-                log(f"cast: the TV came back without the receiver; launching it again ({relaunches}/{MAX_RELAUNCHES})")
-                try:
-                    cc.start_app(_CAST_RECEIVER_APP)
-                except Exception as e:
-                    log(f"cast: start_app slow ({type(e).__name__}); waiting for the receiver to foreground")
-                for _ in range(40):
-                    if getattr(cc, "app_id", None) == _CAST_RECEIVER_APP:
-                        break
-                    time.sleep(0.5)
-                if getattr(cc, "app_id", None) != _CAST_RECEIVER_APP:
-                    log("cast: receiver app did not launch again; shutting down")
-                    break
-                _re_url, _re_ct, _re_type, pos, _what = _reload_target()
-                log(f"cast: reloading the {_what}" + (f" at t={int(pos)}s" if pos else ""))
-                try:
-                    if pos:
-                        _play(_re_url, _re_ct, title=_title, stream_type=_re_type,
-                                      current_time=max(0.0, pos - 2))
-                    else:
-                        _play(_re_url, _re_ct, title=_title, stream_type=_re_type)
-                    last_load_at = time.monotonic()
-                except Exception as e:
-                    log(f"cast: reload after relaunch failed: {type(e).__name__}: {str(e)[:60]}")
-                continue
-            log(f"cast: receiver no longer active on the TV (app={app}); shutting down")
-            break
-        st = slc.last.get("state") if slc.last else None
-        # A broadcast that ended leaves the receiver with nothing more to play; two minutes of that
-        # and the cast closes, which takes the session off every device's cast controls.
-        if _WIN["ended_at"] and st in (None, "idle", "buffering", "paused"):
-            if ended_idle_since == 0.0:
-                ended_idle_since = time.monotonic()
-            elif time.monotonic() - ended_idle_since > 120:
-                log("cast: the broadcast ended and the receiver has nothing left to play; closing the cast")
-                break
-        else:
-            ended_idle_since = 0.0
-        if st == "playing" and not played:
-            played = True
-            log(f"cast: playing (receiver rx={slc.last.get('ver')})")
-        if st == "playing":
-            if playing_since == 0.0:
-                playing_since = time.monotonic()
-            elif mid_reloads and (time.monotonic() - playing_since) > 300:
-                mid_reloads = 0        # a long stable stretch earns the recoveries back
-        else:
-            playing_since = 0.0
-        if played and st in ("playing", "buffering", "paused"):
-            try:
-                _t = float(slc.last.get("t") or 0)
-            except (TypeError, ValueError):
-                _t = 0.0
-            if _t > 0:
-                seen_t = (_t, cur_src)
-                _lr = slc.last.get("lsr")
-                if isinstance(_lr, list) and len(_lr) >= 2:
-                    try:
-                        seen_bk = max(0.0, float(_lr[1]) - _t)
-                    except (TypeError, ValueError):
-                        pass
-        # Full-seek hand-off: the parallel download landing a complete local .mp4 (served with byte
-        # ranges), or the remux finishing (#EXT-X-ENDLIST -> finite HLS), turns the cast into a real
-        # VOD. Re-send the LOAD resuming at the current position so the receiver shows the total
-        # duration and seeks freely. The receiver telemetry's t is always 0 (shadow-DOM), so the
-        # resume position comes from the MEDIA-namespace status instead.
-        if not _yt_vod_reloaded and _tc_dur is None:
-            _file_ready = (not _yt_file_failed and _yt_dl is not None and _yt_dl.poll() == 0
-                           and os.path.exists(os.path.join(_yt_dir, _yt_fname)))
-            _hls_done = _yt_ff is not None and _yt_ff.poll() == 0
-            if _file_ready or _hls_done:
-                _yt_vod_reloaded = True
-                pos = 0.0
-                try:
-                    mc.update_status()
-                    time.sleep(0.3)
-                    pos = float(mc.status.current_time or 0)
-                except Exception:
-                    pass
-                _nurl = f"http://{ip}:{args.port}/{_yt_fname}?vod=1" if _file_ready else hls_url
-                _nct = (("video/webm" if _yt_fname.endswith(".webm") else "video/mp4")
-                        if _file_ready else "application/x-mpegurl")
-                try:
-                    _play(_nurl, _nct, title=_title, stream_type="BUFFERED",
-                                  current_time=max(0.0, pos - 1))
-                    last_load_at = time.monotonic()
-                    log(f"cast: {'full file landed' if _file_ready else 'remux finished'} -> "
-                        f"reloading seekable at t={int(pos)}s")
-                    if _file_ready:
-                        # keep the streaming remux alive until the file confirms below: it is the
-                        # fallback if this TV can't decode the downloaded rendition
-                        _yt_switch_at = time.monotonic()
-                        _yt_pos_at_switch = pos
-                except Exception as e:
-                    log(f"cast: seekable reload failed: {type(e).__name__}: {str(e)[:60]}")
-        # Confirm the file switch: an error after it (e.g. a codec this TV can't decode) falls back
-        # to the still-running HLS remux at the same position; a clean stretch confirms the file and
-        # stops the throttled stream. Errors in the first seconds are the old pre-switch report still
-        # riding the 2s telemetry, so they don't count.
-        if _yt_switch_at and not _yt_file_failed:
-            _e = slc.last.get("err") if slc.last else None
-            _dt = time.monotonic() - _yt_switch_at
-            _bad = (_e and _e.startswith("shaka/") and _dt > 4) or (st == "idle" and _dt > 12)
-            if _bad:
-                _yt_file_failed = True
-                _yt_dl = None            # the file path is out; the finite-HLS hand-off can still come
-                _yt_vod_reloaded = False
-                _yt_switch_at = 0.0
-                try:
-                    _play(hls_url, "application/x-mpegurl", title=_title,
-                                  stream_type="BUFFERED", current_time=max(0.0, _yt_pos_at_switch - 1))
-                    last_load_at = time.monotonic()
-                    log(f"cast: the downloaded file failed on this TV ({_e or st}); back to the stream remux")
-                except Exception as e:
-                    log(f"cast: fallback reload failed: {type(e).__name__}: {str(e)[:60]}")
-            elif _dt > 25:
-                _yt_switch_at = 0.0
-                if _yt_ff is not None and _yt_ff.poll() is None:
-                    _yt_ff.terminate()   # file confirmed; the throttled stream is superseded
-                log("cast: seekable file confirmed")
-        # surface the receiver's err/state changes in the log as they happen
-        err = slc.last.get("err") if slc.last else None
-        if err and err != last_err:
-            log(f"cast: receiver err -> {err}")
-            last_err = err
-            err_changed_at = time.monotonic()
-        # Auto-retry a failed initial LOAD: if the receiver reports a load error before playback starts,
-        # re-send the LOAD. It hits the same warm proxy for a fresh live playlist, so a source that's
-        # slow to start usually catches on a later attempt. Bounded and cooled down so a lingering error
-        # (or a genuinely dead source) can't storm.
-        #
-        # A re-send aborts the LOAD in flight, and the receiver reports that abort as a load error in
-        # turn, so retrying on the error alone feeds itself: each attempt restarts buffering from zero
-        # and the source never gets a full start out of any of them. Track buffer growth and only
-        # re-send a LOAD that has both aged out and stopped making progress.
-        if not played:
-            buf_now = 0.0
-            # buf measures from the playhead to the end of the buffer, so it only reads as a depth
-            # while the playhead is inside the buffer. A playhead sitting outside the media reports
-            # the distance to it instead, thousands of seconds that never grow, which reads exactly
-            # like a load that has stopped.
-            if slc.last and slc.last.get("cov"):
-                try:
-                    buf_now = float(slc.last.get("buf") or 0)
-                except (TypeError, ValueError):
-                    buf_now = 0.0
-            if buf_now > deepest_buf:
-                deepest_buf = buf_now
-                last_progress_at = time.monotonic()
-            # Segments still leaving the proxy are progress whatever the receiver reports, and a
-            # recording's are large enough that a few seconds apart is normal.
-            if _SEG_SERVED["at"] > last_progress_at:
-                last_progress_at = _SEG_SERVED["at"]
-        # A load that never reaches playback is a failed start whether or not an error is still being
-        # reported: the receiver names the url it is loading in the same field, so the error that
-        # started this is gone the moment the next load begins. Waiting for one to still be there
-        # leaves the cast that quietly never starts with nothing to arm this at all, and nothing to
-        # end it either. The buffer guard above is what separates that from a source merely slow to
-        # begin, which keeps filling while it gets there.
-        if not played:
-            now = time.monotonic()
-            if (load_attempts < MAX_LOAD_ATTEMPTS and (now - last_load_at) > LOAD_RETRY_AFTER
-                    and (now - last_progress_at) > LOAD_STUCK_AFTER):
-                load_attempts += 1
-                log(f"cast: load never started ({err or 'nothing reported'}); "
-                    f"auto-retry {load_attempts}/{MAX_LOAD_ATTEMPTS}")
-                try:
-                    # Re-send what this cast opened with. A cast that opened inside a recording, or at
-                    # a position, is not the live edge, and a retry aimed there lands somewhere the
-                    # viewer never asked for. Nothing has played yet here, so the opening load is
-                    # still what the cast is meant to be showing.
-                    _play(_first[0], _first[1], title=_title, stream_type=_first[2], **_open_kw)
-                    last_load_at = last_progress_at = time.monotonic()
-                    deepest_buf = -1.0      # the new LOAD buffers from zero
-                except Exception as e:
-                    log(f"cast: auto-retry LOAD send failed: {type(e).__name__}: {str(e)[:60]}")
-            elif load_attempts >= MAX_LOAD_ATTEMPTS and not gave_up:
-                gave_up = True
-                log(f"cast: still failing after {MAX_LOAD_ATTEMPTS} loads ({err or 'nothing reported'}); "
-                    f"source may be down "
-                    f"or too slow to start; re-cast to retry")
-        # A stream that errors out MID-play parks the session idle even though the source usually
-        # recovers: a live playlist can advertise a segment its CDN never serves, which kills playback
-        # with plenty still buffered, while a fresh LOAD re-anchors past the hole at the live edge (a
-        # VOD resumes at its position). Fire only on a fresh fatal error, so a stream that simply
-        # finished (idle with a long-stale error report) is left alone; bounded, so one dying over and
-        # over ends up parked instead of looping.
-        if (played and st == "idle" and err and err.startswith("shaka/")
-                and err_changed_at and (time.monotonic() - err_changed_at) < 30
-                and mid_reloads < MAX_MID_RELOADS):
-            mid_reloads += 1
-            # Recover the source the cast is ON (see _reload_target). Whether the position can be
-            # read depends on the load in the player rather than on the source the cast was
-            # built from.
-            _re_url, _re_ct, _re_type, pos, _what = _reload_target()
-            log(f"cast: stream errored mid-play ({err.split(' ')[0]}); reloading the {_what} "
-                f"({mid_reloads}/{MAX_MID_RELOADS})"
-                + (f" at t={int(pos)}s" if pos else ""))
-            try:
-                if pos:
-                    _play(_re_url, _re_ct, title=_title, stream_type=_re_type,
-                                  current_time=max(0.0, pos - 2))
-                else:
-                    _play(_re_url, _re_ct, title=_title, stream_type=_re_type)
-                last_load_at = time.monotonic()
-            except Exception as e:
-                log(f"cast: mid-play reload failed: {type(e).__name__}: {str(e)[:60]}")
-            err_changed_at = 0.0       # armed again only by the next error transition
-        # A rewind request from the popup, relayed by the control server through the ctl file: swap
-        # the LOAD between the live edge and the recording within this same cast.
-        try:
-            _cmt = os.path.getmtime(PROXY_CTL_FILE)
-        except OSError:
-            _cmt = 0.0
-        if _cmt and _cmt != _ctl_seen:
-            _ctl_seen = _cmt
-            try:
-                with open(PROXY_CTL_FILE, encoding="utf-8") as _cf:
-                    _creq = json.load(_cf)
-            except Exception:
-                _creq = {}
-            if _creq.get("go") in ("dvr", "seek") and _win_sw and (cur_src == "win" or _creq.get("go") == "dvr"):
-                # A point of the window over the recording: a seek of it once it is playing, and
-                # otherwise the load that moves the cast into it.
-                try:
-                    _t = max(0.0, float(_creq.get("t") or 0))
-                except (TypeError, ValueError):
-                    _t = 0.0
-                try:
-                    if cur_src == "win":
-                        log(f"cast: moving to t={int(_t)}s within the window")
-                        _window_move(t=_t)
-                    else:
-                        cur_src = "win"
-                        try:
-                            with open(PROXY_SEEK_FILE, "w", encoding="utf-8") as _sf:
-                                _sf.write("replay")
-                        except OSError:
-                            pass
-                        log(f"cast: moving into the window over the recording at t={int(_t)}s")
-                        _play(_win_sw, _ct_load, title=_title, stream_type="LIVE", current_time=_t)
-                        last_load_at = time.monotonic()
-                except Exception as e:
-                    log(f"cast: move failed: {type(e).__name__}: {str(e)[:60]}")
-            elif _creq.get("go") == "dvr" and dvr_url_sw:
-                try:
-                    _t = max(0.0, float(_creq.get("t") or 0))
-                except (TypeError, ValueError):
-                    _t = 0.0
-                cur_src = "dvr"
-                log(f"cast: rewinding onto the recording at t={int(_t)}s")
-                try:
-                    _play(dvr_url_sw, "application/x-mpegurl", title=_title,
-                                  stream_type="BUFFERED", current_time=_t)
-                    last_load_at = time.monotonic()
-                except Exception as e:
-                    log(f"cast: rewind load failed: {type(e).__name__}: {str(e)[:60]}")
-            elif _creq.get("go") == "behind" and cur_src == "win" and _win_sw:
-                # A distance from the edge of the window over the recording; 0 is its edge.
-                try:
-                    _bk = max(0.0, float(_creq.get("behind") or 0))
-                except (TypeError, ValueError):
-                    _bk = 0.0
-                log(f"cast: moving to {_bk / 3600:.1f}h behind the window's edge")
-                try:
-                    _window_move(behind=_bk)
-                except Exception as e:
-                    log(f"cast: move failed: {type(e).__name__}: {str(e)[:60]}")
-            elif _creq.get("go") == "behind" and _REPLAY["anchor"]:
-                # A point in the window on offer, named by its distance from the edge. The window
-                # travels with the broadcast, so the same distance means a later moment each time it
-                # is asked for, which is what a viewer watching an hour back expects to stay at.
-                try:
-                    _bk = max(0.0, float(_creq.get("behind") or 0))
-                except (TypeError, ValueError):
-                    _bk = 0.0
-                log(f"cast: moving to {_bk / 3600:.1f}h behind the edge")
-                if _ver_at_least((slc.last or {}).get("ver"), (1, 36)):
-                    # The receiver turns the distance into a position against the live range it
-                    # holds and seeks the load it is playing, so nothing reloads.
-                    try:
-                        slc.send_message({"type": "behind", "s": _bk})
-                    except Exception as e:
-                        log(f"cast: move failed: {type(e).__name__}: {str(e)[:60]}")
-                else:
-                    # An older receiver gets the window loaded again, opening that far from its edge.
-                    _dur = _REPLAY["anchor"]["dur"]
-                    _span = max(1, int(round(_REPLAY["window"] / _dur)))
-                    _kw = {"current_time": max(0.0, _span * _dur - _bk)} if _bk > 0 else {}
-                    try:
-                        _play(hls_url_sw, _ct_load, title=_title, stream_type=_stream_type,
-                                      **_kw)
-                        last_load_at = time.monotonic()
-                    except Exception as e:
-                        log(f"cast: move failed: {type(e).__name__}: {str(e)[:60]}")
-            elif _creq.get("go") == "seek":
-                try:
-                    _t = max(0.0, float(_creq.get("t") or 0))
-                except (TypeError, ValueError):
-                    _t = 0.0
-                _sk_url = dvr_url_sw if (cur_src == "dvr" and dvr_url_sw) else hls_url_sw
-                _sk_ct = "application/x-mpegurl" if (cur_src == "dvr" and dvr_url_sw) else _ct_load
-                log(f"cast: moving to t={int(_t)}s within this cast")
-                try:
-                    _play(_sk_url, _sk_ct, title=_title, stream_type="BUFFERED",
-                                  current_time=_t)
-                    last_load_at = time.monotonic()
-                except Exception as e:
-                    log(f"cast: move failed: {type(e).__name__}: {str(e)[:60]}")
-            elif _creq.get("go") == "live":
-                if cur_src == "win" and not _win_open:
-                    _safe_unlink(PROXY_SEEK_FILE)    # the low-latency live has no window to move through
-                cur_src = "live"
-                log("cast: back to the live edge")
-                try:
-                    _play(hls_url_sw, _ct_load, title=_title, stream_type=_stream_type)
-                    last_load_at = time.monotonic()
-                except Exception as e:
-                    log(f"cast: live load failed: {type(e).__name__}: {str(e)[:60]}")
-        # A rewound cast that reaches the end of its snapshot has caught up with the broadcast, so
-        # carry on at the edge. The watchdog above handles the failing case; this one is a clean finish,
-        # meaning idle with no fresh fatal error.
-        if (cur_src == "dvr" and st == "idle" and not _start_in_dvr
-                and (time.monotonic() - last_load_at) > 15
-                and not (err and err.startswith("shaka/") and err_changed_at
-                         and (time.monotonic() - err_changed_at) < 30)):
-            cur_src = "live"
-            log("cast: recording caught up; back to the live edge")
-            try:
-                _play(hls_url_sw, _ct_load, title=_title, stream_type=_stream_type)
-                last_load_at = time.monotonic()
-            except Exception as e:
-                log(f"cast: live load failed: {type(e).__name__}: {str(e)[:60]}")
-        if slc.last:
-            stalls = int(slc.last.get("stalls") or 0)
-            if stalls > last_stalls:
-                log(f"cast: receiver stall (#{stalls}, state {st})")
-                last_stalls = stalls
-            tele += 1
-            if tele >= 7:          # ~ every 10s
-                tele = 0
-                log(f"cast: telemetry rx={slc.last.get('ver')} state={st} buf={slc.last.get('buf')}s "
-                    f"t={slc.last.get('t')} cov={slc.last.get('cov')} b0={slc.last.get('b0')} "
-                    f"pa={slc.last.get('pa')} rs={slc.last.get('rs')} nl={slc.last.get('nl')} ip={slc.last.get('ip')} want={slc.last.get('want')} lsr={slc.last.get('lsr')} "
-                    f"stalls={stalls} err={slc.last.get('err')}"
-                    + "".join(f" {k}={slc.last.get(k)}" for k in ("fs", "ae", "keys", "pr", "cmds", "gd", "rej", "sh") if slc.last.get(k) is not None))
-
-    _quit()
-    if httpd:
-        httpd.shutdown()
-    if _yt_ff:
-        try:
-            _yt_ff.terminate()
-        except Exception:
-            pass
-    if _tc_state and _tc_state.get("proc") is not None:
-        try:
-            _tc_state["proc"].terminate()   # the seek-restarted encoder, when one replaced _yt_ff
-        except Exception:
-            pass
-    if _yt_dl:
-        try:
-            _yt_dl.terminate()
-        except Exception:
-            pass
-    if _yt_dir:
-        shutil.rmtree(_yt_dir, ignore_errors=True)
-    _safe_unlink(PIDFILE)
-    clear_cast_state()
-    os._exit(0)
 
 # ==============================================================================
 # Unified Media Engine & Protocol Transport Drivers
@@ -6904,7 +5845,7 @@ class DeviceCaps:
 class MediaSession:
     """Encapsulates a running local HTTP media server and its lifecycle."""
     def __init__(self, local_url, mime_type, title, is_vod=False, duration=0.0,
-                 meta=None, httpd=None, cleanups=None):
+                 meta=None, httpd=None, cleanups=None, extra=None):
         self.local_url = local_url
         self.mime_type = mime_type
         self.title = title
@@ -6913,6 +5854,7 @@ class MediaSession:
         self.meta = meta
         self.httpd = httpd
         self.cleanups = cleanups or []
+        self.extra = extra or {}
 
     def cleanup(self):
         """Clean up background remuxing subprocesses, temp directories, and HTTP servers."""
@@ -6965,53 +5907,111 @@ def prepare_media_server(args, ip, caps, tv=""):
 
     vod = is_file or bool(getattr(args, "src_vod", False))
 
-    # YouTube VOD Resolution & Remux
+    # YouTube VOD Resolution & Remux / DASH negotiation
+    yt_dash = None
+    yt_refresh = None
     yt_dir = None
     yt_ff = None
+    yt_dl = None
+    yt_fname = "full.mp4"
     yt = None
+
     if not is_file and not media_url and is_yt:
         qsel = getattr(args, "quality", "best") or "best"
-        im = re.match(r"itag:(\w+)$", qsel)
-        qm = re.match(r"(\d+)p?", qsel)
+        im = re.match(r"itag:(\\w+)$", qsel)
+        qm = re.match(r"(\\d+)p?", qsel)
         maxh = int(qm.group(1)) if qm else int(os.environ.get("SLC_YT_MAXH", "2160") or 2160)
-        codec_pref = "avc" if ("avc" in caps.supported_codecs and not caps.can_dash) else "any"
-        yt = _resolve_youtube(page_url, itag=im.group(1), codecs=codec_pref) if im else None
-        if not (yt and yt.get("kind") == "vod"):
-            yt = _resolve_youtube(page_url, max_h=maxh, codecs=codec_pref)
-        if yt and yt.get("kind") == "vod":
-            rf = tempfile.mkdtemp(prefix="slc-yt-")
-            proc = _start_youtube_remux(yt, rf)
-            if proc:
-                log(f"media: youtube VOD -> ffmpeg HLS remux ({yt.get('height')}p)")
-                ready = False
-                for _ in range(60):  # up to 30s
-                    if os.path.exists(os.path.join(rf, "index.m3u8")) and                        any(fn.startswith("seg") for fn in os.listdir(rf)):
-                        ready = True
-                        break
-                    if proc.poll() is not None:
-                        break
-                    time.sleep(0.5)
-                if ready:
-                    yt_dir = rf
-                    yt_ff = proc
-                    def _cleanup_yt(p=proc, d=rf):
-                        try:
-                            p.terminate()
-                            p.wait(timeout=2)
-                        except Exception:
-                            try:
-                                p.kill()
-                            except Exception:
-                                pass
-                        shutil.rmtree(d, ignore_errors=True)
-                    cleanups.append(_cleanup_yt)
+
+        # 1. On-demand DASH negotiation (if device supports DASH, e.g. Google Cast)
+        if caps.can_dash and not os.environ.get("SLC_YT_REMUX"):
+            yt = _resolve_youtube(page_url, itag=im.group(1), codecs="any") if im else None
+            if not (yt and yt.get("kind") in ("vod", "live")):
+                yt = _resolve_youtube(page_url, maxh, codecs="any")
+            if yt and yt.get("kind") == "vod" and float(yt.get("duration") or 0) > 0:
+                ar = _probe_dash_ranges(yt["audio"], yt["ua"])
+                vlist, ups = [], {"/audio.mp4": yt["audio"]}
+                fids = {"/audio.mp4": yt["a"].get("format_id")}
+                for vf in (yt["v"], yt.get("v_avc")):
+                    if not vf:
+                        continue
+                    vr = _probe_dash_ranges(vf["url"], yt["ua"])
+                    if vr:
+                        vf["_ranges"] = vr
+                        ups[f"/video{len(vlist)}.mp4"] = vf["url"]
+                        fids[f"/video{len(vlist)}.mp4"] = vf.get("format_id")
+                        vlist.append(vf)
+                if vlist and ar:
+                    yt["a"]["_ranges"] = ar
+                    yt_dash = (_build_mpd(yt["duration"], vlist, yt["a"]), ups, yt["ua"])
+                    yt_refresh = _dash_url_refresher(page_url, {k: v for k, v in fids.items() if v}, ups)
+                    hs = "+".join(f"{int(vf.get('height') or 0)}p" for vf in vlist)
+                    log(f"media: youtube VOD -> on-demand DASH ({hs}, full timeline)")
                 else:
-                    log("media: youtube remux produced no output (ffmpeg failed); falling back")
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    shutil.rmtree(rf, ignore_errors=True)
+                    log("media: DASH index probe failed; falling back to local HLS remux")
+
+        # 2. Local HLS Remux negotiation (for DLNA or when DASH is unavailable)
+        if yt_dash is None and (yt is None or yt.get("kind") == "vod"):
+            codec_pref = "avc" if ("avc" in caps.supported_codecs and not caps.can_dash) else "any"
+            yt = _resolve_youtube(page_url, itag=im.group(1), codecs=codec_pref) if im else None
+            if not (yt and yt.get("kind") == "vod"):
+                yt = _resolve_youtube(page_url, max_h=maxh, codecs=codec_pref)
+            if yt and yt.get("kind") == "vod":
+                rf = tempfile.mkdtemp(prefix="slc-yt-")
+                proc = _start_youtube_remux(yt, rf)
+                if proc:
+                    log(f"media: youtube VOD -> ffmpeg HLS remux ({yt.get('height')}p)")
+                    ready = False
+                    for _ in range(60):  # up to 30s
+                        if os.path.exists(os.path.join(rf, "index.m3u8")) and \
+                           any(fn.startswith("seg") for fn in os.listdir(rf)):
+                            ready = True
+                            break
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.5)
+                    if ready:
+                        yt_dir = rf
+                        yt_ff = proc
+                        ytcmd = _ytdlp_cmd()
+                        dlf = yt.get("fmt")
+                        if ytcmd and dlf:
+                            try:
+                                dlcmd = ytcmd + ["-f", dlf, "--no-playlist",
+                                                 "--merge-output-format", "mp4",
+                                                 "-o", os.path.join(rf, yt_fname)]
+                                ffb = _ffmpeg_bin()
+                                if ffb:
+                                    dlcmd += ["--ffmpeg-location", ffb]
+                                dllog = open(os.path.join(rf, "yt-dlp.log"), "w")
+                                yt_dl = subprocess.Popen(dlcmd + ["--", page_url], stdin=subprocess.DEVNULL,
+                                                         stdout=dllog, stderr=subprocess.STDOUT,
+                                                         creationflags=NO_WINDOW, preexec_fn=_PDEATHSIG)
+                                dllog.close()
+                                log(f"media: downloading the full video in parallel ({yt.get('height')}p file; free seek once it lands)")
+                            except Exception as e:
+                                yt_dl = None
+                                log(f"media: parallel download not started: {type(e).__name__}")
+
+                        def _cleanup_yt(p=proc, d=rf, dl=yt_dl):
+                            for pr in (p, dl):
+                                if pr:
+                                    try:
+                                        pr.terminate()
+                                        pr.wait(timeout=2)
+                                    except Exception:
+                                        try:
+                                            pr.kill()
+                                        except Exception:
+                                            pass
+                            shutil.rmtree(d, ignore_errors=True)
+                        cleanups.append(_cleanup_yt)
+                    else:
+                        log("media: youtube remux produced no output (ffmpeg failed); falling back")
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        shutil.rmtree(rf, ignore_errors=True)
 
     # 1. On-demand Direct Video File (byte-range sliced streaming)
     if is_file:
@@ -7028,26 +6028,44 @@ def prepare_media_server(args, ip, caps, tv=""):
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
                             meta=meta, httpd=httpd, cleanups=cleanups)
 
-    # 2. On-demand YouTube HLS Event Remux
+    # 2. On-demand YouTube DASH
+    elif yt_dash is not None:
+        local_url = f"http://{ip}:{args.port}/manifest.mpd?vod=1"
+        mime = "application/dash+xml"
+        title = args.title or (yt.get("title") if yt else None) or page_url
+        handler = _make_dash_server(*yt_dash, tv=tv, refresh=yt_refresh)
+        httpd = ThreadingHTTPServer((ip, args.port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"media: on-demand YouTube DASH at {local_url} ({mime})")
+        return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
+                            duration=float(yt.get("duration") or 0) if yt else 0.0,
+                            meta=None, httpd=httpd, cleanups=cleanups)
+
+    # 3. On-demand YouTube HLS Event Remux
     elif yt_dir is not None:
-        local_url = f"http://{ip}:{args.port}/index.m3u8"
-        mime = "application/vnd.apple.mpegurl"
-        title = args.title or f"{yt.get('height')}p: {page_url}"
+        local_url = f"http://{ip}:{args.port}/index.m3u8" + ("" if caps.needs_clean_url else "?vod=1")
+        mime = "application/vnd.apple.mpegurl" if caps.needs_clean_url else "application/x-mpegurl"
+        title = args.title or (f"{yt.get('height')}p: {page_url}" if yt else page_url)
         meta = didl_vod(local_url, title, mime)
         handler = _make_dir_server(yt_dir, tv=tv)
         httpd = ThreadingHTTPServer((ip, args.port), handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        log(f"media: on-demand YouTube HLS server at {local_url} ({yt.get('height')}p)")
+        log(f"media: on-demand YouTube HLS server at {local_url}" + (f" ({yt.get('height')}p)" if yt else ""))
+        extra = {"yt_ff": yt_ff, "yt_dl": yt_dl, "yt_dir": yt_dir, "yt_fname": yt_fname}
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
-                            meta=meta, httpd=httpd, cleanups=cleanups)
+                            duration=float(yt.get("duration") or 0) if yt else 0.0,
+                            meta=meta, httpd=httpd, cleanups=cleanups, extra=extra)
 
-    # 3. Native HLS Reverse Proxy (for HLS streams when device supports HLS)
+    # 4. Native HLS Reverse Proxy (for HLS streams when device supports HLS)
     hls_source = None
-    if caps.can_hls and not is_file and yt_dir is None:
+    if caps.can_hls and not is_file and yt_dir is None and yt_dash is None:
         if is_yt and yt and yt.get("kind") == "live" and yt.get("hls_url"):
             hls_source = yt["hls_url"]
         elif not media_url and any(site in page_url for site in ("twitch.tv", "kick.com")):
             resolved = _resolve_hls_url(page_url, getattr(args, "quality", None), hmap)
+            if not resolved:
+                time.sleep(2.0)
+                resolved = _resolve_hls_url(page_url, getattr(args, "quality", None), hmap)
             if resolved:
                 hls_source = resolved
         elif "mpegurl" in _classify_source(source_url, hmap)[0] or source_url.split("?")[0].lower().endswith(".m3u8"):
@@ -7055,17 +6073,32 @@ def prepare_media_server(args, ip, caps, tv=""):
 
     if hls_source:
         local_url = f"http://{ip}:{args.port}/live.m3u8"
+        if vod and not caps.needs_clean_url:
+            local_url += "?vod=1"
         mime = "application/x-mpegurl"
         title = args.title or (yt.get("title") if is_yt and yt else None) or page_url
         meta = didl_vod(local_url, title, mime) if vod else None
-        handler = make_hls_proxy(hls_source, hmap, tv=tv, quality=args.quality)
+        fbs, dvrs = [], []
+        if getattr(args, "fallback_media", ""):
+            try:
+                fbs = json.loads(args.fallback_media)
+            except Exception:
+                pass
+        if getattr(args, "dvr_media", ""):
+            try:
+                dvrs = json.loads(args.dvr_media)
+            except Exception:
+                pass
+        handler = make_hls_proxy(hls_source, hmap, tv=tv,
+                                 quality="" if args.quality == "best" else args.quality,
+                                 fallbacks=fbs, dvr_urls=dvrs)
         httpd = ThreadingHTTPServer((ip, args.port), handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         log(f"media: native HLS reverse proxy server at {local_url}" + (" (YouTube Live DVR)" if (is_yt and yt and yt.get("kind") == "live") else ""))
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=vod,
                             meta=meta, httpd=httpd, cleanups=cleanups)
 
-    # 4. Generic Spooled VOD
+    # 5. Generic Spooled VOD
     elif vod:
         remux = _ffmpeg_bin() if is_yt else None
         shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)
@@ -7089,7 +6122,7 @@ def prepare_media_server(args, ip, caps, tv=""):
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
                             meta=meta, httpd=httpd, cleanups=cleanups)
 
-    # 4. Continuous Live Stream Pipe (chunked MPEG-TS)
+    # 6. Continuous Live Stream Pipe (chunked MPEG-TS)
     else:
         remux = _ffmpeg_bin() if is_yt else None
         local_url = f"http://{ip}:{args.port}/live.ts"
@@ -7192,6 +6225,450 @@ def run_proxy(args):
             pass
         clear_cast_state()
         os._exit(0)
+
+
+class CastDriver:
+    """Hardware transport adapter for Google Cast devices (pychromecast / CAF Receiver)."""
+    def __init__(self, tv, port=8009, uuid="", model="", name=""):
+        self.tv = tv
+        self.port = port or 8009
+        self.uuid = uuid or ""
+        self.model = model or ""
+        self.name = name or tv
+        self.cc = None
+        self.mc = None
+        self.slc = None
+
+    def connect(self, timeout=15):
+        if not _tcp_open(self.tv, self.port):
+            raise RuntimeError(f"cast: {self.tv}:{self.port} not reachable. Is the TV on (not in standby)?")
+        self.cc = _cast_connect(self.tv, self.port, self.uuid, self.model, self.name, timeout=timeout)
+        from pychromecast.controllers import BaseController
+
+        class _SlcChannel(BaseController):
+            """Private receiver channel: sends play/stop, receives {type:'status'} pushes."""
+            def __init__(self):
+                super().__init__("urn:x-cast:slc")
+                self.last = {}
+                self.last_at = 0.0
+
+            def receive_message(self, _message, data):
+                if isinstance(data, dict) and data.get("type") == "status":
+                    self.last = data
+                    self.last_at = time.time()
+                    return True
+                if isinstance(data, dict) and data.get("type") == "tjump":
+                    log(f"cast: playhead jumped back {data.get('from')}s -> {data.get('to')}s")
+                    return True
+                return False
+
+        self.slc = _SlcChannel()
+        try:
+            self.cc.register_handler(self.slc)
+        except AttributeError:
+            self.cc.socket_client.register_handler(self.slc)
+        self.mc = self.cc.media_controller
+
+    def launch_app(self):
+        if getattr(self.cc, "app_id", None) != _CAST_RECEIVER_APP:
+            try:
+                self.cc.start_app(_CAST_RECEIVER_APP)
+            except Exception as e:
+                log(f"cast: start_app slow ({type(e).__name__}); waiting for receiver to foreground")
+        for _ in range(40):
+            if getattr(self.cc, "app_id", None) == _CAST_RECEIVER_APP:
+                break
+            time.sleep(0.5)
+        if getattr(self.cc, "app_id", None) != _CAST_RECEIVER_APP:
+            raise RuntimeError("cast: receiver app did not launch")
+
+    def play(self, session: MediaSession, args=None):
+        self.launch_app()
+        page_url = getattr(args, "url", "") or ""
+        source_url = getattr(args, "media_url", "") or page_url
+        title = session.title or "Streaming LAN Cast"
+
+        card = None
+        if args and getattr(args, "meta", False):
+            card = _cast_card(page_url or source_url, title, getattr(args, "thumb", ""))
+            if card:
+                log(f"cast: card: {card.get('title', '')[:60]!r}"
+                    + (f" / {card['subtitle'][:40]}" if card.get("subtitle") else "")
+                    + (" with image" if card.get("images") else ""))
+
+        stream_type = "BUFFERED" if session.is_vod else "LIVE"
+        guard_load = not getattr(args, "others", False) if args else True
+        url = session.local_url
+        if guard_load and "guard=1" not in url:
+            url += ("&" if "?" in url else "?") + "guard=1"
+
+        open_kw = {}
+        sa = getattr(args, "start_at", -1) if args else -1
+        if sa >= 0 and stream_type == "BUFFERED":
+            open_kw["current_time"] = max(0.0, float(sa))
+            log(f"cast: opening at t={int(sa)}s")
+
+        kw = dict(open_kw)
+        if card:
+            kw.setdefault("metadata", card)
+            kw["title"] = card["title"]
+        else:
+            kw["title"] = "Streaming LAN Cast"
+
+        log(f"cast: LOAD -> {url} ({session.mime_type}, {stream_type}) to {self.name}")
+        self.mc.play_media(url, session.mime_type, stream_type=stream_type, **kw)
+        try:
+            self.mc.block_until_active(timeout=10)
+        except Exception:
+            pass
+        log("cast: LOAD sent (native Shaka player, tolerant config)")
+
+    def monitor(self, session: MediaSession, args=None):
+        POLL = 1.5
+        played = False
+        lost_at = 0.0
+        lost_log_at = 0.0
+        relaunches = 0
+        RECONNECT_FOR = 90
+        MAX_RELAUNCHES = 2
+        ended_idle_since = 0.0
+        tele = 0
+        last_stalls = 0
+        last_err = None
+        load_attempts = 1
+        last_load_at = time.monotonic()
+        last_progress_at = last_load_at
+        deepest_buf = -1.0
+        gave_up = False
+        mid_reloads = 0
+        MAX_MID_RELOADS = 3
+        playing_since = 0.0
+        err_changed_at = 0.0
+        seen_t = (0.0, "")
+        seen_bk = 0.0
+        _safe_unlink(PROXY_CTL_FILE)
+        _ctl_seen = 0.0
+        MAX_LOAD_ATTEMPTS = 5
+        LOAD_RETRY_AFTER = 12
+        LOAD_STUCK_AFTER = 6
+
+        page_url = getattr(args, "url", "") or ""
+        source_url = getattr(args, "media_url", "") or page_url
+        title = session.title or "Streaming LAN Cast"
+        guard_load = not getattr(args, "others", False) if args else True
+        card = None
+        if args and getattr(args, "meta", False):
+            card = _cast_card(page_url or source_url, title, getattr(args, "thumb", ""))
+
+        def _play(url, ct, **kw):
+            if card:
+                kw.setdefault("metadata", card)
+                kw["title"] = card["title"]
+            else:
+                kw["title"] = "Streaming LAN Cast"
+            if guard_load and "guard=1" not in url:
+                url += ("&" if "?" in url else "?") + "guard=1"
+            self.mc.play_media(url, ct, **kw)
+
+        extra = session.extra or {}
+        yt_ff = extra.get("yt_ff")
+        yt_dl = extra.get("yt_dl")
+        yt_dir = extra.get("yt_dir")
+        yt_fname = extra.get("yt_fname", "full.mp4")
+        yt_vod_reloaded = (yt_ff is None) or (yt_ff.poll() is not None)
+        yt_switch_at = 0.0
+        yt_pos_at_switch = 0.0
+        yt_file_failed = False
+        tc_dur = extra.get("tc_dur")
+
+        stream_type = "BUFFERED" if session.is_vod else "LIVE"
+        hls_url = session.local_url
+        sw_sep = "&" if "?" in hls_url else "?"
+        hls_url_sw = hls_url + sw_sep + "sw=1"
+        cur_src = "live"
+
+        while True:
+            time.sleep(POLL)
+            try:
+                connected = bool(self.cc.socket_client and self.cc.socket_client.is_connected)
+            except Exception:
+                connected = True
+            if not connected:
+                now = time.monotonic()
+                if lost_at == 0.0:
+                    lost_at = lost_log_at = now
+                    log("cast: control connection to the TV dropped; waiting for it to come back")
+                elif now - lost_at > RECONNECT_FOR:
+                    log(f"cast: control connection lost for {RECONNECT_FOR}s; shutting down")
+                    break
+                elif now - lost_log_at > 20:
+                    lost_log_at = now
+                    log(f"cast: still waiting for the TV ({int(now - lost_at)}s)")
+                continue
+
+            came_back = lost_at != 0.0
+            if came_back:
+                log(f"cast: control connection back after {int(time.monotonic() - lost_at)}s")
+                lost_at = 0.0
+                for _ in range(10):
+                    if getattr(self.cc, "app_id", None) is not None:
+                        break
+                    time.sleep(0.5)
+
+            app = getattr(self.cc, "app_id", None)
+            if app != _CAST_RECEIVER_APP:
+                if came_back and relaunches < MAX_RELAUNCHES and played:
+                    relaunches += 1
+                    log(f"cast: TV came back without receiver; launching again ({relaunches}/{MAX_RELAUNCHES})")
+                    try:
+                        self.launch_app()
+                    except Exception as e:
+                        log(f"cast: launch_app failed: {e}")
+                        break
+                    pos = 0.0
+                    try:
+                        self.mc.update_status()
+                        pos = float(self.mc.status.current_time or 0)
+                    except Exception:
+                        pass
+                    try:
+                        if pos > 0:
+                            _play(hls_url_sw, session.mime_type, title=title, stream_type=stream_type,
+                                  current_time=max(0.0, pos - 2))
+                        else:
+                            _play(hls_url_sw, session.mime_type, title=title, stream_type=stream_type)
+                        last_load_at = time.monotonic()
+                    except Exception as e:
+                        log(f"cast: reload after relaunch failed: {e}")
+                    continue
+                log(f"cast: receiver no longer active on the TV (app={app}); shutting down")
+                break
+
+            st = self.slc.last.get("state") if self.slc and self.slc.last else None
+            if st == "playing" and not played:
+                played = True
+                log(f"cast: playing (receiver rx={self.slc.last.get('ver')})")
+            if st == "playing":
+                if playing_since == 0.0:
+                    playing_since = time.monotonic()
+                elif mid_reloads and (time.monotonic() - playing_since) > 300:
+                    mid_reloads = 0
+            else:
+                playing_since = 0.0
+
+            if played and st in ("playing", "buffering", "paused"):
+                try:
+                    t = float(self.slc.last.get("t") or 0)
+                except (TypeError, ValueError):
+                    t = 0.0
+                if t > 0:
+                    seen_t = (t, cur_src)
+
+            # Full-seek hand-off: local file landed or remux finished
+            if not yt_vod_reloaded and tc_dur is None and yt_dir:
+                file_ready = (not yt_file_failed and yt_dl is not None and yt_dl.poll() == 0
+                              and os.path.exists(os.path.join(yt_dir, yt_fname)))
+                hls_done = yt_ff is not None and yt_ff.poll() == 0
+                if file_ready or hls_done:
+                    yt_vod_reloaded = True
+                    pos = 0.0
+                    try:
+                        self.mc.update_status()
+                        time.sleep(0.3)
+                        pos = float(self.mc.status.current_time or 0)
+                    except Exception:
+                        pass
+                    ip = lan_ip(self.tv)
+                    port = getattr(args, "port", 8088) if args else 8088
+                    nurl = f"http://{ip}:{port}/{yt_fname}?vod=1" if file_ready else hls_url
+                    nct = (("video/webm" if yt_fname.endswith(".webm") else "video/mp4")
+                           if file_ready else "application/x-mpegurl")
+                    try:
+                        _play(nurl, nct, title=title, stream_type="BUFFERED",
+                              current_time=max(0.0, pos - 1))
+                        last_load_at = time.monotonic()
+                        log(f"cast: {'full file landed' if file_ready else 'remux finished'} -> "
+                            f"reloading seekable at t={int(pos)}s")
+                        if file_ready:
+                            yt_switch_at = time.monotonic()
+                            yt_pos_at_switch = pos
+                    except Exception as e:
+                        log(f"cast: seekable reload failed: {type(e).__name__}: {str(e)[:60]}")
+
+            if yt_switch_at and not yt_file_failed:
+                e = self.slc.last.get("err") if self.slc and self.slc.last else None
+                dt = time.monotonic() - yt_switch_at
+                bad = (e and e.startswith("shaka/") and dt > 4) or (st == "idle" and dt > 12)
+                if bad:
+                    yt_file_failed = True
+                    yt_dl = None
+                    yt_vod_reloaded = False
+                    yt_switch_at = 0.0
+                    try:
+                        _play(hls_url, "application/x-mpegurl", title=title,
+                              stream_type="BUFFERED", current_time=max(0.0, yt_pos_at_switch - 1))
+                        last_load_at = time.monotonic()
+                        log(f"cast: downloaded file failed ({e or st}); back to stream remux")
+                    except Exception as ex:
+                        log(f"cast: fallback reload failed: {ex}")
+                elif dt > 25:
+                    yt_switch_at = 0.0
+                    if yt_ff is not None and yt_ff.poll() is None:
+                        yt_ff.terminate()
+                    log("cast: seekable file confirmed")
+
+            err = self.slc.last.get("err") if self.slc and self.slc.last else None
+            if err and err != last_err:
+                log(f"cast: receiver err -> {err}")
+                last_err = err
+                err_changed_at = time.monotonic()
+
+            if not played:
+                buf_now = 0.0
+                if self.slc and self.slc.last and self.slc.last.get("cov"):
+                    try:
+                        buf_now = float(self.slc.last.get("buf") or 0)
+                    except (TypeError, ValueError):
+                        buf_now = 0.0
+                if buf_now > deepest_buf:
+                    deepest_buf = buf_now
+                    last_progress_at = time.monotonic()
+                if _SEG_SERVED["at"] > last_progress_at:
+                    last_progress_at = _SEG_SERVED["at"]
+
+                now = time.monotonic()
+                if (load_attempts < MAX_LOAD_ATTEMPTS and (now - last_load_at) > LOAD_RETRY_AFTER
+                        and (now - last_progress_at) > LOAD_STUCK_AFTER):
+                    load_attempts += 1
+                    log(f"cast: load never started ({err or 'nothing reported'}); "
+                        f"auto-retry {load_attempts}/{MAX_LOAD_ATTEMPTS}")
+                    try:
+                        _play(session.local_url, session.mime_type, title=title, stream_type=stream_type)
+                        last_load_at = last_progress_at = time.monotonic()
+                        deepest_buf = -1.0
+                    except Exception as e:
+                        log(f"cast: auto-retry LOAD send failed: {e}")
+                elif load_attempts >= MAX_LOAD_ATTEMPTS and not gave_up:
+                    gave_up = True
+                    log(f"cast: still failing after {MAX_LOAD_ATTEMPTS} loads; source may be down or slow")
+
+            # Mid-play error recovery
+            if (played and st == "idle" and err and err.startswith("shaka/")
+                    and err_changed_at and (time.monotonic() - err_changed_at) < 30
+                    and mid_reloads < MAX_MID_RELOADS):
+                mid_reloads += 1
+                pos = 0.0
+                if session.is_vod:
+                    try:
+                        self.mc.update_status()
+                        pos = float(self.mc.status.current_time or 0)
+                    except Exception:
+                        pass
+                log(f"cast: stream errored mid-play ({err.split(' ')[0]}); reloading ({mid_reloads}/{MAX_MID_RELOADS})"
+                    + (f" at t={int(pos)}s" if pos else ""))
+                try:
+                    if pos > 0:
+                        _play(hls_url_sw, session.mime_type, title=title, stream_type=stream_type,
+                              current_time=max(0.0, pos - 2))
+                    else:
+                        _play(hls_url_sw, session.mime_type, title=title, stream_type=stream_type)
+                    last_load_at = time.monotonic()
+                except Exception as e:
+                    log(f"cast: mid-play reload failed: {e}")
+                err_changed_at = 0.0
+
+            # Popup ctl file requests
+            try:
+                cmt = os.path.getmtime(PROXY_CTL_FILE)
+            except OSError:
+                cmt = 0.0
+            if cmt and cmt != _ctl_seen:
+                _ctl_seen = cmt
+                try:
+                    with open(PROXY_CTL_FILE, encoding="utf-8") as cf:
+                        creq = json.load(cf)
+                except Exception:
+                    creq = {}
+                if creq.get("go") == "seek":
+                    try:
+                        t = max(0.0, float(creq.get("t") or 0))
+                    except (TypeError, ValueError):
+                        t = 0.0
+                    log(f"cast: moving to t={int(t)}s within this cast")
+                    try:
+                        _play(hls_url_sw, session.mime_type, title=title, stream_type="BUFFERED",
+                              current_time=t)
+                        last_load_at = time.monotonic()
+                    except Exception as e:
+                        log(f"cast: move failed: {e}")
+                elif creq.get("go") == "live":
+                    log("cast: back to live edge")
+                    try:
+                        _play(hls_url_sw, session.mime_type, title=title, stream_type="LIVE")
+                        last_load_at = time.monotonic()
+                    except Exception as e:
+                        log(f"cast: live load failed: {e}")
+
+            if self.slc and self.slc.last:
+                stalls = int(self.slc.last.get("stalls") or 0)
+                if stalls > last_stalls:
+                    log(f"cast: receiver stall (#{stalls}, state {st})")
+                    last_stalls = stalls
+                tele += 1
+                if tele >= 7:
+                    tele = 0
+                    log(f"cast: telemetry rx={self.slc.last.get('ver')} state={st} buf={self.slc.last.get('buf')}s "
+                        f"t={self.slc.last.get('t')} stalls={stalls} err={self.slc.last.get('err')}")
+
+    def stop(self):
+        try:
+            if getattr(self.cc, "app_id", None) == _CAST_RECEIVER_APP:
+                try:
+                    if self.slc:
+                        self.slc.send_message({"type": "stop"})
+                except Exception:
+                    pass
+                self.cc.quit_app()
+        except Exception:
+            pass
+        try:
+            if self.cc:
+                self.cc.disconnect()
+        except Exception:
+            pass
+
+
+def run_cast(args):
+    """Cast media to Google Cast device using Unified Media Engine."""
+    if not args.managed:
+        kill_previous_proxy()
+    _arm_pidfile_cleanup()
+
+    ip = lan_ip(args.tv)
+    caps = DeviceCaps(can_dash=True, can_hls=True, needs_clean_url=False,
+                      supported_codecs={"avc", "aac", "vp9"})
+    session = prepare_media_server(args, ip, caps, tv=args.tv)
+    driver = CastDriver(args.tv, port=args.cast_port, uuid=args.cast_uuid,
+                        model=args.cast_model, name=args.cast_name)
+
+    if not getattr(args, "no_awake", False):
+        held = _keep_awake(f"Casting to {args.cast_name or args.tv}")
+        log(f"keeping the computer awake ({held})" if held
+            else "could not ask the system to stay awake; it may sleep during the cast")
+
+    try:
+        driver.connect()
+        driver.play(session, args)
+        driver.monitor(session, args)
+    except KeyboardInterrupt:
+        log("cast: playback interrupted by user")
+    finally:
+        driver.stop()
+        session.cleanup()
+        _safe_unlink(PIDFILE)
+        clear_cast_state()
+        os._exit(0)
+
 
 
 def main():
