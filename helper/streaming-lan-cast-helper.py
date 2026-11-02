@@ -6881,15 +6881,254 @@ def run_cast(args):
     clear_cast_state()
     os._exit(0)
 
+# ==============================================================================
+# Unified Media Engine & Protocol Transport Drivers
+# ==============================================================================
+
+class DeviceCaps:
+    """Receiver hardware and demuxer capabilities for media format negotiation."""
+    def __init__(self, can_dash=False, can_hls=True, needs_clean_url=False, supported_codecs=None):
+        self.can_dash = can_dash
+        self.can_hls = can_hls
+        self.needs_clean_url = needs_clean_url
+        self.supported_codecs = supported_codecs or {"avc", "aac"}
+
+
+class MediaSession:
+    """Encapsulates a running local HTTP media server and its lifecycle."""
+    def __init__(self, local_url, mime_type, title, is_vod=False, duration=0.0,
+                 meta=None, httpd=None, cleanups=None):
+        self.local_url = local_url
+        self.mime_type = mime_type
+        self.title = title
+        self.is_vod = is_vod
+        self.duration = duration
+        self.meta = meta
+        self.httpd = httpd
+        self.cleanups = cleanups or []
+
+    def cleanup(self):
+        """Clean up background remuxing subprocesses, temp directories, and HTTP servers."""
+        for fn in self.cleanups:
+            try:
+                fn()
+            except Exception as e:
+                log(f"MediaSession cleanup error: {e}")
+        if self.httpd:
+            try:
+                self.httpd.shutdown()
+            except Exception:
+                pass
+
+
+def prepare_media_server(args, ip, caps, tv=""):
+    """Unified Media Engine: inspects the target media/page URL, negotiates optimal
+    renditions based on device capabilities, and launches the appropriate HTTP server.
+    
+    Returns a MediaSession instance."""
+    page_url = args.url or ""
+    media_url = args.media_url or ""
+    is_yt = any(h in (page_url or "") for h in ("youtube.com", "youtu.be"))
+
+    hdrs = [h for h in os.environ.get("SLC_HEADERS", "").split("\n") if h]
+    hdrs += list(args.add_header or [])
+    hmap = _headers_list_to_map(hdrs)
+    cfg = _write_header_config(hdrs)
+    cleanups = []
+    if cfg:
+        cleanups.append(lambda p=cfg: _safe_unlink(p))
+
+    sl_flags = ["--hls-live-edge", str(args.live_edge),
+                "--hls-segment-stream-data",
+                "--stream-segment-threads", str(args.threads),
+                "--hls-playlist-reload-time", "live-edge",
+                "--ringbuffer-size", args.ringbuffer]
+    extra_sl = ["--config", cfg] if cfg else []
+    if args.insecure:
+        extra_sl += ["--http-no-ssl-verify"]
+
+    source_url = media_url or page_url
+    target = _proto_target(media_url) if media_url else page_url
+
+    is_file = getattr(args, "src_kind", "") == "file"
+    if not is_file and not getattr(args, "src_kind", ""):
+        k, iv, ctnr, ll = _classify_source(source_url, hmap)
+        if k == "file":
+            is_file = True
+
+    vod = is_file or bool(getattr(args, "src_vod", False))
+
+    # YouTube VOD Resolution & Remux
+    yt_dir = None
+    yt_ff = None
+    yt = None
+    if not is_file and not media_url and is_yt:
+        qsel = getattr(args, "quality", "best") or "best"
+        im = re.match(r"itag:(\w+)$", qsel)
+        qm = re.match(r"(\d+)p?", qsel)
+        maxh = int(qm.group(1)) if qm else int(os.environ.get("SLC_YT_MAXH", "2160") or 2160)
+        codec_pref = "avc" if ("avc" in caps.supported_codecs and not caps.can_dash) else "any"
+        yt = _resolve_youtube(page_url, itag=im.group(1), codecs=codec_pref) if im else None
+        if not (yt and yt.get("kind") == "vod"):
+            yt = _resolve_youtube(page_url, max_h=maxh, codecs=codec_pref)
+        if yt and yt.get("kind") == "vod":
+            rf = tempfile.mkdtemp(prefix="slc-yt-")
+            proc = _start_youtube_remux(yt, rf)
+            if proc:
+                log(f"media: youtube VOD -> ffmpeg HLS remux ({yt.get('height')}p)")
+                ready = False
+                for _ in range(60):  # up to 30s
+                    if os.path.exists(os.path.join(rf, "index.m3u8")) and                        any(fn.startswith("seg") for fn in os.listdir(rf)):
+                        ready = True
+                        break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.5)
+                if ready:
+                    yt_dir = rf
+                    yt_ff = proc
+                    def _cleanup_yt(p=proc, d=rf):
+                        try:
+                            p.terminate()
+                            p.wait(timeout=2)
+                        except Exception:
+                            try:
+                                p.kill()
+                            except Exception:
+                                pass
+                        shutil.rmtree(d, ignore_errors=True)
+                    cleanups.append(_cleanup_yt)
+                else:
+                    log("media: youtube remux produced no output (ffmpeg failed); falling back")
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    shutil.rmtree(rf, ignore_errors=True)
+
+    # 1. On-demand Direct Video File (byte-range sliced streaming)
+    if is_file:
+        u_ext = source_url.split("?")[0].lower()
+        ext = "webm" if u_ext.endswith(".webm") else "mp4"
+        mime = f"video/{ext}"
+        local_url = f"http://{ip}:{args.port}/video.{ext}"
+        title = args.title or page_url
+        meta = didl_vod(local_url, title, mime)
+        handler = make_file_vod_handler(source_url, hmap, tv=tv, mime=mime)
+        httpd = ThreadingHTTPServer((ip, args.port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"media: on-demand direct file HTTP proxy at {local_url} ({mime})")
+        return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
+                            meta=meta, httpd=httpd, cleanups=cleanups)
+
+    # 2. On-demand YouTube HLS Event Remux
+    elif yt_dir is not None:
+        local_url = f"http://{ip}:{args.port}/index.m3u8"
+        mime = "application/vnd.apple.mpegurl"
+        title = args.title or f"{yt.get('height')}p: {page_url}"
+        meta = didl_vod(local_url, title, mime)
+        handler = _make_dir_server(yt_dir, tv=tv)
+        httpd = ThreadingHTTPServer((ip, args.port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"media: on-demand YouTube HLS server at {local_url} ({yt.get('height')}p)")
+        return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
+                            meta=meta, httpd=httpd, cleanups=cleanups)
+
+    # 3. Generic Spooled VOD
+    elif vod:
+        remux = _ffmpeg_bin() if is_yt else None
+        shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)
+        os.makedirs(VOD_SPOOL_DIR, exist_ok=True)
+        cleanups.append(lambda: shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True))
+        spool = VodSpool(_streamlink_cmd(*sl_flags, *extra_sl, "--stdout", "--", target, args.quality),
+                         os.path.join(VOD_SPOOL_DIR, "source"), remux=remux or "")
+        t0 = time.monotonic()
+        spool.wait_past(float("inf"), timeout=VOD_PULL_WAIT)
+        log(f"media: vod {'pulled' if spool.done else 'still pulling after'} {time.monotonic() - t0:.0f}s "
+            f"({spool.size // 1024}KB) before Play")
+        ext = 'mp4' if spool.mime == 'video/mp4' else 'ts'
+        mime = spool.mime or MIME
+        local_url = f"http://{ip}:{args.port}/video.{ext}"
+        title = args.title or page_url
+        meta = didl_vod(local_url, title, mime)
+        handler = make_vod_handler(spool, tv=tv)
+        httpd = ThreadingHTTPServer((ip, args.port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"media: on-demand spooled HTTP server at {local_url} ({mime}, quality={args.quality})")
+        return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
+                            meta=meta, httpd=httpd, cleanups=cleanups)
+
+    # 4. Continuous Live Stream Pipe (chunked MPEG-TS)
+    else:
+        remux = _ffmpeg_bin() if is_yt else None
+        local_url = f"http://{ip}:{args.port}/live.ts"
+        mime = "video/mp2t"
+        title = args.title or f"LIVE: {page_url}"
+        handler = make_handler(target, args.quality, sl_flags, extra_sl, tv=tv, remux=remux or "")
+        httpd = ThreadingHTTPServer((ip, args.port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"media: live HTTP server at {local_url} (live-edge={args.live_edge}, quality={args.quality}"
+            + (", remuxed with a clock" if remux else "") + ")")
+        return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=False,
+                            meta=None, httpd=httpd, cleanups=cleanups)
+
+
+class DlnaDriver:
+    """Hardware transport adapter for DLNA / UPnP AVTransport renderers."""
+    def __init__(self, tv, control_url=""):
+        self.tv = tv
+        self.control_url = control_url or _dlna_control_for(tv, "")
+        if not self.control_url:
+            raise RuntimeError(f"dlna: {tv} serves no device description discovery can reach")
+
+    def play(self, session: MediaSession):
+        set_and_play(self.control_url, session.local_url, session.title, meta=session.meta)
+        log(f"dlna: pushed ({'on-demand' if session.is_vod else 'live'}). Ctrl+C stops playback.")
+
+    def monitor(self, session: MediaSession):
+        played, gone, retries = False, 0, 0
+        active_states = ("PLAYING", "TRANSITIONING") + (("PAUSED_PLAYBACK",) if session.is_vod else ())
+        patience = 8 if session.is_vod else 3
+        try:
+            while True:
+                time.sleep(2)
+                st = transport_state(self.control_url)
+                if st in active_states:
+                    played, gone, retries = True, 0, 0
+                elif played:
+                    gone += 1
+                    if gone >= patience:
+                        if st in ("STOPPED", "NO_MEDIA", "NO_MEDIA_PRESENT"):
+                            el = time.monotonic() - _PUSH["since"] if _PUSH["since"] else 0.0
+                            log("TV stopped externally; shutting down proxy"
+                                + (f" (it took {_PUSH['sent'] // 1024}KB in {el:.0f}s; the source had delivered "
+                                   f"{_PUSH['media']:.0f}s of media; {_PUSH['queued'] // 1024}KB were waiting)"
+                                   if _PUSH["since"] else ""))
+                            break
+                        if retries >= DLNA_MAX_RETRIES:
+                            log(f"DLNA: renderer unreachable after {DLNA_MAX_RETRIES} retries; shutting down")
+                            break
+                        retries += 1
+                        gone = 0
+                        log(f"DLNA: renderer unreachable, state {st[:60]} (re-push retry {retries}/{DLNA_MAX_RETRIES})")
+                        try:
+                            self.play(session)
+                        except Exception:
+                            pass
+        except KeyboardInterrupt:
+            try:
+                soap(self.control_url, "Stop", "<InstanceID>0</InstanceID>")
+            except Exception:
+                pass
+
+
 def run_proxy(args):
     control_url = _dlna_control_for(args.tv, getattr(args, "dlna_control", ""))
     if not control_url:
-        # Nothing to drive: the set is off, on another network, or serves its description somewhere
-        # discovery did not find. The cast ends here with an error the popup picks up.
         log(f"dlna: {args.tv} serves no device description discovery can reach; is the TV on and on this network?")
         try:
-            with open(PROXY_ERR_FILE, "w", encoding="utf-8") as _ef:
-                json.dump({"code": 503, "ts": time.time()}, _ef)
+            with open(PROXY_ERR_FILE, "w", encoding="utf-8") as ef:
+                json.dump({"code": 503, "ts": time.time()}, ef)
         except OSError:
             pass
         _safe_unlink(PIDFILE)
@@ -6898,190 +7137,30 @@ def run_proxy(args):
     log(f"TV AVTransport: {control_url}")
 
     if not args.managed:
-        kill_previous_proxy()  # standalone re-run resyncs to live edge (control server does this itself)
+        kill_previous_proxy()
     _arm_pidfile_cleanup()
+
     ip = lan_ip(args.tv)
-    local_url = f"http://{ip}:{args.port}/live.ts"
-    sl_flags = ["--hls-live-edge", str(args.live_edge),
-                "--hls-segment-stream-data",
-                "--stream-segment-threads", str(args.threads),
-                "--hls-playlist-reload-time", "live-edge",
-                "--ringbuffer-size", args.ringbuffer]
-    # a sniffed direct media URL (from the extension) takes precedence over resolving the page;
-    # prefix the protocol plugin so streamlink uses it regardless of the URL's extension/query.
-    target = _proto_target(args.media_url) if args.media_url else args.url
-    extra_sl = []
-    # replay headers arrive via env (SLC_HEADERS, set by the control server) or --add-header
-    # (standalone CLI). Route them through a private 0600 --config file so a Cookie never
-    # sits in this process's or streamlink's argv (/proc/<pid>/cmdline is world-readable).
-    hdrs = [h for h in os.environ.get("SLC_HEADERS", "").split("\n") if h]
-    hdrs += list(args.add_header or [])
-    cfg = _write_header_config(hdrs)
-    if cfg:
-        extra_sl += ["--config", cfg]
-        atexit.register(lambda p=cfg: _safe_unlink(p))
-    if args.insecure:
-        extra_sl += ["--http-no-ssl-verify"]
-    # YouTube's live segments carry no PCR clock, and a television's demuxer may not play such a
-    # stream for long; rewritten through ffmpeg on the way, the stream gets a clock and regular
-    # tables with the same codecs.
-    _remux = _ffmpeg_bin() if any(h in (args.url or "") for h in ("youtube.com", "youtu.be")) else None
-    source_url = args.media_url or args.url
-    is_file = getattr(args, "src_kind", "") == "file"
-    if not is_file and not getattr(args, "src_kind", ""):
-        _hmap = _headers_list_to_map(hdrs)
-        _k, _iv, _ctnr, _ll = _classify_source(source_url, _hmap)
-        if _k == "file":
-            is_file = True
+    caps = DeviceCaps(can_dash=False, can_hls=True, needs_clean_url=True, supported_codecs={"avc", "aac"})
+    session = prepare_media_server(args, ip, caps, tv=args.tv)
+    driver = DlnaDriver(args.tv, control_url=control_url)
 
-    vod = is_file or bool(getattr(args, "src_vod", False))
-    _meta = None
-    _yt_dir = None
-    _yt_ff = None
-    if not is_file and not args.media_url and any(h in (args.url or "") for h in ("youtube.com", "youtu.be")):
-        _qsel = getattr(args, "quality", "best") or "best"
-        _im = re.match(r"itag:(\w+)$", _qsel)
-        _qm = re.match(r"(\d+)p?", _qsel)
-        _maxh = int(_qm.group(1)) if _qm else int(os.environ.get("SLC_YT_MAXH", "2160") or 2160)
-        yt = _resolve_youtube(args.url, itag=_im.group(1), codecs="avc") if _im else None
-        if not (yt and yt.get("kind") == "vod"):
-            yt = _resolve_youtube(args.url, max_h=_maxh, codecs="avc")
-        if yt and yt.get("kind") == "vod":
-            _rf = tempfile.mkdtemp(prefix="slc-yt-dlna-")
-            _proc = _start_youtube_remux(yt, _rf)
-            if _proc:
-                log(f"dlna: youtube VOD -> ffmpeg HLS remux ({yt.get('height')}p)")
-                _ready = False
-                for _ in range(60):     # up to 30s
-                    if os.path.exists(os.path.join(_rf, "index.m3u8")) and \
-                       any(fn.startswith("seg") for fn in os.listdir(_rf)):
-                        _ready = True
-                        break
-                    if _proc.poll() is not None:
-                        break
-                    time.sleep(0.5)
-                if _ready:
-                    _yt_dir = _rf
-                    _yt_ff = _proc
-                    atexit.register(shutil.rmtree, _yt_dir, True)
-                else:
-                    log("dlna: youtube remux produced no output (ffmpeg failed); falling back")
-                    try:
-                        _proc.terminate()
-                    except Exception:
-                        pass
-                    shutil.rmtree(_rf, ignore_errors=True)
-
-    if is_file:
-        u_ext = source_url.split("?")[0].lower()
-        ext = "webm" if u_ext.endswith(".webm") else "mp4"
-        mime = f"video/{ext}"
-        local_url = f"http://{ip}:{args.port}/video.{ext}"
-        _meta = didl_vod(local_url, args.title or args.url, mime)
-        httpd = ThreadingHTTPServer((ip, args.port),
-                                    make_file_vod_handler(source_url, _headers_list_to_map(hdrs), tv=args.tv, mime=mime))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        log(f"on-demand direct file HTTP proxy at {local_url} ({mime})")
-    elif _yt_dir is not None:
-        vod = True
-        local_url = f"http://{ip}:{args.port}/index.m3u8"
-        _title = args.title or f"{yt.get('height')}p: {args.url}"
-        _meta = didl_vod(local_url, _title, "application/vnd.apple.mpegurl")
-        httpd = ThreadingHTTPServer((ip, args.port), _make_dir_server(_yt_dir, tv=args.tv))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        log(f"on-demand YouTube HLS server at {local_url} ({yt.get('height')}p)")
-    elif vod:
-        # On-demand: pull the whole source once into a file and serve that, so a renderer that resumes
-        # or seeks by byte range gets the bytes it asked for (the live pipe can only start over).
-        shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)   # a previous cast's file, if one was left
-        os.makedirs(VOD_SPOOL_DIR, exist_ok=True)
-        atexit.register(shutil.rmtree, VOD_SPOOL_DIR, True)
-        spool = VodSpool(_streamlink_cmd(*sl_flags, *extra_sl, "--stdout", "--", target, args.quality),
-                         os.path.join(VOD_SPOOL_DIR, "source"), remux=_remux or "")
-        # A renderer reads the end of the file before it plays (a TS file's length is its last timestamp);
-        # if the end is not there yet it gives up and takes what it has for the whole video. So Play
-        # waits for the pull, which runs far faster than real time, up to VOD_PULL_WAIT.
-        _t0 = time.monotonic()
-        spool.wait_past(float("inf"), timeout=VOD_PULL_WAIT)
-        log(f"vod: {'pulled' if spool.done else 'still pulling after'} {time.monotonic() - _t0:.0f}s "
-            f"({spool.size // 1024}KB) before Play")
-        local_url = f"http://{ip}:{args.port}/video.{'mp4' if spool.mime == 'video/mp4' else 'ts'}"
-        _meta = didl_vod(local_url, args.title or args.url, spool.mime or MIME)
-        httpd = ThreadingHTTPServer((ip, args.port), make_vod_handler(spool, tv=args.tv))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        log(f"on-demand HTTP server at {local_url} ({spool.mime or 'nothing yet'}, quality={args.quality}"
-            + (", remuxed with a clock" if _remux else "") + ")")
-    else:
-        httpd = ThreadingHTTPServer((ip, args.port), make_handler(target, args.quality, sl_flags, extra_sl, tv=args.tv,
-                                                                  remux=_remux or ""))
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        log(f"live HTTP server at {local_url} (live-edge={args.live_edge}, quality={args.quality}"
-            + (", remuxed with a clock" if _remux else "") + ")")
-    _title = args.title or (f"{yt.get('height')}p: {args.url}" if _yt_dir else (args.url if is_file else f"LIVE: {args.url}"))
-    set_and_play(control_url, local_url, _title, meta=_meta)
-    log("pushed (on-demand direct file)." if is_file else ("pushed (on-demand YouTube)." if _yt_dir else ("pushed (on-demand)." if vod else "pushed (live). Ctrl+C stops the server and playback.")))
     if not getattr(args, "no_awake", False):
-        _held = _keep_awake(f"Casting to {args.tv}")
-        log(f"keeping the computer awake ({_held})" if _held
+        held = _keep_awake(f"Casting to {args.tv}")
+        log(f"keeping the computer awake ({held})" if held
             else "could not ask the system to stay awake; it may sleep during the cast")
-    played, gone, retries = False, 0, 0
-    DLNA_MAX_RETRIES = 3
-    # On-demand, a pause is the viewer's doing, not a dropout, and a re-push would restart the video
-    # from its start: pausing counts as active, and only a longer silence re-pushes.
-    _active = ("PLAYING", "TRANSITIONING") + (("PAUSED_PLAYBACK",) if vod else ())
-    _patience = 8 if vod else 3
+
     try:
-        while True:
-            time.sleep(2)
-            st = transport_state(control_url)
-            if st in _active:
-                played, gone, retries = True, 0, 0   # TV is active (playing or buffering)
-            elif played:
-                gone += 1                        # not playing after it started
-                if gone >= _patience:  # ~6s (~16s on-demand)
-                    if st in ("STOPPED", "NO_MEDIA", "NO_MEDIA_PRESENT"):   # UPnP names it NO_MEDIA_PRESENT
-                        _el = time.monotonic() - _PUSH["since"] if _PUSH["since"] else 0.0
-                        log("TV stopped externally; shutting down proxy"    # clean stop -> user stopped
-                            + (f" (it took {_PUSH['sent'] // 1024}KB in {_el:.0f}s; the source had delivered "
-                               f"{_PUSH['media']:.0f}s of media; {_PUSH['queued'] // 1024}KB were waiting)"
-                               if _PUSH["since"] else ""))
-                        break
-                    # st unreadable/error -> renderer briefly unreachable (a connection blip, not a
-                    # deliberate stop) -> re-push a few times before giving up, so it recovers.
-                    if retries >= DLNA_MAX_RETRIES:
-                        log(f"DLNA: renderer unreachable after {DLNA_MAX_RETRIES} retries; shutting down")
-                        break
-                    retries += 1; gone = 0
-                    log(f"DLNA: renderer unreachable, state {st[:60]} (re-push retry {retries}/{DLNA_MAX_RETRIES})")
-                    try:
-                        set_and_play(control_url, local_url, _title, meta=_meta)
-                    except Exception:
-                        pass
-    except KeyboardInterrupt:
+        driver.play(session)
+        driver.monitor(session)
+    finally:
+        session.cleanup()
         try:
-            soap(control_url, "Stop", "<InstanceID>0</InstanceID>")
-        except Exception:
+            os.remove(PIDFILE)
+        except OSError:
             pass
-    httpd.shutdown()
-    try:
-        os.remove(PIDFILE)
-    except OSError:
-        pass
-    if _yt_ff:
-        try:
-            _yt_ff.terminate()
-            _yt_ff.wait(timeout=2)
-        except Exception:
-            try:
-                _yt_ff.kill()
-            except Exception:
-                pass
-    if _yt_dir:
-        shutil.rmtree(_yt_dir, ignore_errors=True)
-    if vod and not is_file and not _yt_dir:
-        shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)   # os._exit skips atexit
-    clear_cast_state()   # clean auto-exit (TV stopped) -> drop the persisted cast so no phantom recovery
-    os._exit(0)
+        clear_cast_state()
+        os._exit(0)
 
 
 def main():
