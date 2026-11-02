@@ -312,6 +312,7 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
         return None
     if not isinstance(info, dict):
         return None
+    if info.get("is_live"):
         # YouTube live broadcast: extract official HLS master playlist URL (supports multi-bitrate & DVR)
         hls_master = None
         for f in info.get("formats") or []:
