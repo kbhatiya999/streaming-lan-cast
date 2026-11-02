@@ -1493,6 +1493,8 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
     seen = {"n": 0}
     hdrs = dict(headers or {})
     hdrs.setdefault("User-Agent", "Mozilla/5.0")
+    meta = {"size": 0, "mime": mime or "video/mp4"}
+
     try:
         import requests
         _sess = requests.Session()
@@ -1508,8 +1510,67 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
     _IMPERSONATE_OWNS = ("user-agent", "accept", "accept-encoding", "accept-language",
                          "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
 
+    def _fetch(h, stream=True):
+        if _sess is not None:
+            r = _sess.get(source_url, headers=h, stream=stream, timeout=15)
+            if r.status_code in (403, 410) and _cffi_sess is not None:
+                r.close()
+                ch = {k: v for k, v in h.items() if k.lower() not in _IMPERSONATE_OWNS}
+                r = _cffi_sess.get(source_url, headers=ch, stream=stream, timeout=15, impersonate="chrome")
+            return r
+        req = urllib.request.Request(source_url, headers=h)
+        try:
+            return urllib.request.urlopen(req, timeout=15)
+        except urllib.error.HTTPError as e:
+            return e
+
+    def _probe_meta():
+        if meta["size"] > 0:
+            return meta["size"], meta["mime"]
+        try:
+            h = dict(hdrs)
+            h["Range"] = "bytes=0-0"
+            r = _fetch(h, stream=True)
+            status = getattr(r, "status_code", getattr(r, "code", getattr(r, "status", 0)))
+            if r is not None and status in (200, 206):
+                cr = getattr(r, "headers", {}).get("Content-Range") or getattr(r, "headers", {}).get("content-range") or ""
+                m = re.match(r"bytes\s+\d+-\d+/(\d+)", cr)
+                if m:
+                    meta["size"] = int(m.group(1))
+                elif (getattr(r, "headers", {}).get("Content-Length") or getattr(r, "headers", {}).get("content-length") or "").isdigit():
+                    meta["size"] = int(getattr(r, "headers", {}).get("Content-Length") or getattr(r, "headers", {}).get("content-length"))
+                ct = getattr(r, "headers", {}).get("Content-Type") or getattr(r, "headers", {}).get("content-type")
+                if ct and ct.startswith("video/"):
+                    meta["mime"] = ct
+            if hasattr(r, "close"):
+                r.close()
+            if meta["size"] == 0:
+                # Retry probe without Range header (some CDNs reject Range on initial probe)
+                h2 = {k: v for k, v in hdrs.items() if k.lower() != "range"}
+                r2 = _fetch(h2, stream=True)
+                if r2 is not None:
+                    status2 = getattr(r2, "status_code", getattr(r2, "code", getattr(r2, "status", 0)))
+                    if status2 in (200, 206):
+                        clen = getattr(r2, "headers", {}).get("Content-Length") or getattr(r2, "headers", {}).get("content-length") or ""
+                        if clen.isdigit():
+                            meta["size"] = int(clen)
+                        ct = getattr(r2, "headers", {}).get("Content-Type") or getattr(r2, "headers", {}).get("content-type")
+                        if ct and ct.startswith("video/"):
+                            meta["mime"] = ct
+                    if hasattr(r2, "close"):
+                        r2.close()
+        except Exception as e:
+            log(f"vod file probe failed: {e}")
+        return meta["size"], meta["mime"]
+
     class FileVodHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def handle(self):
+            try:
+                super().handle()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def log_message(self, *a):
             pass
@@ -1528,56 +1589,49 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
                 self.send_error(403)
                 return
             req_range = self.headers.get("Range")
+            total_size, ct = _probe_meta()
+            m = re.match(r"bytes=(\d*)-(\d*)$", req_range.strip()) if req_range else None
+
             if seen["n"] < 40:
                 seen["n"] += 1
-                log(f"vod file: {self.command} {req_range or 'whole file'}")
-            up = None
+                log(f"vod file: {self.command} {req_range or 'whole file'} ({total_size // 1024}KB, {ct})")
+
             try:
-                h = dict(hdrs)
-                if req_range:
-                    h["Range"] = req_range
-                status = 200
-                uh = {}
-                body_it = ()
-                if _sess is not None:
-                    up = _sess.request("HEAD" if head else "GET", source_url, headers=h,
-                                       stream=not head, timeout=15)
-                    status = up.status_code
-                    uh = up.headers
-                    if status in (403, 410) and _cffi_sess is not None:
-                        try:
-                            up.close()
-                        except Exception:
-                            pass
-                        ch = {k: v for k, v in h.items() if k.lower() not in _IMPERSONATE_OWNS}
-                        up = _cffi_sess.request("HEAD" if head else "GET", source_url, headers=ch,
-                                                stream=not head, timeout=15, impersonate="chrome")
-                        status = up.status_code
-                        uh = up.headers
-                    body_it = up.iter_content(65536) if not head else ()
+                if not m or (not m.group(1) and not m.group(2)):
+                    # Whole file (or HEAD without Range): send 200 OK with total size
+                    self.send_response(200)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("transferMode.dlna.org", "Streaming")
+                    self.send_header("contentFeatures.dlna.org", DLNA_VOD_CF)
+                    if total_size > 0:
+                        self.send_header("Content-Length", str(total_size))
+                    self.send_header("Connection", "keep-alive" if total_size > 0 else "close")
+                    self.end_headers()
+                    if not head:
+                        self._stream_slices(0, total_size - 1 if total_size > 0 else None)
+                    return
+
+                # Range request
+                a, b = m.group(1), m.group(2)
+                if not a:  # suffix range bytes=-B
+                    start = max(0, total_size - int(b)) if total_size > 0 else 0
+                    end = total_size - 1 if total_size > 0 else None
                 else:
-                    req = urllib.request.Request(source_url, headers=h, method="HEAD" if head else "GET")
-                    try:
-                        up = urllib.request.urlopen(req, timeout=15)
-                        status = up.getcode() or 200
-                        uh = up.headers
-                    except urllib.error.HTTPError as e:
-                        status = e.code
-                        uh = e.headers
-                        up = e
-                    def _it(resp):
-                        while True:
-                            c = resp.read(65536)
-                            if not c:
-                                break
-                            yield c
-                    body_it = _it(up) if not head else ()
+                    start = int(a)
+                    end = int(b) if b else (total_size - 1 if total_size > 0 else None)
 
-                ct = mime or uh.get("Content-Type") or "video/mp4"
-                crange = uh.get("Content-Range")
-                clen = uh.get("Content-Length")
+                if total_size > 0 and start >= total_size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total_size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
 
-                self.send_response(status)
+                clen = (end - start + 1) if end is not None else None
+                crange = f"bytes {start}-{end}/{total_size if total_size > 0 else '*'}" if end is not None else None
+
+                self.send_response(206)
                 self.send_header("Content-Type", ct)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("transferMode.dlna.org", "Streaming")
@@ -1585,23 +1639,74 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
                 if crange:
                     self.send_header("Content-Range", crange)
                 if clen is not None:
-                    self.send_header("Content-Length", clen)
-                self.send_header("Connection", "close")
+                    self.send_header("Content-Length", str(clen))
+                self.send_header("Connection", "keep-alive")
                 self.end_headers()
 
-                if not head and status in (200, 206):
-                    for chunk in body_it:
-                        if not chunk:
-                            continue
-                        self.wfile.write(chunk)
+                if not head:
+                    self._stream_slices(start, end)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
-            finally:
-                if up is not None:
-                    try:
+
+        def _stream_slices(self, start, end):
+            pos = start
+            SLICE_MAX = 5 * 1024 * 1024  # 5 MB per upstream range request
+            while end is None or pos <= end:
+                want_end = min(end, pos + SLICE_MAX - 1) if end is not None else (pos + SLICE_MAX - 1)
+                h = dict(hdrs)
+                h["Range"] = f"bytes={pos}-{want_end}"
+                up = _fetch(h, stream=True)
+                if up is None:
+                    break
+                status = getattr(up, "status_code", getattr(up, "code", getattr(up, "status", 0)))
+                if status not in (200, 206):
+                    if hasattr(up, "close"):
                         up.close()
-                    except Exception:
-                        pass
+                    break
+                if status == 200 and pos != 0:
+                    if hasattr(up, "close"):
+                        up.close()
+                    break
+                bytes_in_slice = 0
+                if hasattr(up, "iter_content"):
+                    for chunk in up.iter_content(262144):
+                        if not chunk:
+                            continue
+                        if end is not None and pos + len(chunk) > end + 1:
+                            chunk = chunk[:(end + 1 - pos)]
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        pos += len(chunk)
+                        bytes_in_slice += len(chunk)
+                        if end is not None and pos > end:
+                            break
+                else:
+                    while True:
+                        chunk = up.read(262144)
+                        if not chunk:
+                            break
+                        if end is not None and pos + len(chunk) > end + 1:
+                            chunk = chunk[:(end + 1 - pos)]
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        pos += len(chunk)
+                        bytes_in_slice += len(chunk)
+                        if end is not None and pos > end:
+                            break
+                if hasattr(up, "close"):
+                    up.close()
+                if status == 200:
+                    break
+                if bytes_in_slice == 0:
+                    break
+                cr = getattr(up, "headers", {}).get("Content-Range") or getattr(up, "headers", {}).get("content-range") or ""
+                m_tot = re.match(r"bytes\s+\d+-\d+/(\d+)", cr)
+                if m_tot and meta["size"] == 0:
+                    meta["size"] = int(m_tot.group(1))
+                if end is None and m_tot and pos >= int(m_tot.group(1)):
+                    break
 
     return FileVodHandler
 
