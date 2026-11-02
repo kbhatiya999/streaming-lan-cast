@@ -99,6 +99,12 @@ def run_proxy(args):
     try:
         driver.play(session)
         driver.monitor(session)
+    except KeyboardInterrupt:
+        log("dlna: playback interrupted by user")
+    except Exception as e:
+        log(f"dlna: fatal error: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
     finally:
         session.cleanup()
         try:
@@ -133,6 +139,10 @@ def run_cast(args):
         driver.monitor(session, args)
     except KeyboardInterrupt:
         log("cast: playback interrupted by user")
+    except Exception as e:
+        log(f"cast: fatal error: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
     finally:
         driver.stop()
         session.cleanup()

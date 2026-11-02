@@ -7,7 +7,7 @@ import time
 import urllib.parse
 from uuid import UUID
 
-from ..config import PROXY_CTL_FILE
+from ..config import PROXY_CTL_FILE, _SEG_SERVED
 from ..core.session import MediaSession
 from ..utils import (
     _empty_cast_state,
