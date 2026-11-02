@@ -112,7 +112,11 @@ LOG_MAX = 50 * 1024 * 1024   # at this size the log rotates to LOGFILE.old (fres
 # Advertised on the HTTP response so the renderer treats it as a LIVE, non-seekable
 # broadcast (OP=00 = no seek; sender-paced / sliding-window live flags).
 DLNA_LIVE_CF = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=8D500000000000000000000000000000"
+# An on-demand source is served as a file instead: byte-seekable (OP=01), streaming transfer.
+DLNA_VOD_CF = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 MIME = "video/mpeg"
+VOD_SPOOL_DIR = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-vod")   # one cast's file at a time
+VOD_PULL_WAIT = 60   # seconds to let an on-demand pull finish before Play (a renderer reads the file's end first)
 IS_WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WIN else 0   # CREATE_NO_WINDOW on Windows; 0 (no-op) on macOS/Linux
 FROZEN = getattr(sys, "frozen", False)    # True inside the PyInstaller bundle (single-exe build)
@@ -1038,11 +1042,15 @@ def didl(stream_url, title):
     return _didl(stream_url, title, cls, proto)
 
 
-def set_and_play(control_url, url, title):
+def didl_vod(stream_url, title, mime):
+    return _didl(stream_url, title, "object.item.videoItem", f"http-get:*:{mime}:{DLNA_VOD_CF}")
+
+
+def set_and_play(control_url, url, title, meta=None):
     log("SetAVTransportURI ...")
     soap(control_url, "SetAVTransportURI",
          f"<InstanceID>0</InstanceID><CurrentURI>{html.escape(url)}</CurrentURI>"
-         f"<CurrentURIMetaData>{html.escape(didl(url, title))}</CurrentURIMetaData>")
+         f"<CurrentURIMetaData>{html.escape(meta or didl(url, title))}</CurrentURIMetaData>")
     time.sleep(0.8)
     log("Play ...")
     try:
@@ -1319,6 +1327,283 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
             log(f"proxy: stream ended (sent {state['grand']} bytes over {state['gen']} streamlink runs)")
 
     return LiveHandler
+
+
+class VodSpool:
+    """An on-demand source pulled once into a local file, so it can be served as a file.
+
+    streamlink delivers an on-demand stream far faster than real time and then ends, which the live
+    pipe can only drop or replay from the start. Kept on disk, every byte stays available: a renderer
+    that resumes or seeks by byte range ("bytes=N-") gets the bytes it asked for."""
+
+    def __init__(self, cmd, path, remux=""):
+        self.path = path
+        self.size = 0                  # bytes written so far
+        self.done = False              # the source has ended (or failed)
+        self.mime = ""                 # read from the first bytes: MPEG-TS or (fragmented) MP4
+        self.cv = threading.Condition()
+        threading.Thread(target=self._fill, args=(cmd, remux), daemon=True).start()
+
+    def _fill(self, cmd, remux):
+        errf = tempfile.TemporaryFile()
+        procs = []
+        try:
+            sl = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, creationflags=NO_WINDOW)
+            procs.append(sl)
+            out = sl.stdout
+            if remux:
+                ff = subprocess.Popen([remux, "-v", "error", "-nostdin", "-i", "pipe:0", "-c", "copy",
+                                       "-f", "mpegts", "pipe:1"],
+                                      stdin=sl.stdout, stdout=subprocess.PIPE, stderr=errf,
+                                      creationflags=NO_WINDOW)
+                sl.stdout.close()
+                procs.append(ff)
+                out = ff.stdout
+            with open(self.path, "wb") as f:
+                while True:
+                    chunk = out.read(188 * 350)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    f.flush()
+                    with self.cv:
+                        if not self.mime:
+                            self.mime = MIME if chunk[:1] == b"\x47" else "video/mp4"
+                        self.size += len(chunk)
+                        self.cv.notify_all()
+        except Exception as e:
+            log(f"vod: pulling the source failed: {type(e).__name__}: {str(e)[:80]}")
+        finally:
+            for proc in procs:
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+            with self.cv:
+                self.done = True
+                self.cv.notify_all()
+            if self.size:
+                log(f"vod: source pulled in full ({self.size // 1024}KB) into {self.path}")
+            else:
+                errf.seek(0)
+                _tail = " | ".join(ln.strip() for ln in errf.read().decode("utf-8", "replace").splitlines()[-3:])
+                log(f"vod: the source delivered nothing: {_tail[-240:]}")
+            errf.close()
+
+    def wait_past(self, pos, timeout=None):
+        """Wait until byte `pos` is on disk or the source has ended; True if `pos` is available."""
+        with self.cv:
+            self.cv.wait_for(lambda: self.size > pos or self.done, timeout)
+            return self.size > pos
+
+
+def make_vod_handler(spool, tv=""):
+    """Serve a VodSpool as a file. While the pull runs, a request from byte 0 streams the file as it
+    grows (the length is not known yet, and a renderer takes a short answer for a broken file); a range
+    from anywhere else waits for the whole file. Once pulled, any range is answered with the real
+    length, and a range past the end gets 416."""
+    seen = {"n": 0}
+
+    class VodHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):
+            pass
+
+        def _foreign(self):
+            return self.client_address[0] not in (tv, "127.0.0.1")   # fail closed, as LiveHandler
+
+        def _head(self, code, extra):
+            self.send_response(code)
+            self.send_header("Content-Type", spool.mime or MIME)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("transferMode.dlna.org", "Streaming")
+            self.send_header("contentFeatures.dlna.org", DLNA_VOD_CF)
+            for k, v in extra:
+                self.send_header(k, v)
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def do_HEAD(self):
+            self._serve(head=True)
+
+        def do_GET(self):
+            self._serve(head=False)
+
+        def _serve(self, head):
+            if self._foreign():
+                self.send_error(403)
+                return
+            if not spool.wait_past(0, timeout=60):
+                self.send_error(503)          # the source never delivered
+                return
+            m = re.match(r"bytes=(\d*)-(\d*)$", (self.headers.get("Range") or "").strip())
+            if seen["n"] < 40:                # what the renderer asks for, for the first requests of a cast
+                seen["n"] += 1
+                log(f"vod: {self.command} {self.headers.get('Range') or 'whole file'} "
+                    f"({spool.size // 1024}KB on disk{', complete' if spool.done else ''})")
+            try:
+                if not (m and (m.group(1) or m.group(2))) or (m.group(1) == "0" and not spool.done):
+                    with spool.cv:
+                        whole = spool.done
+                        size = spool.size
+                    self._head(200, [("Content-Length", str(size))] if whole else [])
+                    if not head:
+                        self._send_from(0, None)
+                    return
+                spool.wait_past(float("inf"))     # any other range needs the length: wait for the whole file
+                size = spool.size
+                a, b = m.group(1), m.group(2)
+                if not a:                     # suffix range: the last b bytes
+                    a, b = str(max(0, size - int(b))), ""
+                start = int(a)
+                if start >= size:
+                    self._head(416, [("Content-Range", f"bytes */{size}"), ("Content-Length", "0")])
+                    return
+                end = min(int(b) if b else size - 1, size - 1)
+                self._head(206, [("Content-Range", f"bytes {start}-{end}/{size}"),
+                                 ("Content-Length", str(end - start + 1))])
+                if not head:
+                    self._send_from(start, end)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass                          # the renderer closed the connection
+
+        def _send_from(self, pos, end):
+            # end None: everything, following the file while the pull is still writing it.
+            with open(spool.path, "rb") as f:
+                f.seek(pos)
+                while end is None or pos <= end:
+                    if not spool.wait_past(pos) and end is None:
+                        return                # the source ended and all of it has been sent
+                    want = 65536 if end is None else min(65536, end - pos + 1)
+                    chunk = f.read(want)
+                    if not chunk:
+                        continue
+                    self.wfile.write(chunk)
+                    pos += len(chunk)
+
+    return VodHandler
+
+
+def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
+    """Serve a direct remote media file (mp4/webm) to a DLNA renderer via HTTP range requests.
+    The origin CDN already hosts the complete file and supports byte ranges; requests from the
+    renderer are forwarded to origin with the sniffed headers, enabling instant playback, duration
+    reporting, and seeking without downloading to disk first."""
+    seen = {"n": 0}
+    hdrs = dict(headers or {})
+    hdrs.setdefault("User-Agent", "Mozilla/5.0")
+    try:
+        import requests
+        _sess = requests.Session()
+    except ImportError:
+        _sess = None
+    _cffi_sess = None
+    try:
+        from curl_cffi import requests as cffi_requests
+        _cffi_sess = cffi_requests.Session()
+    except ImportError:
+        pass
+
+    _IMPERSONATE_OWNS = ("user-agent", "accept", "accept-encoding", "accept-language",
+                         "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
+
+    class FileVodHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _foreign(self):
+            return self.client_address[0] not in (tv, "127.0.0.1")
+
+        def do_HEAD(self):
+            self._serve(head=True)
+
+        def do_GET(self):
+            self._serve(head=False)
+
+        def _serve(self, head):
+            if self._foreign():
+                self.send_error(403)
+                return
+            req_range = self.headers.get("Range")
+            if seen["n"] < 40:
+                seen["n"] += 1
+                log(f"vod file: {self.command} {req_range or 'whole file'}")
+            up = None
+            try:
+                h = dict(hdrs)
+                if req_range:
+                    h["Range"] = req_range
+                status = 200
+                uh = {}
+                body_it = ()
+                if _sess is not None:
+                    up = _sess.request("HEAD" if head else "GET", source_url, headers=h,
+                                       stream=not head, timeout=15)
+                    status = up.status_code
+                    uh = up.headers
+                    if status in (403, 410) and _cffi_sess is not None:
+                        try:
+                            up.close()
+                        except Exception:
+                            pass
+                        ch = {k: v for k, v in h.items() if k.lower() not in _IMPERSONATE_OWNS}
+                        up = _cffi_sess.request("HEAD" if head else "GET", source_url, headers=ch,
+                                                stream=not head, timeout=15, impersonate="chrome")
+                        status = up.status_code
+                        uh = up.headers
+                    body_it = up.iter_content(65536) if not head else ()
+                else:
+                    req = urllib.request.Request(source_url, headers=h, method="HEAD" if head else "GET")
+                    try:
+                        up = urllib.request.urlopen(req, timeout=15)
+                        status = up.getcode() or 200
+                        uh = up.headers
+                    except urllib.error.HTTPError as e:
+                        status = e.code
+                        uh = e.headers
+                        up = e
+                    def _it(resp):
+                        while True:
+                            c = resp.read(65536)
+                            if not c:
+                                break
+                            yield c
+                    body_it = _it(up) if not head else ()
+
+                ct = mime or uh.get("Content-Type") or "video/mp4"
+                crange = uh.get("Content-Range")
+                clen = uh.get("Content-Length")
+
+                self.send_response(status)
+                self.send_header("Content-Type", ct)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("transferMode.dlna.org", "Streaming")
+                self.send_header("contentFeatures.dlna.org", DLNA_VOD_CF)
+                if crange:
+                    self.send_header("Content-Range", crange)
+                if clen is not None:
+                    self.send_header("Content-Length", clen)
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                if not head and status in (200, 206):
+                    for chunk in body_it:
+                        if not chunk:
+                            continue
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                if up is not None:
+                    try:
+                        up.close()
+                    except Exception:
+                        pass
+
+    return FileVodHandler
 
 
 def _proxy_playlist_note(text):
@@ -3024,23 +3309,31 @@ def serve_control(port):
                 # single sniffed URL (older extension / a direct file): pre-flight it so a DRM/offline
                 # stream fails fast with a clear message instead of leaving the TV black. Headers (Cookie)
                 # reach the probe via a private 0600 --config file, not argv.
-                cfg = _write_header_config(headers)
-                try:
-                    ok, reason, detail = probe_stream(_proto_target(media), cfg)
-                finally:
-                    _safe_unlink(cfg)
-                if _declares_drm(media, headers):
-                    # streamlink's verdict aside (a probe that could not run passes): a stream that
-                    # declares its own key delivery cannot play on the receiver.
-                    ok, reason, detail = False, "drm", "the stream declares its own key delivery"
-                if not ok and reason == "unplayable" and _source_reachable(media, headers):
-                    # streamlink's resolver can't open some CDN media playlists (fragmented-MP4, a
-                    # .mp4/ path) that the cast's own reverse-proxy serves fine -> trust the proxy.
-                    ok, reason, detail = True, "", ""
-                if not ok:
-                    log(f"control: probe rejected ({reason}) {_redact_url(media)[:80]} -> {detail[:120]}")
-                    self._json({"ok": False, "reason": reason, "error": detail})
-                    return
+                hmap = _headers_list_to_map(headers)
+                _k, _iv, _ctnr, _ll = _classify_source(media, hmap)
+                if _k == "file":
+                    src_kind = "file"
+                    src_vod = True
+                    src_ll = False
+                    media_probed = True
+                else:
+                    cfg = _write_header_config(headers)
+                    try:
+                        ok, reason, detail = probe_stream(_proto_target(media), cfg)
+                    finally:
+                        _safe_unlink(cfg)
+                    if _declares_drm(media, headers):
+                        # streamlink's verdict aside (a probe that could not run passes): a stream that
+                        # declares its own key delivery cannot play on the receiver.
+                        ok, reason, detail = False, "drm", "the stream declares its own key delivery"
+                    if not ok and reason == "unplayable" and _source_reachable(media, headers):
+                        # streamlink's resolver can't open some CDN media playlists (fragmented-MP4, a
+                        # .mp4/ path) that the cast's own reverse-proxy serves fine -> trust the proxy.
+                        ok, reason, detail = True, "", ""
+                    if not ok:
+                        log(f"control: probe rejected ({reason}) {_redact_url(media)[:80]} -> {detail[:120]}")
+                        self._json({"ok": False, "reason": reason, "error": detail})
+                        return
             # pick the cast protocol: the way the popup chose, when the device is known to answer
             # that way; else the discovered device's own kind; default DLNA. For cast, carry the
             # device's connect details.
@@ -6510,29 +6803,75 @@ def run_proxy(args):
     # stream for long; rewritten through ffmpeg on the way, the stream gets a clock and regular
     # tables with the same codecs.
     _remux = _ffmpeg_bin() if any(h in (args.url or "") for h in ("youtube.com", "youtu.be")) else None
-    httpd = ThreadingHTTPServer((ip, args.port), make_handler(target, args.quality, sl_flags, extra_sl, tv=args.tv,
-                                                              remux=_remux or ""))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    log(f"live HTTP server at {local_url} (live-edge={args.live_edge}, quality={args.quality}"
-        + (", remuxed with a clock" if _remux else "") + ")")
-    set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}")
-    log("pushed (live). Ctrl+C stops the server and playback.")
+    source_url = args.media_url or args.url
+    is_file = getattr(args, "src_kind", "") == "file"
+    if not is_file and not getattr(args, "src_kind", ""):
+        _hmap = _headers_list_to_map(hdrs)
+        _k, _iv, _ctnr, _ll = _classify_source(source_url, _hmap)
+        if _k == "file":
+            is_file = True
+
+    vod = is_file or bool(getattr(args, "src_vod", False))
+    _meta = None
+    if is_file:
+        u_ext = source_url.split("?")[0].lower()
+        ext = "webm" if u_ext.endswith(".webm") else "mp4"
+        mime = f"video/{ext}"
+        local_url = f"http://{ip}:{args.port}/video.{ext}"
+        _meta = didl_vod(local_url, args.title or args.url, mime)
+        httpd = ThreadingHTTPServer((ip, args.port),
+                                    make_file_vod_handler(source_url, _headers_list_to_map(hdrs), tv=args.tv, mime=mime))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"on-demand direct file HTTP proxy at {local_url} ({mime})")
+    elif vod:
+        # On-demand: pull the whole source once into a file and serve that, so a renderer that resumes
+        # or seeks by byte range gets the bytes it asked for (the live pipe can only start over).
+        shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)   # a previous cast's file, if one was left
+        os.makedirs(VOD_SPOOL_DIR, exist_ok=True)
+        atexit.register(shutil.rmtree, VOD_SPOOL_DIR, True)
+        spool = VodSpool(_streamlink_cmd(*sl_flags, *extra_sl, "--stdout", "--", target, args.quality),
+                         os.path.join(VOD_SPOOL_DIR, "source"), remux=_remux or "")
+        # A renderer reads the end of the file before it plays (a TS file's length is its last timestamp);
+        # if the end is not there yet it gives up and takes what it has for the whole video. So Play
+        # waits for the pull, which runs far faster than real time, up to VOD_PULL_WAIT.
+        _t0 = time.monotonic()
+        spool.wait_past(float("inf"), timeout=VOD_PULL_WAIT)
+        log(f"vod: {'pulled' if spool.done else 'still pulling after'} {time.monotonic() - _t0:.0f}s "
+            f"({spool.size // 1024}KB) before Play")
+        local_url = f"http://{ip}:{args.port}/video.{'mp4' if spool.mime == 'video/mp4' else 'ts'}"
+        _meta = didl_vod(local_url, args.title or args.url, spool.mime or MIME)
+        httpd = ThreadingHTTPServer((ip, args.port), make_vod_handler(spool, tv=args.tv))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"on-demand HTTP server at {local_url} ({spool.mime or 'nothing yet'}, quality={args.quality}"
+            + (", remuxed with a clock" if _remux else "") + ")")
+    else:
+        httpd = ThreadingHTTPServer((ip, args.port), make_handler(target, args.quality, sl_flags, extra_sl, tv=args.tv,
+                                                                  remux=_remux or ""))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"live HTTP server at {local_url} (live-edge={args.live_edge}, quality={args.quality}"
+            + (", remuxed with a clock" if _remux else "") + ")")
+    set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}", meta=_meta)
+    log("pushed (on-demand direct file)." if is_file else ("pushed (on-demand)." if vod else "pushed (live). Ctrl+C stops the server and playback."))
     if not getattr(args, "no_awake", False):
         _held = _keep_awake(f"Casting to {args.tv}")
         log(f"keeping the computer awake ({_held})" if _held
             else "could not ask the system to stay awake; it may sleep during the cast")
     played, gone, retries = False, 0, 0
     DLNA_MAX_RETRIES = 3
+    # On-demand, a pause is the viewer's doing, not a dropout, and a re-push would restart the video
+    # from its start: pausing counts as active, and only a longer silence re-pushes.
+    _active = ("PLAYING", "TRANSITIONING") + (("PAUSED_PLAYBACK",) if vod else ())
+    _patience = 8 if vod else 3
     try:
         while True:
             time.sleep(2)
             st = transport_state(control_url)
-            if st in ("PLAYING", "TRANSITIONING"):
+            if st in _active:
                 played, gone, retries = True, 0, 0   # TV is active (playing or buffering)
             elif played:
                 gone += 1                        # not playing after it started
-                if gone >= 3:  # ~6s
-                    if st in ("STOPPED", "NO_MEDIA"):
+                if gone >= _patience:  # ~6s (~16s on-demand)
+                    if st in ("STOPPED", "NO_MEDIA", "NO_MEDIA_PRESENT"):   # UPnP names it NO_MEDIA_PRESENT
                         _el = time.monotonic() - _PUSH["since"] if _PUSH["since"] else 0.0
                         log("TV stopped externally; shutting down proxy"    # clean stop -> user stopped
                             + (f" (it took {_PUSH['sent'] // 1024}KB in {_el:.0f}s; the source had delivered "
@@ -6545,9 +6884,9 @@ def run_proxy(args):
                         log(f"DLNA: renderer unreachable after {DLNA_MAX_RETRIES} retries; shutting down")
                         break
                     retries += 1; gone = 0
-                    log(f"DLNA: renderer unreachable (re-push retry {retries}/{DLNA_MAX_RETRIES})")
+                    log(f"DLNA: renderer unreachable, state {st[:60]} (re-push retry {retries}/{DLNA_MAX_RETRIES})")
                     try:
-                        set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}")
+                        set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}", meta=_meta)
                     except Exception:
                         pass
     except KeyboardInterrupt:
@@ -6560,6 +6899,8 @@ def run_proxy(args):
         os.remove(PIDFILE)
     except OSError:
         pass
+    if vod and not is_file:
+        shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)   # os._exit skips atexit
     clear_cast_state()   # clean auto-exit (TV stopped) -> drop the persisted cast so no phantom recovery
     os._exit(0)
 
