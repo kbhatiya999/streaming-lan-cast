@@ -312,14 +312,14 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
         return None
     if not isinstance(info, dict):
         return None
-    if info.get("is_live"):
-        # YouTube live broadcast: extract official HLS master playlist URL (supports multi-bitrate & DVR)
-        hls_master = None
-        for f in info.get("formats") or []:
-            m_url = f.get("manifest_url")
-            if m_url and "m3u8" in m_url:
-                hls_master = m_url
-                break
+    # YouTube live broadcast or recording with HLS manifest: extract official HLS master playlist URL
+    hls_master = None
+    for f in info.get("formats") or []:
+        m_url = f.get("manifest_url")
+        if m_url and "m3u8" in m_url:
+            hls_master = m_url
+            break
+    if hls_master and (info.get("is_live") or info.get("live_status") in ("is_live", "was_live", "post_live")):
         return {"kind": "live", "hls_url": hls_master, "title": info.get("title")}
     fmts = info.get("formats") or []
 
@@ -675,9 +675,11 @@ def prepare_media_server(args, ip, caps, tv=""):
 
     # 4. Native HLS Reverse Proxy (for HLS streams when device supports HLS)
     hls_source = None
+    ll_hint = False      # a source resolved from its page rides near the live edge (the receiver reads ?ll=1)
     if caps.can_hls and not is_file and yt_dir is None and yt_dash is None:
         if is_yt and yt and yt.get("kind") == "live" and yt.get("hls_url"):
             hls_source = yt["hls_url"]
+            ll_hint = True
         elif not media_url and any(site in page_url for site in ("twitch.tv", "kick.com", "youtube.com", "youtu.be")):
             resolved = _resolve_hls_url(page_url, getattr(args, "quality", None), hmap)
             if not resolved:
@@ -685,13 +687,22 @@ def prepare_media_server(args, ip, caps, tv=""):
                 resolved = _resolve_hls_url(page_url, getattr(args, "quality", None), hmap)
             if resolved:
                 hls_source = resolved
+                ll_hint = True
         elif "mpegurl" in _classify_source(source_url, hmap)[0] or source_url.split("?")[0].lower().endswith(".m3u8"):
             hls_source = source_url
 
     if hls_source:
+        marks = []
+        if vod:
+            marks.append("vod=1")
+        elif ll_hint:
+            marks.append("ll=1")
+        if is_yt or getattr(args, "is_ts", False):
+            marks.append("ts=1")
+
         local_url = f"http://{ip}:{args.port}/live.m3u8"
-        if vod and not caps.needs_clean_url:
-            local_url += "?vod=1"
+        if marks and not caps.needs_clean_url:
+            local_url += "?" + "&".join(marks)
         mime = "application/x-mpegurl"
         title = args.title or (yt.get("title") if is_yt and yt else None) or page_url
         meta = didl_vod(local_url, title, mime) if vod else None
