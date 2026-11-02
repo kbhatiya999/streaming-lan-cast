@@ -1043,7 +1043,8 @@ def didl(stream_url, title):
 
 
 def didl_vod(stream_url, title, mime):
-    return _didl(stream_url, title, "object.item.videoItem", f"http-get:*:{mime}:{DLNA_VOD_CF}")
+    proto = f"http-get:*:{mime}:*" if "mpegurl" in mime else f"http-get:*:{mime}:{DLNA_VOD_CF}"
+    return _didl(stream_url, title, "object.item.videoItem", proto)
 
 
 def set_and_play(control_url, url, title, meta=None):
@@ -4894,6 +4895,11 @@ def _classify_source(url, hdr_map):
             ct = (r.headers.get("Content-Type") or "").lower()
             head = r.read(8192)
     except Exception:
+        u = url.split("?")[0].lower()
+        if u.endswith((".mp4", ".webm", ".m4v", ".mov", ".mkv")):
+            return ("file", True, "webm" if u.endswith(".webm") else "mp4", False)
+        if u.endswith(".mpd"):
+            return ("dash", False, "mpd", False)
         return ("hls", False, "mp4", False)
     u = url.split("?")[0].lower()
     if "mpegurl" in ct or u.endswith(".m3u8") or head[:7] == b"#EXTM3U":
@@ -6044,7 +6050,7 @@ def prepare_media_server(args, ip, caps, tv=""):
     # 3. On-demand YouTube HLS Event Remux
     elif yt_dir is not None:
         local_url = f"http://{ip}:{args.port}/index.m3u8" + ("" if caps.needs_clean_url else "?vod=1")
-        mime = "application/vnd.apple.mpegurl" if caps.needs_clean_url else "application/x-mpegurl"
+        mime = "application/x-mpegurl"
         title = args.title or (f"{yt.get('height')}p: {page_url}" if yt else page_url)
         meta = didl_vod(local_url, title, mime)
         handler = _make_dir_server(yt_dir, tv=tv)
@@ -6348,9 +6354,9 @@ class CastDriver:
         seen_bk = 0.0
         _safe_unlink(PROXY_CTL_FILE)
         _ctl_seen = 0.0
-        MAX_LOAD_ATTEMPTS = 5
-        LOAD_RETRY_AFTER = 12
-        LOAD_STUCK_AFTER = 6
+        MAX_LOAD_ATTEMPTS = 3
+        LOAD_RETRY_AFTER = 35
+        LOAD_STUCK_AFTER = 15
 
         page_url = getattr(args, "url", "") or ""
         source_url = getattr(args, "media_url", "") or page_url
@@ -6537,10 +6543,11 @@ class CastDriver:
                     last_progress_at = _SEG_SERVED["at"]
 
                 now = time.monotonic()
+                is_real_error = err and (err.startswith("shaka/") or "403" in err)
                 if (load_attempts < MAX_LOAD_ATTEMPTS and (now - last_load_at) > LOAD_RETRY_AFTER
-                        and (now - last_progress_at) > LOAD_STUCK_AFTER):
+                        and ((now - last_progress_at) > LOAD_STUCK_AFTER or is_real_error)):
                     load_attempts += 1
-                    log(f"cast: load never started ({err or 'nothing reported'}); "
+                    log(f"cast: load not starting ({err or 'waiting on buffer'}); "
                         f"auto-retry {load_attempts}/{MAX_LOAD_ATTEMPTS}")
                     try:
                         _play(session.local_url, session.mime_type, title=title, stream_type=stream_type)
