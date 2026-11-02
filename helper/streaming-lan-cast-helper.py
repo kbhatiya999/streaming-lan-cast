@@ -7034,7 +7034,29 @@ def prepare_media_server(args, ip, caps, tv=""):
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
                             meta=meta, httpd=httpd, cleanups=cleanups)
 
-    # 3. Generic Spooled VOD
+    # 3. Native HLS Reverse Proxy (for HLS streams when device supports HLS)
+    hls_source = None
+    if caps.can_hls and not is_file and yt_dir is None:
+        if not media_url and any(site in page_url for site in ("twitch.tv", "kick.com")):
+            resolved = _resolve_hls_url(page_url, getattr(args, "quality", None), hmap)
+            if resolved:
+                hls_source = resolved
+        elif "mpegurl" in _classify_source(source_url, hmap)[0] or source_url.split("?")[0].lower().endswith(".m3u8"):
+            hls_source = source_url
+
+    if hls_source:
+        local_url = f"http://{ip}:{args.port}/master.m3u8"
+        mime = "application/x-mpegurl"
+        title = args.title or page_url
+        meta = didl_vod(local_url, title, mime) if vod else None
+        handler = make_hls_proxy(hls_source, hmap, tv=tv, quality=args.quality)
+        httpd = ThreadingHTTPServer((ip, args.port), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"media: native HLS reverse proxy server at {local_url}")
+        return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=vod,
+                            meta=meta, httpd=httpd, cleanups=cleanups)
+
+    # 4. Generic Spooled VOD
     elif vod:
         remux = _ffmpeg_bin() if is_yt else None
         shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)
