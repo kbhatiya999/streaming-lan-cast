@@ -4969,7 +4969,14 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
         log(f"cast: yt-dlp resolve failed: {type(e).__name__}: {str(e)[:80]}")
         return None
     if info.get("is_live"):
-        return {"kind": "live"}
+        # YouTube live broadcast: extract official HLS master playlist URL (supports multi-bitrate & DVR)
+        hls_master = None
+        for f in info.get("formats") or []:
+            m_url = f.get("manifest_url")
+            if m_url and "m3u8" in m_url:
+                hls_master = m_url
+                break
+        return {"kind": "live", "hls_url": hls_master, "title": info.get("title")}
     fmts = info.get("formats") or []
     def _direct(f):
         return f.get("url") and f.get("protocol") == "https"
@@ -7037,7 +7044,9 @@ def prepare_media_server(args, ip, caps, tv=""):
     # 3. Native HLS Reverse Proxy (for HLS streams when device supports HLS)
     hls_source = None
     if caps.can_hls and not is_file and yt_dir is None:
-        if not media_url and any(site in page_url for site in ("twitch.tv", "kick.com")):
+        if is_yt and yt and yt.get("kind") == "live" and yt.get("hls_url"):
+            hls_source = yt["hls_url"]
+        elif not media_url and any(site in page_url for site in ("twitch.tv", "kick.com")):
             resolved = _resolve_hls_url(page_url, getattr(args, "quality", None), hmap)
             if resolved:
                 hls_source = resolved
@@ -7045,14 +7054,14 @@ def prepare_media_server(args, ip, caps, tv=""):
             hls_source = source_url
 
     if hls_source:
-        local_url = f"http://{ip}:{args.port}/master.m3u8"
+        local_url = f"http://{ip}:{args.port}/live.m3u8"
         mime = "application/x-mpegurl"
-        title = args.title or page_url
+        title = args.title or (yt.get("title") if is_yt and yt else None) or page_url
         meta = didl_vod(local_url, title, mime) if vod else None
         handler = make_hls_proxy(hls_source, hmap, tv=tv, quality=args.quality)
         httpd = ThreadingHTTPServer((ip, args.port), handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        log(f"media: native HLS reverse proxy server at {local_url}")
+        log(f"media: native HLS reverse proxy server at {local_url}" + (" (YouTube Live DVR)" if (is_yt and yt and yt.get("kind") == "live") else ""))
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=vod,
                             meta=meta, httpd=httpd, cleanups=cleanups)
 
