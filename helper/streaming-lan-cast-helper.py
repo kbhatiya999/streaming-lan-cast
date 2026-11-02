@@ -5764,14 +5764,32 @@ def _make_dir_server(root, tv=""):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("transferMode.dlna.org", "Streaming")
+            self.send_header("contentFeatures.dlna.org", DLNA_VOD_CF)
             super().end_headers()
+        def do_HEAD(self):
+            if self.client_address[0] not in (tv, "127.0.0.1"):
+                self.send_error(403)
+                return
+            fpath = self.translate_path(self.path)
+            if fpath.endswith(".ts") and not os.path.exists(fpath):
+                for _ in range(20):
+                    time.sleep(0.25)
+                    if os.path.exists(fpath):
+                        break
+            super().do_HEAD()
         def do_GET(self):
             if self.client_address[0] not in (tv, "127.0.0.1"):
                 self.send_error(403)
                 return
+            fpath = self.translate_path(self.path)
+            if fpath.endswith(".ts") and not os.path.exists(fpath):
+                for _ in range(20):
+                    time.sleep(0.25)
+                    if os.path.exists(fpath):
+                        break
             rng = (self.headers.get("Range") or "").strip()
             m = re.match(r"bytes=(\d*)-(\d*)$", rng)
-            fpath = self.translate_path(self.path)
             if m and (m.group(1) or m.group(2)) and os.path.isfile(fpath):
                 try:
                     size = os.path.getsize(fpath)
@@ -6918,6 +6936,42 @@ def run_proxy(args):
 
     vod = is_file or bool(getattr(args, "src_vod", False))
     _meta = None
+    _yt_dir = None
+    _yt_ff = None
+    if not is_file and not args.media_url and any(h in (args.url or "") for h in ("youtube.com", "youtu.be")):
+        _qsel = getattr(args, "quality", "best") or "best"
+        _im = re.match(r"itag:(\w+)$", _qsel)
+        _qm = re.match(r"(\d+)p?", _qsel)
+        _maxh = int(_qm.group(1)) if _qm else int(os.environ.get("SLC_YT_MAXH", "2160") or 2160)
+        yt = _resolve_youtube(args.url, itag=_im.group(1), codecs="avc") if _im else None
+        if not (yt and yt.get("kind") == "vod"):
+            yt = _resolve_youtube(args.url, max_h=_maxh, codecs="avc")
+        if yt and yt.get("kind") == "vod":
+            _rf = tempfile.mkdtemp(prefix="slc-yt-dlna-")
+            _proc = _start_youtube_remux(yt, _rf)
+            if _proc:
+                log(f"dlna: youtube VOD -> ffmpeg HLS remux ({yt.get('height')}p)")
+                _ready = False
+                for _ in range(60):     # up to 30s
+                    if os.path.exists(os.path.join(_rf, "index.m3u8")) and \
+                       any(fn.startswith("seg") for fn in os.listdir(_rf)):
+                        _ready = True
+                        break
+                    if _proc.poll() is not None:
+                        break
+                    time.sleep(0.5)
+                if _ready:
+                    _yt_dir = _rf
+                    _yt_ff = _proc
+                    atexit.register(shutil.rmtree, _yt_dir, True)
+                else:
+                    log("dlna: youtube remux produced no output (ffmpeg failed); falling back")
+                    try:
+                        _proc.terminate()
+                    except Exception:
+                        pass
+                    shutil.rmtree(_rf, ignore_errors=True)
+
     if is_file:
         u_ext = source_url.split("?")[0].lower()
         ext = "webm" if u_ext.endswith(".webm") else "mp4"
@@ -6928,6 +6982,14 @@ def run_proxy(args):
                                     make_file_vod_handler(source_url, _headers_list_to_map(hdrs), tv=args.tv, mime=mime))
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         log(f"on-demand direct file HTTP proxy at {local_url} ({mime})")
+    elif _yt_dir is not None:
+        vod = True
+        local_url = f"http://{ip}:{args.port}/index.m3u8"
+        _title = args.title or f"{yt.get('height')}p: {args.url}"
+        _meta = didl_vod(local_url, _title, "application/vnd.apple.mpegurl")
+        httpd = ThreadingHTTPServer((ip, args.port), _make_dir_server(_yt_dir, tv=args.tv))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        log(f"on-demand YouTube HLS server at {local_url} ({yt.get('height')}p)")
     elif vod:
         # On-demand: pull the whole source once into a file and serve that, so a renderer that resumes
         # or seeks by byte range gets the bytes it asked for (the live pipe can only start over).
@@ -6955,8 +7017,9 @@ def run_proxy(args):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         log(f"live HTTP server at {local_url} (live-edge={args.live_edge}, quality={args.quality}"
             + (", remuxed with a clock" if _remux else "") + ")")
-    set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}", meta=_meta)
-    log("pushed (on-demand direct file)." if is_file else ("pushed (on-demand)." if vod else "pushed (live). Ctrl+C stops the server and playback."))
+    _title = args.title or (f"{yt.get('height')}p: {args.url}" if _yt_dir else (args.url if is_file else f"LIVE: {args.url}"))
+    set_and_play(control_url, local_url, _title, meta=_meta)
+    log("pushed (on-demand direct file)." if is_file else ("pushed (on-demand YouTube)." if _yt_dir else ("pushed (on-demand)." if vod else "pushed (live). Ctrl+C stops the server and playback.")))
     if not getattr(args, "no_awake", False):
         _held = _keep_awake(f"Casting to {args.tv}")
         log(f"keeping the computer awake ({_held})" if _held
@@ -6991,7 +7054,7 @@ def run_proxy(args):
                     retries += 1; gone = 0
                     log(f"DLNA: renderer unreachable, state {st[:60]} (re-push retry {retries}/{DLNA_MAX_RETRIES})")
                     try:
-                        set_and_play(control_url, local_url, args.title or f"LIVE: {args.url}", meta=_meta)
+                        set_and_play(control_url, local_url, _title, meta=_meta)
                     except Exception:
                         pass
     except KeyboardInterrupt:
@@ -7004,7 +7067,18 @@ def run_proxy(args):
         os.remove(PIDFILE)
     except OSError:
         pass
-    if vod and not is_file:
+    if _yt_ff:
+        try:
+            _yt_ff.terminate()
+            _yt_ff.wait(timeout=2)
+        except Exception:
+            try:
+                _yt_ff.kill()
+            except Exception:
+                pass
+    if _yt_dir:
+        shutil.rmtree(_yt_dir, ignore_errors=True)
+    if vod and not is_file and not _yt_dir:
         shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)   # os._exit skips atexit
     clear_cast_state()   # clean auto-exit (TV stopped) -> drop the persisted cast so no phantom recovery
     os._exit(0)
