@@ -6,7 +6,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
+from helper.streaming_lan_cast.core.logging import LogManager
 from helper.streaming_lan_cast.core.pipeline import MediaPipeline
 
 
@@ -54,12 +56,13 @@ class TestMediaPipeline(unittest.TestCase):
             "    sys.stderr.write(f'stderr diagnostic log line {i:05d} with extra padding 0123456789\\n')\n"
             "    sys.stderr.flush()\n"
         )
-        with MediaPipeline(name="test-drain") as pipe:
-            proc = pipe.spawn([sys.executable, "-c", script], tool="ffmpeg")
-            self.assertTrue(pipe.is_alive() or proc.poll() is not None)
-            # Wait for child process to complete without hanging
-            rc = proc.wait(timeout=5.0)
-            self.assertEqual(rc, 0)
+        with patch.object(LogManager, "log_binary_stderr"):
+            with MediaPipeline(name="test-drain") as pipe:
+                proc = pipe.spawn([sys.executable, "-c", script], tool="ffmpeg")
+                self.assertTrue(pipe.is_alive() or proc.poll() is not None)
+                # Wait for child process to complete without hanging
+                rc = proc.wait(timeout=5.0)
+                self.assertEqual(rc, 0)
 
     def test_terminate_process_tree(self):
         """Verify that spawned long-running process is cleanly terminated on close."""

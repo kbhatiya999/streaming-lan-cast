@@ -641,6 +641,32 @@ def _hls_variants(url, hdr_map):
     return _resolve_sniffed_master([url], hdr_map)[1]
 
 
+def align_to_request(req_range, status, uh):
+    """Ranging headers to answer with, plus how many leading bytes to drop, when the host starts a
+    range response earlier than asked (some ignore Range and send the file from the top). Keeping
+    the receiver's own offsets is what lets it seek: bytes delivered under the wrong offset decode
+    at the wrong timestamp, leaving the playhead in a hole. Returns (status, range, length, skip)."""
+    crange, clen = uh.get("Content-Range"), uh.get("Content-Length")
+    m = re.match(r"bytes=(\d+)-", req_range or "")
+    if not m:
+        return status, crange, clen, 0
+    want = int(m.group(1))
+    got = re.match(r"bytes\s+(\d+)-\d*/(\d+|\*)", crange or "")
+    if got:
+        start, total = int(got.group(1)), (None if got.group(2) == "*" else int(got.group(2)))
+    elif status == 200:
+        start = 0
+        total = int(clen) if (clen or "").isdigit() else None
+    else:
+        return status, crange, clen, 0
+    if start >= want:
+        return status, crange, clen, 0
+    skip = want - start
+    if total is None:
+        return status, crange, clen, skip
+    return 206, f"bytes {want}-{total - 1}/{total}", str(total - want), skip
+
+
 def _media_signature(buf):
     """Locate a media container inside buf (which may carry a wrapper header). Returns (kind, offset):
     'ts'/'fmp4' and the byte offset where it begins (0 = plain media, >0 = wrapped), or ('', -1) if
@@ -862,14 +888,19 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                              "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
 
         def _fetch(url, timeout=10):
-            r = _sess.get(url, headers=HDRS, stream=True, timeout=timeout)
-            if r.status_code in (403, 410) and _cffi_sess is not None:
-                r.close()
-                hdrs = {k: v for k, v in HDRS.items() if k.lower() not in _IMPERSONATE_OWNS}
-                r = _cffi_sess.get(url, headers=hdrs, stream=True, timeout=timeout, impersonate="chrome")
-            if r.status_code >= 400:
-                code = r.status_code; r.close(); raise _UpstreamError(code)
-            return _Resp(r)
+            try:
+                r = _sess.get(url, headers=HDRS, stream=True, timeout=timeout)
+                if r.status_code in (403, 410) and _cffi_sess is not None:
+                    r.close()
+                    hdrs = {k: v for k, v in HDRS.items() if k.lower() not in _IMPERSONATE_OWNS}
+                    r = _cffi_sess.get(url, headers=hdrs, stream=True, timeout=timeout, impersonate="chrome")
+                if r.status_code >= 400:
+                    code = r.status_code; r.close(); raise _UpstreamError(code)
+                return _Resp(r)
+            except _UpstreamError:
+                raise
+            except Exception:
+                raise _UpstreamError(502)
 
         def _fetch_ranged(url, range_hdr, timeout=15):
             h = dict(HDRS)
@@ -886,7 +917,14 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
             try:
                 return urllib.request.urlopen(urllib.request.Request(url, headers=HDRS), timeout=timeout)
             except urllib.error.HTTPError as e:
-                raise _UpstreamError(e.code)
+                code = e.code
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                raise _UpstreamError(code)
+            except (urllib.error.URLError, TimeoutError):
+                raise _UpstreamError(502)
 
         def _fetch_ranged(url, range_hdr, timeout=15):
             h = dict(HDRS)
@@ -1229,30 +1267,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
             except Exception:
                 pass
 
-    def _align_to_request(req_range, status, uh):
-        """Ranging headers to answer with, plus how many leading bytes to drop, when the host starts a
-        range response earlier than asked (some ignore Range and send the file from the top). Keeping
-        the receiver's own offsets is what lets it seek: bytes delivered under the wrong offset decode
-        at the wrong timestamp, leaving the playhead in a hole. Returns (status, range, length, skip)."""
-        crange, clen = uh.get("Content-Range"), uh.get("Content-Length")
-        m = re.match(r"bytes=(\d+)-", req_range or "")
-        if not m:
-            return status, crange, clen, 0
-        want = int(m.group(1))
-        got = re.match(r"bytes\s+(\d+)-\d*/(\d+|\*)", crange or "")
-        if got:
-            start, total = int(got.group(1)), (None if got.group(2) == "*" else int(got.group(2)))
-        elif status == 200:
-            start = 0
-            total = int(clen) if (clen or "").isdigit() else None
-        else:
-            return status, crange, clen, 0
-        if start >= want:
-            return status, crange, clen, 0
-        skip = want - start
-        if total is None:
-            return status, crange, clen, skip
-        return 206, f"bytes {want}-{total - 1}/{total}", str(total - want), skip
+    _align_to_request = align_to_request
 
     class HlsProxy(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1677,6 +1692,12 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         pass
                 try: self.send_error(e.code)     # propagate the CDN's 404/etc so the player retries correctly
                 except Exception: pass
+            except urllib.error.URLError as e:
+                try:
+                    log(f"proxy: upstream network error ({p}): {e}")
+                    self.send_error(502)
+                except Exception:
+                    pass
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             except Exception as e:

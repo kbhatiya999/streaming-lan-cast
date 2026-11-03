@@ -72,6 +72,7 @@ class ManifestAST:
         is_vod: bool = False,
         target_duration: float = 0.0,
         media_sequence: int = 0,
+        is_valid: bool = True,
     ) -> None:
         self.raw_text = raw_text
         self.tags = tags or []
@@ -81,11 +82,21 @@ class ManifestAST:
         self.is_vod = is_vod
         self.target_duration = target_duration
         self.media_sequence = media_sequence
+        self.is_valid = is_valid
 
     @classmethod
     def from_string(cls, text: str) -> "ManifestAST":
         """Parse raw M3U8 text into a ManifestAST."""
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return cls(raw_text=text, is_valid=False)
+
+        # An HLS playlist must begin with the #EXTM3U magic line.
+        # Guard against HTML responses (Cloudflare captcha, login redirects, error pages).
+        is_valid = any(ln.startswith("#EXTM3U") for ln in lines[:3])
+        if not is_valid:
+            return cls(raw_text=text, is_valid=False)
+
         tags: List[HlsTag] = []
         segments: List[HlsSegment] = []
         variants: List[HlsVariant] = []
@@ -133,8 +144,10 @@ class ManifestAST:
                         try:
                             cur_dur = float(m.group(1))
                         except ValueError:
-                            cur_dur = 0.0
+                            cur_dur = target_duration or 0.0
                         cur_title = m.group(2) or ""
+                    else:
+                        cur_dur = target_duration or 0.0
                 elif tag.name == "EXT-X-STREAM-INF":
                     is_master = True
                     # Next non-# line is the variant URI
@@ -145,16 +158,25 @@ class ManifestAST:
                     if j < n:
                         variant_uri = lines[j]
 
-                    bw = int(tag.attrs.get("BANDWIDTH", 0) or 0)
+                    bw = 0
+                    try:
+                        bw = int(tag.attrs.get("BANDWIDTH", 0) or 0)
+                    except (ValueError, TypeError):
+                        bw = 0
                     res = tag.attrs.get("RESOLUTION", "")
                     hgt = 0
                     if res and "x" in res:
                         try:
                             hgt = int(res.split("x")[1])
-                        except ValueError:
-                            pass
+                        except (ValueError, TypeError):
+                            hgt = 0
                     fps_val = tag.attrs.get("FRAME-RATE", "")
-                    fps = int(round(float(fps_val))) if fps_val else 0
+                    fps = 0
+                    if fps_val:
+                        try:
+                            fps = int(round(float(fps_val)))
+                        except (ValueError, TypeError):
+                            fps = 0
                     codecs = tag.attrs.get("CODECS", "")
 
                     from .variants import codec_family
@@ -205,3 +227,28 @@ class ManifestAST:
     def total_duration(self) -> float:
         """Sum of segment durations for VOD manifests."""
         return sum(seg.duration for seg in self.segments)
+
+    def serialize(self) -> str:
+        """Render the AST back to standard M3U8 string."""
+        if not self.is_valid:
+            return self.raw_text
+        if not self.tags and not self.segments and not self.variants:
+            return self.raw_text
+
+        out = []
+        if self.is_master:
+            var_map = {v.raw_inf: v.uri for v in self.variants}
+            for tag in self.tags:
+                out.append(tag.raw)
+                if tag.name == "EXT-X-STREAM-INF" and tag.raw in var_map:
+                    out.append(var_map[tag.raw])
+        else:
+            seg_idx = 0
+            for tag in self.tags:
+                out.append(tag.raw)
+                if tag.name == "EXTINF" and seg_idx < len(self.segments):
+                    out.append(self.segments[seg_idx].uri)
+                    seg_idx += 1
+
+        res = "\n".join(out)
+        return res if res.endswith("\n") else res + "\n"
