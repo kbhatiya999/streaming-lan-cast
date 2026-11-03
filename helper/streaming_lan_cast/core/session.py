@@ -5,11 +5,13 @@ from ..utils import log
 
 class DeviceCaps:
     """Receiver hardware and demuxer capabilities for media format negotiation."""
-    def __init__(self, can_dash=False, can_hls=True, needs_clean_url=False, supported_codecs=None):
+    def __init__(self, can_dash=False, can_hls=True, needs_clean_url=False,
+                 supported_codecs=None, model=""):
         self.can_dash = can_dash
         self.can_hls = can_hls
         self.needs_clean_url = needs_clean_url
         self.supported_codecs = supported_codecs or {"avc", "aac"}
+        self.model = model or ""
 
 
 class MediaSession:

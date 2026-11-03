@@ -123,7 +123,8 @@ def run_cast(args):
 
     ip = lan_ip(args.tv)
     caps = DeviceCaps(can_dash=True, can_hls=True, needs_clean_url=False,
-                      supported_codecs={"avc", "aac", "vp9"})
+                      supported_codecs={"avc", "aac", "vp9"},
+                      model=getattr(args, "cast_model", ""))
     session = prepare_media_server(args, ip, caps, tv=args.tv)
     driver = CastDriver(args.tv, port=args.cast_port, uuid=args.cast_uuid,
                         model=args.cast_model, name=args.cast_name)
