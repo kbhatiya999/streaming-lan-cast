@@ -76,7 +76,10 @@ class GenericHlsAdapter(BaseSourceAdapter):
         # Fall back to StreamlinkPipeAdapter for continuous MPEG-TS pipe streaming.
         if not getattr(args, "cast", False) and getattr(args, "tv", ""):
             from ..core.profile import DeviceProfileRegistry
-            profile = DeviceProfileRegistry.resolve(name=args.tv)
+            prof_name = getattr(args, "profile", "") or getattr(args, "tv", "")
+            profile = (DeviceProfileRegistry.get(prof_name)
+                       if getattr(args, "profile", "")
+                       else DeviceProfileRegistry.resolve(name=prof_name))
             if not profile.can_dlna_hls_vod and not getattr(args, "force_hls", False):
                 return False
 

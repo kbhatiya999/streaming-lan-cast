@@ -45,7 +45,10 @@ class StreamlinkPipeAdapter(BaseSourceAdapter):
         if args.insecure:
             extra_sl += ["--http-no-ssl-verify"]
 
-        if vod:
+        # Never spool gigabytes of HLS playlists to disk; stream as live progressive pipe
+        # if ever falling back to this adapter.
+        is_hls = ".m3u8" in target.lower()
+        if vod and not is_hls:
             needs_remux = is_yt or ("av1" not in caps.supported_codecs)
             remux = _ffmpeg_bin() if needs_remux else None
             shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)

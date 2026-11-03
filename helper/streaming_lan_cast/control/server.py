@@ -605,6 +605,8 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     log(f"control: stop sent to {target_dev or 'player'} (ok={res.ok})")
                 except Exception as e:
                     log(f"control: error sending stop to player: {e}")
+                # Allow receiver (4XVR/TV) 400ms grace period to receive Stop and cleanly close socket
+                time.sleep(0.4)
                 if target_pid and _pid_is_proxy(target_pid):
                     PLATFORM.terminate_process_tree(target_pid)
                 if _read_pidfile() == target_pid:
