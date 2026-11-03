@@ -12,21 +12,15 @@ from typing import Dict, List, Optional, Tuple
 
 
 def _install_safe_url_opener() -> None:
-    """Block dangerous URL protocols (file://, ftp://, etc.)."""
-    class _SafeOpener(urllib.request.OpenerDirector):
-        def __init__(self):
-            super().__init__()
-            self.add_handler(urllib.request.HTTPHandler())
-            self.add_handler(urllib.request.HTTPSHandler())
+    """Block dangerous URL protocols (file://, ftp://, etc.) while preserving standard error processing."""
+    class _ProtocolFilterHandler(urllib.request.BaseHandler):
+        def default_open(self, req):
+            scheme = req.type.lower()
+            if scheme not in ("http", "https"):
+                raise urllib.error.URLError(f"blocked protocol: {scheme}://")
+            return None
 
-        def open(self, fullurl, data=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT):
-            u = fullurl.full_url if isinstance(fullurl, urllib.request.Request) else str(fullurl)
-            p = urllib.parse.urlsplit(u).scheme.lower()
-            if p not in ("http", "https"):
-                raise urllib.error.URLError(f"blocked protocol: {p}://")
-            return super().open(fullurl, data=data, timeout=timeout)
-
-    urllib.request.install_opener(_SafeOpener())
+    urllib.request.install_opener(urllib.request.build_opener(_ProtocolFilterHandler()))
 
 
 def lan_ip(target: str = "") -> str:

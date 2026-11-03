@@ -20,6 +20,7 @@ from .config import (
 )
 from .control.server import serve_control
 from .core.engine import prepare_media_server
+from .core.lifecycle import AppLifecycle
 from .core.logging import LogManager
 from .core.platform import PLATFORM
 from .core.profile import DeviceProfileRegistry
@@ -119,7 +120,7 @@ def run_player_session(args, driver, session, is_cast=False):
 
 
 def run_proxy(args):
-    LogManager.setup(process_type="cast")
+    AppLifecycle.bootstrap(process_type="cast")
     control_url = _dlna_control_for(args.tv, getattr(args, "dlna_control", ""))
     if not control_url:
         log(f"dlna: {args.tv} serves no device description discovery can reach; is the TV on and on this network?")
@@ -159,7 +160,7 @@ def run_proxy(args):
 
 def run_cast(args):
     """Cast media to Google Cast device using Unified Media Engine."""
-    LogManager.setup(process_type="cast")
+    AppLifecycle.bootstrap(process_type="cast")
     if not args.managed:
         kill_previous_proxy()
     _arm_pidfile_cleanup()
@@ -189,8 +190,7 @@ def main():
         from streamlink_cli.main import main as _sl_main
         sys.exit(_sl_main())
 
-    _install_safe_url_opener()
-    settings = get_settings()
+    settings = AppLifecycle.bootstrap(process_type="cli")
     ap = argparse.ArgumentParser(description="streaming-lan-cast helper")
     ap.add_argument("url", nargs="?", default=DEFAULT_URL, help="stream page URL (any site streamlink supports)")
     ap.add_argument("--tv", default=settings.device.default_tv or DEFAULT_TV, help="DLNA renderer IP (the extension sets this per device)")

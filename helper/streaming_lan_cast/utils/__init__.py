@@ -80,22 +80,8 @@ def log(msg: str, level: int = logging.INFO, subsystem: str = None) -> None:
 
 def _rotate_log_on_version_change() -> None:
     """Archive old logs when version updates."""
-    try:
-        size = os.path.getsize(LOGFILE)
-    except OSError:
-        return
-    if size == 0:
-        return
-    try:
-        with open(LOGFILE, "rb") as f:
-            f.seek(max(0, size - 4096))
-            tail = f.read().decode("utf-8", "replace").splitlines()
-        last = next((ln for ln in reversed(tail) if ln.strip()), "")
-        m = re.search(r"\[([0-9]+\.[0-9]+\.[0-9]+)\]", last)
-        if m and m.group(1) != HELPER_VERSION:
-            os.replace(LOGFILE, LOGFILE + ".old")
-    except Exception:
-        pass
+    from ..core.lifecycle import rotate_logs_on_version_update
+    rotate_logs_on_version_update(LOGFILE, HELPER_VERSION)
 
 
 __all__ = [

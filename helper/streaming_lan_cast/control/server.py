@@ -39,6 +39,7 @@ from ..core.engine import (
     probe_stream,
 )
 from ..core.enums import TransportProtocol
+from ..core.lifecycle import AppLifecycle
 from ..core.logging import LogManager
 from ..drivers.cast import cast_quit
 from ..servers import (
@@ -142,7 +143,7 @@ def _refresh_ytdlp_loop() -> None:
 
 def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
     """Start localhost HTTP control server daemon for the browser extension."""
-    LogManager.setup(process_type="daemon")
+    AppLifecycle.bootstrap(process_type="daemon", require_token=True)
 
     if entrypoint:
         self_script = os.path.abspath(entrypoint)
@@ -155,13 +156,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         )
         self_script = parent_helper if os.path.exists(parent_helper) else os.path.abspath(sys.argv[0])
 
-    _rotate_log_on_version_change()
     TOKEN = load_or_create_token()
-    _tok_ok, _tok_detail = secure_token_file()
-    log(f"token file: {TOKEN_FILE} ({_tok_detail})")
-    if not _tok_ok:
-        log(f"ABORT: token file is not owner-only ({_tok_detail}); fix its permissions (chmod 600 {TOKEN_FILE}) and restart.")
-        raise SystemExit(1)
     log(f"auth token loaded: {TOKEN[:4]}... (len {len(TOKEN)})")
 
     state_mgr = CastStateManager()

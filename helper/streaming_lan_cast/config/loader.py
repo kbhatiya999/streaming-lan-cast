@@ -45,13 +45,23 @@ def coerce_int(val: Any, default: int = 0) -> int:
 def load_settings(
     ini_path: Optional[str] = None,
     overrides: Optional[Dict[str, Any]] = None,
+    auto_create: bool = True,
 ) -> AppSettings:
     """Load settings with priority: overrides > environment variables > config.ini > defaults."""
     overrides = overrides or {}
 
     # Default paths
     token_dir = os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
-    resolved_ini = ini_path or os.path.join(token_dir, "config.ini")
+    default_ini_path = os.path.join(token_dir, "config.ini")
+    resolved_ini = ini_path or default_ini_path
+
+    # Auto-generate default config.ini if absent at the standard location
+    if auto_create and not os.path.exists(resolved_ini) and (ini_path is None or ini_path == default_ini_path):
+        try:
+            from ..core.lifecycle import generate_default_config_file
+            generate_default_config_file(resolved_ini)
+        except Exception:
+            pass
 
     # 1. Start with defaults
     log_level = "INFO"
