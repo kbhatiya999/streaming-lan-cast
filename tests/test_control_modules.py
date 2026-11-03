@@ -1,0 +1,103 @@
+"""Unit tests for modular control package (launcher, state, qualities)."""
+
+import json
+import time
+import unittest
+
+from helper.streaming_lan_cast.control.launcher import build_cast_args
+from helper.streaming_lan_cast.control.qualities import resolve_qualities
+from helper.streaming_lan_cast.control.state import CastStateManager
+from helper.streaming_lan_cast.core.enums import TransportProtocol
+
+
+class TestControlModules(unittest.TestCase):
+    def test_cast_state_manager_lifecycle(self):
+        mgr = CastStateManager()
+        self.assertFalse(mgr.is_alive())
+        self.assertFalse(mgr.is_stopping())
+
+        mgr.update_session(
+            url="https://test.com/stream.m3u8",
+            device="192.168.1.50",
+            name="Living Room TV",
+            title="My Live Stream",
+            quality="720p",
+            kind=TransportProtocol.CAST,
+            cast_uuid="1234-abcd",
+        )
+        self.assertEqual(mgr.state.url, "https://test.com/stream.m3u8")
+        self.assertEqual(mgr.state.kind, TransportProtocol.CAST)
+
+        # Test epoch bumping
+        e1 = mgr.bump_epoch()
+        e2 = mgr.bump_epoch()
+        self.assertEqual(e2, e1 + 1)
+
+        # Test updating title with matching epoch
+        ok = mgr.update_title("Updated Title", e2)
+        self.assertTrue(ok)
+        self.assertEqual(mgr.state.title, "Updated Title")
+
+        # Test updating title with stale epoch
+        stale_ok = mgr.update_title("Stale Title", e1)
+        self.assertFalse(stale_ok)
+        self.assertEqual(mgr.state.title, "Updated Title")
+
+        # Test snapshot
+        alive, snap = mgr.get_snap()
+        self.assertEqual(snap["url"], "https://test.com/stream.m3u8")
+        self.assertEqual(snap["device"], "192.168.1.50")
+        self.assertEqual(snap["name"], "Living Room TV")
+        self.assertEqual(snap["quality"], "720p")
+
+        # Test stopping state
+        mgr.start_stopping(duration=1.0)
+        self.assertTrue(mgr.is_stopping())
+        alive, snap_stopping = mgr.get_snap()
+        self.assertFalse(alive)
+        self.assertEqual(snap_stopping["url"], "")
+
+        # Test reset
+        mgr.reset()
+        self.assertEqual(mgr.state.url, "")
+
+    def test_build_cast_args(self):
+        # DLNA args
+        dlna_args = build_cast_args(
+            url="https://twitch.tv/example",
+            device="192.168.1.100",
+            quality="1080p60",
+            kind="dlna",
+            title="Twitch Stream",
+        )
+        self.assertIn("--managed", dlna_args)
+        self.assertIn("--proxy", dlna_args)
+        self.assertIn("--tv", dlna_args)
+        self.assertIn("192.168.1.100", dlna_args)
+        self.assertIn("--quality", dlna_args)
+        self.assertIn("1080p60", dlna_args)
+        self.assertIn("--title", dlna_args)
+        self.assertIn("Twitch Stream", dlna_args)
+
+        # Cast args
+        cast_args = build_cast_args(
+            url="https://youtube.com/watch?v=123",
+            device="192.168.1.101",
+            kind="cast",
+            cast_info={"port": 8009, "uuid": "u-123", "name": "Cast TV", "model": "Chromecast"},
+        )
+        self.assertIn("--cast", cast_args)
+        self.assertIn("--cast-port", cast_args)
+        self.assertIn("8009", cast_args)
+        self.assertIn("--cast-uuid", cast_args)
+        self.assertIn("u-123", cast_args)
+
+    def test_resolve_qualities_ladder(self):
+        ladder = json.dumps({"1080": "https://stream/1080.m3u8", "720": "https://stream/720.m3u8"})
+        res = resolve_qualities(raw_lad=ladder)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["qualities"], ["1080p", "720p"])
+
+
+if __name__ == "__main__":
+    unittest.main()
