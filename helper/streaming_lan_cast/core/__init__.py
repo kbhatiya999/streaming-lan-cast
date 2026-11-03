@@ -20,14 +20,24 @@ from .engine import (
     prepare_media_server,
     probe_stream,
 )
+from .logging import (
+    BinaryStderrClassifier,
+    ChromecastNoiseFilter,
+    LogManager,
+    RateLimitFilter,
+)
 from .profile import DeviceProfile, DeviceProfileRegistry
 from .session import DeviceCaps, MediaSession
 
 __all__ = [
+    "BinaryStderrClassifier",
+    "ChromecastNoiseFilter",
     "DeviceCaps",
     "DeviceProfile",
     "DeviceProfileRegistry",
+    "LogManager",
     "MediaSession",
+    "RateLimitFilter",
     "_classify_source",
     "_declares_drm",
     "_headers_list_to_map",

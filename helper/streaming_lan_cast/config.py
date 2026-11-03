@@ -26,9 +26,13 @@ TOKEN_DIR = os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
 YTDLP_STAMP = os.path.join(TOKEN_DIR, "ytdlp-refreshed")
 TOKEN_FILE = os.path.join(TOKEN_DIR, "token")
 
-# Log files and rotation
-LOGFILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast.log")
-LOG_MAX = 50 * 1024 * 1024
+# Log directories and files (split by process to prevent multi-process lock contention)
+LOG_DIR = os.path.join(TOKEN_DIR, "logs")
+DAEMON_LOG = os.path.join(LOG_DIR, "daemon.log")
+CAST_LOG = os.path.join(LOG_DIR, "cast.log")
+LOGFILE = DAEMON_LOG      # backward-compatibility alias for daemon
+PROXY_LOG = CAST_LOG      # backward-compatibility alias for active cast session
+LOG_MAX = 10 * 1024 * 1024  # 10 MB per file, max 20 MB with .old
 
 # DLNA headers & flags
 DLNA_LIVE_CF = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=8D500000000000000000000000000000"

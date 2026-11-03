@@ -21,6 +21,8 @@ from ..config import (
     _H264_MAXH,
     _PAGE_NOTE,
     _UPDATE,
+    CAST_LOG,
+    DAEMON_LOG,
     FROZEN,
     HELPER_VERSION,
     IS_WIN,
@@ -36,6 +38,7 @@ from ..config import (
     VERSION_URL,
     YTDLP_STAMP,
 )
+from ..core.logging import LogManager
 from ..core.engine import (
     _classify_source,
     _declares_drm,
@@ -240,6 +243,7 @@ def _refresh_ytdlp_loop():
 
 
 def serve_control(port, entrypoint=None):
+    LogManager.setup(process_type="daemon")
     if entrypoint:
         self_script = os.path.abspath(entrypoint)
     elif os.path.exists(sys.argv[0]) and sys.argv[0].endswith(".py"):
@@ -452,6 +456,7 @@ def serve_control(port, entrypoint=None):
                 "/rewind": self._rewind,
                 "/status": self._status,
                 "/ping": self._ping,
+                "/logs/tail": self._logs_tail,
             }.get(u.path)
             if handler:
                 handler(q)
@@ -480,6 +485,8 @@ def serve_control(port, entrypoint=None):
                 self._qualities(q)
             elif u.path == "/recording":       # POST for the same reason: the candidates carry page headers
                 self._recording(q)
+            elif u.path == "/logs/config":
+                self._logs_config(body)
             elif u.path == "/quit":
                 self._quit(q)
             else:
@@ -1003,6 +1010,37 @@ def serve_control(port, entrypoint=None):
                 if _UPDATE["min_ext"]:
                     resp["min_ext"] = _UPDATE["min_ext"]
             self._json(resp)
+
+        def _logs_tail(self, q):
+            try:
+                lines_count = max(1, min(500, int(q.get("lines", ["50"])[0])))
+            except (ValueError, TypeError):
+                lines_count = 50
+            src = (q.get("source", ["memory"])[0] or "memory").lower()
+            if src == "cast":
+                lines = LogManager.read_file_tail(CAST_LOG, lines_count)
+            elif src == "daemon":
+                lines = LogManager.read_file_tail(DAEMON_LOG, lines_count)
+            else:
+                lines = LogManager.get_tail(lines_count)
+            self._json({"ok": True, "source": src, "lines": lines, "count": len(lines)})
+
+        def _logs_config(self, body):
+            data = {}
+            if body:
+                try:
+                    data = json.loads(body)
+                except Exception:
+                    data = urllib.parse.parse_qs(body)
+                    data = {k: v[0] if isinstance(v, list) else v for k, v in data.items()}
+            level = data.get("level")
+            subsystems = data.get("subsystems", {})
+            if level:
+                LogManager.set_level(str(level))
+            if isinstance(subsystems, dict):
+                for sub, lvl in subsystems.items():
+                    LogManager.set_level(str(lvl), str(sub))
+            self._json({"ok": True, "level": LogManager.get_level()})
 
         def _quit(self, q):
             # Graceful self-shutdown so an installer can replace our exe without killing us from

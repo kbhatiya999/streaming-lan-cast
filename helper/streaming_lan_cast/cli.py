@@ -19,6 +19,7 @@ from .config import (
 )
 from .control.server import serve_control
 from .core.engine import prepare_media_server
+from .core.logging import LogManager
 from .core.profile import DeviceProfileRegistry
 from .core.session import DeviceCaps
 from .drivers.cast import CastDriver, cast_quit
@@ -70,6 +71,7 @@ def run_stop(args):
 
 
 def run_proxy(args):
+    LogManager.setup(process_type="cast")
     control_url = _dlna_control_for(args.tv, getattr(args, "dlna_control", ""))
     if not control_url:
         log(f"dlna: {args.tv} serves no device description discovery can reach; is the TV on and on this network?")
@@ -120,6 +122,7 @@ def run_proxy(args):
 
 def run_cast(args):
     """Cast media to Google Cast device using Unified Media Engine."""
+    LogManager.setup(process_type="cast")
     if not args.managed:
         kill_previous_proxy()
     _arm_pidfile_cleanup()

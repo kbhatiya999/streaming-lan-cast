@@ -6,6 +6,7 @@ import getpass
 import gzip
 import http.server
 import json
+import logging
 import os
 import re
 import secrets
@@ -67,23 +68,27 @@ def _child_python():
     return exe
 
 
-def log(msg):
-    """Log message to stdout and append to rotated local log file."""
+def log(msg, level=logging.INFO, subsystem=None):
+    """Log message with smart filtering, rotating file logging, and memory ringbuffer."""
     try:
-        print(f"[cast] {msg}", flush=True)
+        from .core.logging import LogManager
+        if not LogManager.is_initialized():
+            proc_type = "cast" if ("--tv" in sys.argv or "--cast" in sys.argv or "--proxy" in sys.argv) else "daemon"
+            LogManager.setup(process_type=proc_type)
+        if subsystem is None:
+            m = re.match(r"^([a-zA-Z0-9_-]+):\s*(.*)$", str(msg))
+            if m and m.group(1).lower() in ("control", "dlna", "cast", "qualities", "media", "rewind", "recording", "devices"):
+                subsystem = m.group(1).lower()
+                msg = m.group(2)
+            else:
+                subsystem = "cast"
+        logger = LogManager.get_logger(subsystem)
+        logger.log(level, msg)
     except Exception:
-        pass
-    try:
         try:
-            if os.path.getsize(LOGFILE) >= LOG_MAX:
-                os.replace(LOGFILE, LOGFILE + ".old")
-        except OSError:
+            print(f"[{subsystem or 'cast'}] {msg}", flush=True)
+        except Exception:
             pass
-        fd = os.open(LOGFILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%H:%M:%S')} [{os.getpid()}] [{HELPER_VERSION}] {msg}\n")
-    except Exception:
-        pass
 
 
 def _rotate_log_on_version_change():
