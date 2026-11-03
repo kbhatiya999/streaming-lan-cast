@@ -1,6 +1,6 @@
 """Media session and device capability models for the Unified Media Engine."""
 
-from ..utils import log
+import logging
 
 
 class DeviceCaps:
@@ -40,7 +40,7 @@ class MediaSession:
             try:
                 fn()
             except Exception as e:
-                log(f"MediaSession cleanup error: {e}")
+                logging.getLogger("slc.session").warning(f"MediaSession cleanup error: {e}")
         if self.httpd:
             try:
                 self.httpd.shutdown()

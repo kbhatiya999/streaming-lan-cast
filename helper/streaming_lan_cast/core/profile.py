@@ -8,8 +8,6 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Set
 
-from ..utils import log
-
 
 @dataclass
 class DeviceProfile:

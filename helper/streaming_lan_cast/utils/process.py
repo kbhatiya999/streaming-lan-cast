@@ -1,7 +1,7 @@
 """Process management, PID file tracking, and CLI binary discovery."""
 
 import atexit
-import ctypes
+import logging
 import os
 import shutil
 import signal
@@ -12,27 +12,13 @@ from typing import List, Optional
 
 from ..config import (
     FROZEN,
-    IS_WIN,
-    NO_WINDOW,
     PIDFILE,
     _AWAKE,
 )
-import logging
+from ..core.platform import PLATFORM
 
-# Linux parent death signal
-try:
-    _LIBC = ctypes.CDLL("libc.so.6", use_errno=True) if sys.platform.startswith("linux") else None
-except Exception:
-    _LIBC = None
-
-
-def _set_pdeathsig():
-    """preexec_fn: PR_SET_PDEATHSIG=SIGKILL so the child cannot outlive us."""
-    if _LIBC is not None:
-        _LIBC.prctl(1, signal.SIGKILL, 0, 0, 0)
-
-
-_PDEATHSIG = _set_pdeathsig if _LIBC is not None else None
+_PDEATHSIG = PLATFORM.get_pdeathsig_preexec_fn()
+_set_pdeathsig = _PDEATHSIG
 
 
 def _streamlink_cmd(*args):
@@ -44,12 +30,7 @@ def _streamlink_cmd(*args):
 
 def _child_python():
     """Interpreter to spawn child python processes with."""
-    exe = sys.executable or "python3"
-    if IS_WIN and exe.lower().endswith("python.exe"):
-        w = exe[:-len("python.exe")] + "pythonw.exe"
-        if os.path.exists(w):
-            return w
-    return exe
+    return PLATFORM.get_python_gui_executable()
 
 
 def _safe_unlink(path):
@@ -108,45 +89,15 @@ def _arm_pidfile_cleanup():
 
 
 def _pid_cmdline(pid):
-    """Best-effort command line of a pid (Linux /proc, else `ps`); '' on failure."""
-    try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
-    except OSError:
-        pass
-    try:
-        out = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        )
-        return out.stdout or ""
-    except Exception:
-        return ""
+    """Best-effort command line of a pid; '' on failure."""
+    return PLATFORM.get_process_cmdline(pid)
 
 
 def _pid_is_proxy(pid):
     """True only if `pid` is alive AND is one of OUR cast proxies."""
-    if pid is None:
+    if pid is None or not PLATFORM.is_process_alive(pid):
         return False
-    if IS_WIN:
-        out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            creationflags=NO_WINDOW,
-        )
-        line = (out.stdout or "").strip().lower()
-        if not line or "no tasks" in line:
-            return False
-        image = line.split('","', 1)[0].lstrip('"')
-        return ("python" in image) or (image == _proxy_image_name())
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError, OSError, OverflowError):
-        return False
-    cmd = _pid_cmdline(pid).lower()
+    cmd = PLATFORM.get_process_cmdline(pid).lower()
     return bool(cmd) and PROXY_IDENT in cmd and any(f in cmd for f in PROXY_MODE_FLAGS)
 
 
@@ -155,17 +106,7 @@ def kill_previous_proxy():
     pid = _read_pidfile()
     if pid is None or not _pid_is_proxy(pid):
         return
-    if IS_WIN:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            creationflags=NO_WINDOW,
-        )
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+    PLATFORM.terminate_process_tree(pid)
     logger = logging.getLogger("slc.cast")
     logger.info(f"resync: stopped previous proxy (pid {pid})")
 
@@ -175,20 +116,9 @@ def proxy_alive():
 
 
 def _keep_awake(why):
-    """Keep system awake during media playback (caffeinate on macOS, etc.)."""
-    if sys.platform == "darwin":
-        try:
-            p = subprocess.Popen(
-                ["caffeinate", "-d", "-u", "-w", str(os.getpid())],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            _AWAKE["held"].append("caffeinate")
-            return "caffeinate"
-        except Exception:
-            pass
-    return ""
+    """Keep system awake during media playback."""
+    handle = PLATFORM.prevent_system_sleep(why)
+    return "active" if handle is not None else ""
 
 
 def _ytdlp_cmd():

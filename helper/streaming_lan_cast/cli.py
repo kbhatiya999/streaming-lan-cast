@@ -20,6 +20,7 @@ from .config import (
 from .control.server import serve_control
 from .core.engine import prepare_media_server
 from .core.logging import LogManager
+from .core.platform import PLATFORM
 from .core.profile import DeviceProfileRegistry
 from .core.session import DeviceCaps
 from .drivers.cast import CastDriver, cast_quit
@@ -49,16 +50,9 @@ def run_stop(args):
         time.sleep(0.4)
     if managed:
         if target and _pid_is_proxy(target):
-            if IS_WIN:
-                if args.cast:
-                    cast_quit(args.tv, args.cast_port, args.cast_uuid, args.cast_model, args.cast_name)
-                subprocess.run(["taskkill", "/PID", str(target), "/T", "/F"],
-                               capture_output=True, creationflags=NO_WINDOW)
-            else:
-                try:
-                    os.kill(target, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError, OSError):
-                    pass
+            if args.cast:
+                cast_quit(args.tv, args.cast_port, args.cast_uuid, args.cast_model, args.cast_name)
+            PLATFORM.terminate_process_tree(target)
         if _read_pidfile() == target:
             _safe_unlink(PIDFILE)
     else:

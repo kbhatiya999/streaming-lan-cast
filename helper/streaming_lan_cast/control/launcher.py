@@ -9,11 +9,10 @@ from typing import Any, Dict, List, Optional
 
 from ..config import (
     FROZEN,
-    IS_WIN,
-    NO_WINDOW,
     PIDFILE,
     PROXY_LOG,
 )
+from ..core.platform import PLATFORM
 from ..drivers.cast import cast_quit
 from ..drivers.dlna import _dlna_control_for, soap
 from ..utils import (
@@ -136,10 +135,7 @@ def launch_proxy(
         env["SLC_HEADERS"] = "\n".join(headers)
         kw["env"] = env
 
-    if IS_WIN:
-        kw["creationflags"] = 0x00000008 | NO_WINDOW  # DETACHED_PROCESS | CREATE_NO_WINDOW
-    else:
-        kw["start_new_session"] = True  # Detach on macOS/Linux
+    kw.update(PLATFORM.get_detached_subprocess_kwargs())
 
     proc = subprocess.Popen(cmd, **kw)
     if out is not subprocess.DEVNULL:

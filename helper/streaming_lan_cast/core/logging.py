@@ -14,10 +14,10 @@ from ..config import (
     CAST_LOG,
     DAEMON_LOG,
     HELPER_VERSION,
-    IS_WIN,
     LOG_DIR,
     LOG_MAX,
 )
+from .platform import PLATFORM
 
 
 class ChromecastNoiseFilter(logging.Filter):
@@ -166,7 +166,7 @@ class SafeRotatingFileHandler(RotatingFileHandler):
     """RotatingFileHandler with owner-only (0600) permissions on POSIX."""
 
     def _open(self):
-        if not IS_WIN:
+        if PLATFORM.name != "windows":
             try:
                 fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 return os.fdopen(fd, self.mode, encoding=self.encoding)
