@@ -110,46 +110,29 @@ flowchart TD
 
 ---
 
-### Phase 4: `RemotePlayer` & Unified Playback Drivers [ACTIVE]
-
-#### 4.1 Objectives
-* Eliminate all remaining `if kind == "cast": ... elif kind == "dlna": ...` branching in [`control/launcher.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/control/launcher.py#L169), [`control/server.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/control/server.py), and [`cli.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/cli.py).
-* Expose explicit `TransportCapability` advertising (`PLAY_PAUSE`, `SEEK`, `SET_VOLUME`, `MUTE`, `PLAYBACK_RATE`).
-* Return standard `ActionResponse(ok=bool, reason=str)` for all operations; unsupported actions degrade gracefully instead of raising unhandled exceptions.
-* Provide `NullPlayer` as the default active player to eliminate defensive `if player is not None:` checks.
-* Surface `last_error: ActionResponse` and active capabilities in `GET /status` for clear Chrome extension diagnostic reporting.
-* Add control endpoints `/play`, `/pause`, `/seek` routing through `active_player`.
-
-#### 4.2 Target Deliverables
-* **`helper/streaming_lan_cast/drivers/player.py`**:
-  * `BaseRemotePlayer(ABC)`: Standard contract (`play`, `pause`, `stop`, `seek`, `set_volume`, `set_muted`, `get_status`, `capabilities`).
-  * `CastPlayer(BaseRemotePlayer)`: Wraps `pychromecast` with connection resiliency.
-  * `DlnaPlayer(BaseRemotePlayer)`: Wraps UPnP SOAP AVTransport actions and `WatchPolicy`.
-  * `NullPlayer(BaseRemotePlayer)`: Zero-null object fallback.
-  * `create_player(kind, target, ...)`: Strategy factory.
-* **Update `control/server.py` & `control/state.py`**:
-  * Add `/play`, `/pause`, `/seek` endpoints routing through `state_mgr.active_player`.
-  * Store and report `last_error` and `capabilities` in `GET /status`.
-* **Update `cli.py`**:
-  * Implement `run_player_session(args, player, session)` loop.
-  * Refactor `run_proxy`, `run_cast`, `run_stop` to instantiate `player = create_player(...)`.
-  * Add `--profile` and `--force-hls` CLI flags.
+### Phase 4: `RemotePlayer` & Unified Playback Drivers [COMPLETED]
+* **Status**: Completed in [`de3f504`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/drivers/player.py).
+* **Summary**:
+  * Created [`drivers/player.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/drivers/player.py): `BaseRemotePlayer`, `CastPlayer`, `DlnaPlayer`, `NullPlayer`, `create_player()`.
+  * Added `/play`, `/pause`, `/seek` endpoints in [`control/server.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/control/server.py) routing through `active_player`.
+  * Surfaced active receiver capabilities and `last_error` in `GET /status`.
+  * Unified CLI playback sessions in [`cli.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/cli.py) with `run_player_session`.
+  * Added manual profile and delivery overrides: `--profile` and `--force-hls`.
+  * Added test suite [`tests/test_remote_player.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/tests/test_remote_player.py) (8 tests).
 
 ---
 
-### Phase 5: Declarative `ManifestAST` Engine [UPCOMING]
-
-#### 5.1 Objectives
-* Decompose the 1,894-line monolith [`servers/hls_proxy.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/servers/hls_proxy.py) into a clean, testable package.
-* Replace line-by-line regex string mutations with an object-oriented Abstract Syntax Tree.
-* Safely rewrite segment and AES-128 key URLs without corrupting signed CDN query parameters.
-
-#### 5.2 Target Deliverables
-* `helper/streaming_lan_cast/servers/manifest/ast.py`: `HlsTag`, `HlsSegment`, `HlsVariant`, `ManifestAST`.
-* `helper/streaming_lan_cast/servers/manifest/rewriter.py`: URI rewriter rules and replay header injection.
-* `helper/streaming_lan_cast/servers/manifest/variants.py`: Bitrate ladder selection, codec filtering.
-* `helper/streaming_lan_cast/servers/manifest/crypto.py`: AES-128 key fetching and cache proxying.
-* `helper/streaming_lan_cast/servers/hls_proxy.py`: Slim HTTP proxy handler (~200 lines).
+### Phase 5: Declarative `ManifestAST` Engine [COMPLETED]
+* **Status**: Completed.
+* **Summary**:
+  * Created `helper/streaming_lan_cast/servers/manifest/`:
+    * [`ast.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/servers/manifest/ast.py): `HlsTag`, `HlsSegment`, `HlsVariant`, `ManifestAST` (pure object-oriented AST parser & model).
+    * [`rewriter.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/servers/manifest/rewriter.py): `rewrite_manifest` (safe URI rewriting preserving query parameters), `extract_query_param` (preserves `+` in base64 signatures), `absolutize_mpd`, `mpd_video_heights`, `mpd_filter_height`.
+    * [`variants.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/servers/manifest/variants.py): `parse_master_variants`, `codec_family`, `master_url_candidates`, `page_hls_ladder`, `prefer_h264_codec` (swaps AV1 $\rightarrow$ H.264, handles single URLs and ladder dicts).
+    * [`crypto.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/servers/manifest/crypto.py): `KeyCache`, `parse_key_tag`, `fetch_key`, `rewrite_key_tag` for `#EXT-X-KEY` (AES-128).
+  * Refactored [`servers/hls_proxy.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/servers/hls_proxy.py) and [`servers/__init__.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/helper/streaming_lan_cast/servers/__init__.py) to delegate to `servers.manifest`.
+  * Added test suite [`tests/test_manifest_ast.py`](file:///Users/myuser/Documents/Apps/streaming-lan-cast/tests/test_manifest_ast.py) (11 tests).
+  * Expanded total test suite to **57 unit tests (100% passing)**.
 
 ---
 

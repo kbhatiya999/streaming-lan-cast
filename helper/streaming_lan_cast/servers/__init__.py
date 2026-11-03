@@ -10,6 +10,14 @@ from .dash_server import (
 )
 from .dir_server import _make_dir_server
 from .file_vod import make_file_vod_handler
+from .manifest import (
+    HlsSegment,
+    HlsTag,
+    HlsVariant,
+    ManifestAST,
+    extract_query_param,
+    rewrite_manifest,
+)
 from .hls_proxy import (
     _cf_get,
     _classify_stream,

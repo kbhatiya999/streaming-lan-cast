@@ -22,6 +22,22 @@ from xml.sax.saxutils import escape, unescape
 
 from ..config import PROXY_ERR_FILE, _REPLAY, _SEG_SERVED
 from ..utils import _pid_is_proxy, _redact_url, _safe_unlink, log
+from .manifest import (
+    ManifestAST,
+    HlsTag,
+    HlsSegment,
+    HlsVariant,
+    rewrite_manifest,
+    extract_query_param,
+    absolutize_mpd as _absolutize_mpd,
+    mpd_video_heights as _mpd_video_heights,
+    mpd_filter_height as _mpd_filter_height,
+    codec_family as _codec_family,
+    parse_master_variants as _parse_master_variants,
+    master_url_candidates as _master_url_candidates,
+    page_hls_ladder as _page_hls_ladder,
+    prefer_h264_codec as _prefer_h264_codec,
+)
 
 def _proxy_playlist_note(text):
     """Secret-free one-line description of a playlist the proxy served, to diagnose why a receiver
@@ -57,58 +73,6 @@ def _ll_fetch_url(source, req_path):
         fwd = "&".join(kv for kv in req_path.split("?", 1)[1].split("&") if kv.split("=", 1)[0].startswith("_HLS_"))
     q = "&".join(x for x in (keep, fwd) if x)
     return base + ("?" + q if q else "")
-
-
-def _absolutize_mpd(text, manifest_url):
-    """A DASH manifest served from the proxy must keep resolving its media against the source, not the
-    proxy: a player resolves relative URLs from wherever it fetched the manifest. Top-level relative
-    BaseURLs (direct under <MPD>, i.e. before the first Period) are joined onto the manifest URL; a
-    manifest with no top-level base gets the manifest URL injected as one, which restores the original
-    resolution root for everything deeper (a root-relative path keeps the source host, a
-    directory-relative one the manifest's directory, and an absolute URL is never affected)."""
-    from xml.sax.saxutils import escape, unescape
-    m = re.search(r"<MPD\b[^>]*>", text)
-    if not m:
-        return text
-    top_end = text.find("<Period")
-    if top_end < 0:
-        top_end = len(text)
-    top = text[m.end():top_end]
-    base_re = re.compile(r"(<BaseURL[^>]*>)([^<]*)(</BaseURL>)")
-    tops = [t.strip() for _o, t, _c in base_re.findall(top)]
-    if any(t and "://" not in unescape(t) for t in tops):
-        def _fix(mo):
-            t = unescape(mo.group(2).strip())
-            if not t or "://" in t:
-                return mo.group(0)
-            return mo.group(1) + escape(urllib.parse.urljoin(manifest_url, t)) + mo.group(3)
-        return text[:m.end()] + base_re.sub(_fix, top) + text[top_end:]
-    if any(tops):
-        return text                      # top-level bases are absolute; nothing resolves off the proxy
-    return text[:m.end()] + "<BaseURL>" + escape(manifest_url) + "</BaseURL>" + text[m.end():]
-
-
-def _mpd_video_heights(text):
-    """Distinct video heights a DASH manifest offers, tallest first. Representations carry height=;
-    audio ones carry none, and AdaptationSet-level maxHeight is a different (capitalised) attribute."""
-    return sorted({int(h) for h in re.findall(r'\bheight="(\d+)"', text)}, reverse=True)
-
-
-def _mpd_filter_height(text, height):
-    """The manifest reduced to the video Representations at the chosen height (every codec at that
-    height stays, so the player still picks one it can decode); audio is untouched. When no
-    Representation matches, the full manifest comes back: a stale pick must not black out the cast."""
-    blocks = re.compile(r"<Representation\b[^>]*?/>|<Representation\b.*?</Representation>", re.S)
-    hexp = re.compile(r'\bheight="(\d+)"')
-    if not any(m and int(m.group(1)) == height
-               for m in (hexp.search(b) for b in blocks.findall(text))):
-        return text
-    def _keep(mo):
-        m = hexp.search(mo.group(0))
-        return mo.group(0) if (not m or int(m.group(1)) == height) else ""
-    return blocks.sub(_keep, text)
-
-
 
 
 def _seq_in(url):
@@ -576,149 +540,6 @@ def _fetch_playlist(url, hdr_map, timeout=8):
         return None
 
 
-def _page_hls_ladder(page_url, hdr_map):
-    """Some players inline the whole quality ladder in the watch-page HTML - a JSON list of {quality, url}
-    HLS renditions - before the player fetches any single one, so the sniffer only ever sees the playing
-    quality's playlist and the menu looks empty/thin. Fetch the page with the page's own headers and read
-    those already-signed per-quality master URLs so the menu is complete. Returns {height:int -> url},
-    header-authenticated and bounded; empty on any failure (never raises)."""
-    if not (page_url or "").startswith(("http://", "https://")):
-        return {}
-    try:
-        h = dict(hdr_map or {}); h.setdefault("User-Agent", "Mozilla/5.0")
-        with urllib.request.urlopen(urllib.request.Request(page_url, headers=h), timeout=6) as r:
-            html = r.read(2_000_000).decode("utf-8", "replace")
-    except Exception:
-        return {}
-    if ".m3u8" not in html:
-        return {}
-    ladder = {}
-    for o in re.findall(r'\{(?:[^{}]|"[^"]*")*\}', html):        # each flat JSON object in the page
-        if ".m3u8" not in o:
-            continue
-        qm = re.search(r'"(?:quality|label|res|height)"\s*:\s*"?(\d{3,4})p?"?', o)
-        um = re.search(r'"(?:videoUrl|url|src|file|manifest)"\s*:\s*"([^"]*\.m3u8[^"]*)"', o)
-        if not (qm and um):
-            continue
-        hgt = int(qm.group(1))
-        if not (100 <= hgt <= 4320):
-            continue
-        try:
-            u = json.loads('"' + um.group(1) + '"')             # unescape the JS string (\/ etc.) safely
-        except Exception:
-            u = um.group(1).replace("\\/", "/")
-        ladder[hgt] = u
-    return ladder
-
-
-def _codec_family(codecs):
-    """Coarse video-codec family from an HLS/DASH CODECS string, for compatibility decisions
-    ('' if none/audio-only)."""
-    c = (codecs or "").lower()
-    if "avc1" in c or "avc3" in c or "h264" in c:
-        return "h264"
-    if "hvc1" in c or "hev1" in c or "hevc" in c or "h265" in c:
-        return "hevc"
-    if "vp09" in c or "vp9" in c:
-        return "vp9"
-    if "av01" in c:
-        return "av1"
-    if "vp08" in c or "vp8" in c:
-        return "vp8"
-    return "other" if any(t and not t.startswith("mp4a") and not t.startswith("ec-3") and not t.startswith("ac-3")
-                          for t in c.split(",")) else ""
-
-
-# H.264 first: the one video codec every Cast receiver decodes. When a master offers a resolution in
-# several codecs, the most broadly castable is picked so the default plays anywhere; a receiver that
-# reports wider support (see stream capabilities) can override this later.
-_VCODEC_ORDER = {"h264": 4, "av1": 3, "hevc": 2, "vp9": 1, "vp8": 1}
-
-# Max frame height a TV's H.264 decoder handles. ~1088 (1920x1088) is the near-universal cap regardless of
-# panel size - 4K/8K TVs still decode H.264 only to ~1080p (they use HEVC/AV1 above that). A taller H.264
-# rendition (a portrait / very-tall video) is auto-dropped to the tallest that fits. Overridable for the
-# rare TV whose H.264 decoder genuinely does 4K (SLC_H264_MAXH=2160).
-try:
-    _H264_MAXH = int(os.environ.get("SLC_H264_MAXH", "1088") or 1088)
-except ValueError:
-    _H264_MAXH = 1088
-
-
-def _parse_master_variants(url, text):
-    """Video variants ([{quality, url, height, bw, codecs, vcodec}] highest-first, one per resolution) of
-    an HLS master playlist body. [] if it carries no #EXT-X-STREAM-INF with a RESOLUTION (i.e. it is a
-    media playlist, not a master). When a resolution is offered in several codecs the most broadly
-    castable (H.264) is kept. Variant URIs are resolved against url."""
-    lines = text.splitlines()
-    out = []
-    for i, ln in enumerate(lines):
-        if not ln.startswith("#EXT-X-STREAM-INF"):
-            continue
-        mres = re.search(r"RESOLUTION=\d+x(\d+)", ln)
-        if not mres:
-            continue                                     # audio-only / no resolution -> not a pickable quality
-        mfps = re.search(r"FRAME-RATE=([\d.]+)", ln)
-        mbw = re.search(r"BANDWIDTH=(\d+)", ln)
-        mcod = re.search(r'CODECS="([^"]+)"', ln)
-        uri = next((s.strip() for s in lines[i + 1:] if s.strip() and not s.strip().startswith("#")), "")
-        if not uri:
-            continue
-        height = int(mres.group(1)); fps = int(round(float(mfps.group(1)))) if mfps else 0
-        codecs = mcod.group(1) if mcod else ""
-        out.append({"quality": f"{height}p" + (str(fps) if fps > 30 else ""),
-                    "url": urllib.parse.urljoin(url, uri), "height": height,
-                    "bw": int(mbw.group(1)) if mbw else 0,
-                    "codecs": codecs, "vcodec": _codec_family(codecs), "inf": ln.strip()})
-    best = {}
-    for v in out:
-        cur = best.get(v["quality"])
-        key = (_VCODEC_ORDER.get(v["vcodec"], 0), v["bw"])
-        if cur is None or key > (_VCODEC_ORDER.get(cur["vcodec"], 0), cur["bw"]):
-            best[v["quality"]] = v
-    return sorted(best.values(), key=lambda v: (v["height"], v["bw"]), reverse=True)
-
-
-_MASTER_NAMES = ("index.m3u8", "master.m3u8", "playlist.m3u8")
-
-
-def _master_url_candidates(url):
-    """Sibling- and parent-directory master-playlist URLs to try when a sniffed HLS URL is a media
-    (variant) playlist. A player fetches the master once then rides a variant, so the sniffer usually
-    captures the variant while the master sits beside it or one directory up (some hosts give each
-    rendition its own subdirectory under a shared master). Renditions are commonly named by suffixing the
-    master stem with '-'-joined tags (e.g. index-f3-v1-a1, hls-1080p-<hash>), so progressively dropping
-    trailing '-' groups recovers stem candidates; the conventional index/master/playlist names are also
-    tried, in the same directory first and then the parent. The query string is preserved (hosts sign the
-    whole URL), the sniffed URL itself is excluded, and the list is bounded. Highest-priority first."""
-    sp = urllib.parse.urlsplit(url)
-    # Keep the auth token the host signs into the query, but drop the low-latency blocking-reload params
-    # (_HLS_msn/_HLS_part/_HLS_skip): a master playlist has no parts, so a chunklist's _HLS_ query makes
-    # the host reject the derived master URL.
-    cq = "&".join(kv for kv in sp.query.split("&") if kv and not kv.split("=", 1)[0].lower().startswith("_hls_"))
-    base, _, fname = sp.path.rpartition("/")
-    stem = fname[:-5] if fname.endswith(".m3u8") else fname
-    parts = stem.split("-")
-    stems = [f"{'-'.join(parts[:i])}.m3u8" for i in range(1, len(parts))][:3]   # drop trailing '-' groups
-    mc = re.match(r"chunklist_.*_([a-z]+)$", stem)   # chunklist_N_video_<n>_llhls -> llhls.m3u8 (LL master)
-    if mc:
-        stems.insert(0, mc.group(1) + ".m3u8")
-    dirs = [(base, stems + list(_MASTER_NAMES))]
-    parent = base.rpartition("/")[0]
-    if parent and parent != base:
-        # a rendition can live in its own subdirectory: try the shared master by the conventional names
-        # and by the sniffed file's own name one level up (some packagers reuse the manifest filename).
-        dirs.append((parent, [fname] + [n for n in _MASTER_NAMES if n != fname]))
-    out, seen = [], set()
-    for d, names in dirs:
-        for nm in names:
-            p = f"{d}/{nm}"
-            if p == sp.path or p in seen:                # skip the sniffed URL itself / duplicates
-                continue
-            seen.add(p)
-            out.append(urllib.parse.urlunsplit((sp.scheme, sp.netloc, p, cq, "")))
-    return out[:8]
-
-
 def _playlist_shape(text):
     """A short, secret-free descriptor of a playlist that didn't parse as a master, for diagnosing a new
     host from the log. Only #EXT-X-STREAM-INF attribute lines are surfaced; segment/variant URI lines
@@ -818,13 +639,6 @@ def _hls_variants(url, hdr_map):
     """Video variants (highest-first, one per resolution) of the master behind one sniffed URL, or [].
     Convenience wrapper over _resolve_sniffed_master for callers that hold a single URL."""
     return _resolve_sniffed_master([url], hdr_map)[1]
-
-
-def _prefer_h264_codec(url):
-    """Request H.264 in place of AV1 when a URL pins the video codec through a query param (e.g. a
-    ...codec...=av1 selector). Cast targets decode H.264 universally but AV1 only spottily, so normalise
-    to the broadly-decodable baseline rather than cast a codec the TV can't decode."""
-    return re.sub(r'([?&][^=&]*codec[^=&]*=)av1(?=&|$)', r'\g<1>h264', url, flags=re.IGNORECASE)
 
 
 def _media_signature(buf):
@@ -1092,27 +906,10 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
             return status, r.headers, _it(), r
 
     def _rewrite(text, base):
-        # point every URL (segment, variant, key, map) at /p?u=<absolute> so it stays proxied
-        out = []
-        for ln in text.splitlines():
-            s = ln.rstrip("\r")
-            if not s.strip():
-                out.append(s); continue
-            if s.startswith("#"):
-                m = re.search(r'URI="([^"]+)"', s)
-                if m:
-                    au = urllib.parse.urljoin(base, m.group(1))
-                    s = s[:m.start(1)] + "/p?u=" + urllib.parse.quote(au, safe="") + s[m.end(1):]
-                out.append(s); continue
-            au = urllib.parse.urljoin(base, s.strip())
-            out.append("/p?u=" + urllib.parse.quote(au, safe=""))
-        return "\n".join(out) + "\n"
+        return rewrite_manifest(text, base, proxy_prefix="/p?u=")
 
     def _qparam(path, key):
-        """Every value for a query key, unquoted without parse_qs's +->space rule - a proxied segment url
-        can carry a literal '+' in a base64 signature that '+'->space would corrupt into a 404."""
-        qs = path.split("?", 1)[1] if "?" in path else ""
-        return [urllib.parse.unquote(kv[len(key) + 1:]) for kv in qs.split("&") if kv.startswith(key + "=")]
+        return extract_query_param(path, key)
 
     dbg = {"m3u8": False, "seg": False, "segn": 0, "refused": False, "err": 0, "dewrap": False, "frange": 0, "paths": set()}   # log the first of each event only once
     cur = {"src": source_url}      # the playlist being served; recovery below may move it to a fallback
