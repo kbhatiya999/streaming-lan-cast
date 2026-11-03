@@ -157,5 +157,56 @@
   },
   "optCastAwake": {
     "message": "Keep this computer awake while casting"
+  },
+  "optDeviceHead": {
+    "message": "Device & Streaming Preferences"
+  },
+  "optDeviceHelp": {
+    "message": "Fine-tune stream delivery format and device profile compatibility."
+  },
+  "optProfileLabel": {
+    "message": "Target device profile"
+  },
+  "optProfileAuto": {
+    "message": "Auto-detect (recommended)"
+  },
+  "optForceHls": {
+    "message": "Force direct HLS streaming on DLNA devices (avoids MP4 disk spooling)"
+  },
+  "optForceHlsHelp": {
+    "message": "Recommended for VR players (e.g. 4XVR) and modern smart TVs that support HLS playlists natively."
+  },
+  "optLogsHead": {
+    "message": "Logging & Diagnostics"
+  },
+  "optLogsHelp": {
+    "message": "Configure helper log level or inspect real-time background diagnostics."
+  },
+  "optLogLevelLabel": {
+    "message": "Helper log level"
+  },
+  "optLogSrcMemory": {
+    "message": "In-Memory Tail (Recent)"
+  },
+  "optLogSrcDaemon": {
+    "message": "Daemon Service Log"
+  },
+  "optLogSrcCast": {
+    "message": "Cast Worker Log"
+  },
+  "optFetchLogs": {
+    "message": "View Logs"
+  },
+  "optClearLogs": {
+    "message": "Clear"
+  },
+  "logsFetching": {
+    "message": "Fetching logs..."
+  },
+  "logsNoOutput": {
+    "message": "No log entries found."
+  },
+  "logsFailed": {
+    "message": "Failed to fetch logs from helper."
   }
 }

@@ -283,6 +283,8 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     "/status": self._status,
                     "/ping": self._ping,
                     "/logs/tail": self._logs_tail,
+                    "/logs/config": self._logs_config_get,
+                    "/profiles": self._profiles,
                 }.get(u.path)
                 if handler:
                     handler(q)
@@ -461,7 +463,13 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
 
             dev_name = name or (cast_info.get("name") if cast_info else "") or device
             dev_model = (cast_info.get("model") if cast_info else "") or ""
-            target_profile = DeviceProfileRegistry.resolve(model=dev_model, name=dev_name)
+            explicit_profile = (q.get("profile", [""])[0]).strip()
+            if explicit_profile and explicit_profile.lower() != "auto":
+                target_profile = DeviceProfileRegistry.get(explicit_profile)
+            else:
+                target_profile = DeviceProfileRegistry.resolve(model=dev_model, name=dev_name)
+
+            force_hls = (q.get("force_hls", ["0"])[0]).strip().lower() in ("1", "true", "yes")
 
             extra = build_cast_args(
                 url=url,
@@ -480,6 +488,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 awake=True,
                 meta=True,
                 profile=target_profile.name if target_profile != DeviceProfileRegistry._DEFAULT else "",
+                force_hls=force_hls,
             )
 
             state_mgr.update_session(
@@ -730,6 +739,12 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             else:
                 lines = LogManager.get_tail(lines_count)
             self._json({"ok": True, "source": src, "lines": lines, "count": len(lines)})
+
+        def _logs_config_get(self, q):
+            self._json({"ok": True, "level": LogManager.get_level()})
+
+        def _profiles(self, q):
+            self._json({"ok": True, "profiles": DeviceProfileRegistry.list_profiles()})
 
         def _logs_config(self, body):
             data = {}

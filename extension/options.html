@@ -35,6 +35,21 @@
                     accent-color:var(--accent); }
   label.opt span { flex:1; }
   #saved.on { opacity:1; }
+  select { width:100%; box-sizing:border-box; padding:9px 10px; border-radius:8px;
+           border:1px solid var(--border); background:var(--card); color:var(--fg);
+           font:13px system-ui, sans-serif; cursor:pointer; }
+  .field-label { display:block; font-weight:600; margin:12px 0 6px; }
+  pre.log-box { width:100%; box-sizing:border-box; margin-top:10px; max-height:220px;
+                overflow:auto; background:var(--card); border:1px solid var(--border);
+                border-radius:8px; padding:10px; font-size:11px;
+                font-family:ui-monospace, monospace; white-space:pre-wrap;
+                word-break:break-all; }
+  .btn-row { display:flex; gap:8px; align-items:center; margin-top:10px; }
+  .btn-row button { padding:7px 12px; font-size:12px; }
+  .btn-row select { width:auto; flex:1; padding:7px 10px; font-size:12px; }
+  #logStatus { font-size:12px; color:var(--muted); margin-top:6px; min-height:16px; }
+  #levelSaved { font-size:12px; color:#16a34a; margin-top:4px; opacity:0; transition:opacity .2s; }
+  #levelSaved.on { opacity:1; }
 </style>
 </head>
 <body>
@@ -55,6 +70,43 @@
   <label class="opt"><input id="castOthers" type="checkbox"> <span data-i18n="optCastOthers">Let other devices on the network control the cast (play, pause, seek, stop)</span></label>
   <h2 data-i18n="optAwakeHead">This computer</h2>
   <label class="opt"><input id="castAwake" type="checkbox"> <span data-i18n="optCastAwake">Keep this computer awake while casting</span></label>
+  <h2 data-i18n="optDeviceHead">Device & Streaming Preferences</h2>
+  <p class="muted" data-i18n="optDeviceHelp">Fine-tune stream delivery format and device profile compatibility.</p>
+  <label class="field-label" for="deviceProfile" data-i18n="optProfileLabel">Target device profile</label>
+  <select id="deviceProfile">
+    <option value="auto" data-i18n="optProfileAuto">Auto-detect (recommended)</option>
+    <option value="Oculus Quest (4XVR / VR Player)">Oculus Quest (4XVR / VR Player)</option>
+    <option value="AirScreen Receiver">AirScreen Receiver</option>
+    <option value="Chromecast Hardware">Chromecast Hardware</option>
+    <option value="Sony Bravia TV">Sony Bravia TV</option>
+    <option value="Samsung Tizen TV">Samsung Tizen TV</option>
+    <option value="LG webOS TV">LG webOS TV</option>
+    <option value="VLC Media Player">VLC Media Player</option>
+    <option value="Generic Media Receiver">Generic Media Receiver</option>
+  </select>
+  <label class="opt"><input id="forceHls" type="checkbox"> <span data-i18n="optForceHls">Force direct HLS streaming on DLNA devices (avoids MP4 disk spooling)</span></label>
+  <p class="muted" data-i18n="optForceHlsHelp">Recommended for VR players (e.g. 4XVR) and modern smart TVs that support HLS playlists natively.</p>
+  <h2 data-i18n="optLogsHead">Logging & Diagnostics</h2>
+  <p class="muted" data-i18n="optLogsHelp">Configure helper log level or inspect real-time background diagnostics.</p>
+  <label class="field-label" for="logLevel" data-i18n="optLogLevelLabel">Helper log level</label>
+  <select id="logLevel">
+    <option value="DEBUG">DEBUG (Detailed tracing & diagnostics)</option>
+    <option value="INFO">INFO (Standard notifications)</option>
+    <option value="WARNING">WARNING (Issues and alerts only)</option>
+    <option value="ERROR">ERROR (Failures only)</option>
+  </select>
+  <div id="levelSaved"></div>
+  <div class="btn-row">
+    <select id="logSource">
+      <option value="memory" data-i18n="optLogSrcMemory">In-Memory Tail (Recent)</option>
+      <option value="daemon" data-i18n="optLogSrcDaemon">Daemon Service Log</option>
+      <option value="cast" data-i18n="optLogSrcCast">Cast Worker Log</option>
+    </select>
+    <button id="fetchLogs" type="button" class="ghost" data-i18n="optFetchLogs">View Logs</button>
+    <button id="clearLogs" type="button" class="ghost" data-i18n="optClearLogs" style="display:none;">Clear</button>
+  </div>
+  <div id="logStatus"></div>
+  <pre id="logOutput" class="log-box" style="display:none;"></pre>
 <script src="browser-polyfill.js"></script>
 <script src="constants.js"></script>
 <script src="options.js"></script>

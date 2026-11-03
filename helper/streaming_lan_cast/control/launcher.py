@@ -48,6 +48,7 @@ def build_cast_args(
     awake: bool = True,
     meta: bool = True,
     profile: str = "",
+    force_hls: bool = False,
 ) -> List[str]:
     """Construct argument list for the detached cast worker process."""
     extra = ["--managed", url]
@@ -94,6 +95,8 @@ def build_cast_args(
         extra += ["--no-awake"]
     if profile:
         extra += ["--profile", profile]
+    if force_hls:
+        extra += ["--force-hls"]
 
     cast_info = cast_info or {}
     if kind == "cast" and cast_info:

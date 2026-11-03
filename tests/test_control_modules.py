@@ -10,6 +10,7 @@ from helper.streaming_lan_cast.control.qualities import resolve_qualities
 from helper.streaming_lan_cast.control.state import CastStateManager
 from helper.streaming_lan_cast.core.enums import TransportProtocol
 from helper.streaming_lan_cast.core.models import ActionResponse
+from helper.streaming_lan_cast.core.profile import DeviceProfileRegistry
 from helper.streaming_lan_cast.drivers.player import BaseRemotePlayer, NullPlayer
 
 
@@ -138,6 +139,35 @@ class TestControlModules(unittest.TestCase):
         self.assertIn("ll", model)
         self.assertIn("role", model)
         self.assertIn("source", model)
+
+    def test_device_profile_registry_list_and_get(self):
+        profiles = DeviceProfileRegistry.list_profiles()
+        self.assertIn("Oculus Quest (4XVR / VR Player)", profiles)
+        self.assertIn("Sony Bravia TV", profiles)
+        self.assertIn("VLC Media Player", profiles)
+        self.assertIn("Generic Media Receiver", profiles)
+
+        p_quest = DeviceProfileRegistry.get("Oculus Quest (4XVR / VR Player)")
+        self.assertTrue(p_quest.can_dlna_hls_vod)
+        self.assertTrue(p_quest.needs_clean_url)
+
+        p_sony = DeviceProfileRegistry.get("sony bravia tv")
+        self.assertEqual(p_sony.name, "Sony Bravia TV")
+        self.assertTrue(p_sony.can_dlna_hls_vod)
+
+        p_default = DeviceProfileRegistry.get("Unknown Device XYZ")
+        self.assertEqual(p_default.name, "Generic Media Receiver")
+
+    def test_build_cast_args_profile_and_force_hls(self):
+        args = build_cast_args(
+            url="https://example.com/video.m3u8",
+            device="192.168.1.50",
+            profile="Oculus Quest (4XVR / VR Player)",
+            force_hls=True,
+        )
+        self.assertIn("--profile", args)
+        self.assertIn("Oculus Quest (4XVR / VR Player)", args)
+        self.assertIn("--force-hls", args)
 
 
 if __name__ == "__main__":

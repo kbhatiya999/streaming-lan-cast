@@ -113,6 +113,30 @@ class DeviceProfileRegistry:
             supported_codecs={"avc", "aac"},
             quirks={"STRICT_CORS"}
         ),
+        DeviceProfile(
+            name="Sony Bravia TV",
+            model_patterns=["Sony.*", "BRAVIA.*"],
+            supports_demuxed_ts=True,
+            needs_clean_url=False,
+            can_dash=True,
+            can_hls=True,
+            can_dlna_hls_vod=True,
+            preferred_transport="dlna",
+            supported_codecs={"avc", "aac", "vp9"},
+            quirks=set(),
+        ),
+        DeviceProfile(
+            name="VLC Media Player",
+            model_patterns=["VLC.*"],
+            supports_demuxed_ts=True,
+            needs_clean_url=False,
+            can_dash=True,
+            can_hls=True,
+            can_dlna_hls_vod=True,
+            preferred_transport="dlna",
+            supported_codecs={"avc", "aac", "hevc", "vp9", "av1"},
+            quirks=set(),
+        ),
     ]
 
     _DEFAULT = DeviceProfile(
@@ -125,6 +149,28 @@ class DeviceProfileRegistry:
         preferred_transport=None,
         supported_codecs={"avc", "aac"}
     )
+
+    @classmethod
+    def list_profiles(cls) -> List[str]:
+        """Returns sorted list of all available profile names."""
+        names = [p.name for p in cls._PROFILES]
+        if cls._DEFAULT.name not in names:
+            names.append(cls._DEFAULT.name)
+        return names
+
+    @classmethod
+    def get(cls, name: str) -> DeviceProfile:
+        """Finds a profile by exact name, case-insensitive match, or fuzzy resolution."""
+        name_clean = (name or "").strip()
+        if not name_clean:
+            return cls._DEFAULT
+        name_lower = name_clean.lower()
+        for p in cls._PROFILES:
+            if p.name.lower() == name_lower:
+                return p
+        if cls._DEFAULT.name.lower() == name_lower:
+            return cls._DEFAULT
+        return cls.resolve(name=name_clean)
 
     @classmethod
     def resolve(cls, model: str = "", name: str = "") -> DeviceProfile:
