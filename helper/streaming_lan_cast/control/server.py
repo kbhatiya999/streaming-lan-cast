@@ -627,15 +627,27 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 pass
 
             _nolive = os.path.exists(PROXY_NOLIVE_FILE)
-            _seekable = os.path.exists(PROXY_SEEK_FILE)
+            _seekable = ""
+            try:
+                with open(PROXY_SEEK_FILE, encoding="utf-8") as _sf:
+                    _seekable = (_sf.read(16) or "vod").strip()
+            except OSError:
+                _seekable = ""
 
-            resp = {"ok": True, "active": alive, **snap}
+            _dvr_on = bool(alive and state_mgr.dvr_urls)
+            if _dvr_on and not state_mgr.dvr_told:
+                state_mgr.dvr_told = True
+                log("control: offering rewind to the popup (recording resolved)")
+
+            resp = {"ok": True, "casting": alive, "active": alive, **snap}
             if perror:
                 resp["perror"] = perror
             if _nolive and alive:
                 resp["nolive"] = True
             if _seekable and alive:
-                resp["seekable"] = True
+                resp["seekable"] = _seekable
+            if _dvr_on:
+                resp["dvr"] = True
 
             player = state_mgr.get_player()
             resp["capabilities"] = sorted([
