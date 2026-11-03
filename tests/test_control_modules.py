@@ -3,7 +3,7 @@
 import json
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from helper.streaming_lan_cast.control.launcher import build_cast_args
 from helper.streaming_lan_cast.control.qualities import resolve_qualities
@@ -14,7 +14,8 @@ from helper.streaming_lan_cast.drivers.player import BaseRemotePlayer, NullPlaye
 
 
 class TestControlModules(unittest.TestCase):
-    def test_cast_state_manager_lifecycle(self):
+    @patch("helper.streaming_lan_cast.control.state.proxy_alive", return_value=False)
+    def test_cast_state_manager_lifecycle(self, mock_alive):
         mgr = CastStateManager()
         self.assertFalse(mgr.is_alive())
         self.assertFalse(mgr.is_stopping())
