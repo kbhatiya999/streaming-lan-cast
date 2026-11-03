@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -41,6 +42,7 @@ from ..core.engine import (
 from ..core.enums import TransportProtocol
 from ..core.lifecycle import AppLifecycle
 from ..core.logging import LogManager
+from ..core.platform import PLATFORM
 from ..drivers.cast import cast_quit
 from ..servers import (
     ThreadingHTTPServer,
@@ -49,6 +51,7 @@ from ..servers import (
     _prefer_h264_codec,
 )
 from ..utils import (
+    _pid_is_proxy,
     _read_pidfile,
     _redact_url,
     _rotate_log_on_version_change,
@@ -77,6 +80,8 @@ from .qualities import (
 )
 from .state import CastStateManager
 
+_SHUTDOWN_EVENT = threading.Event()
+
 
 def _check_latest_version() -> None:
     """Best-effort background check of the published version manifest."""
@@ -95,10 +100,12 @@ def _check_latest_version() -> None:
         pass
 
 
-def _update_check_loop() -> None:
-    while True:
+def _update_check_loop(shutdown_event: Optional[threading.Event] = None) -> None:
+    event = shutdown_event or _SHUTDOWN_EVENT
+    while not event.is_set():
         _check_latest_version()
-        time.sleep(6 * 3600)
+        if event.wait(timeout=6 * 3600):
+            break
 
 
 def _refresh_ytdlp() -> None:
@@ -135,14 +142,17 @@ def _refresh_ytdlp() -> None:
         log(f"yt-dlp refresh skipped: {type(e).__name__}: {str(e)[:60]}")
 
 
-def _refresh_ytdlp_loop() -> None:
-    while True:
+def _refresh_ytdlp_loop(shutdown_event: Optional[threading.Event] = None) -> None:
+    event = shutdown_event or _SHUTDOWN_EVENT
+    while not event.is_set():
         _refresh_ytdlp()
-        time.sleep(24 * 3600)
+        if event.wait(timeout=24 * 3600):
+            break
 
 
 def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
     """Start localhost HTTP control server daemon for the browser extension."""
+    _SHUTDOWN_EVENT.clear()
     AppLifecycle.bootstrap(process_type="daemon", require_token=True)
 
     if entrypoint:
@@ -509,7 +519,19 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             player.stop()
             state_mgr.reset()
             state_mgr.start_stopping(6.0)
-            launch_stop(target_pid=pid, device=dev, kind=kind, cast_info=cinfo, self_script=self_script)
+
+            def _async_terminate(target_pid: Optional[int]):
+                if target_pid and _pid_is_proxy(target_pid):
+                    PLATFORM.terminate_process_tree(target_pid)
+                if _read_pidfile() == target_pid:
+                    _safe_unlink(PIDFILE)
+
+            threading.Thread(
+                target=_async_terminate,
+                args=(pid,),
+                daemon=True,
+                name="slc-stop-worker",
+            ).start()
             self._json({"ok": True})
 
         def _play(self, q):
@@ -660,17 +682,26 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     _safe_unlink(PIDFILE)
                 except Exception:
                     pass
-                os._exit(0)
+                _SHUTDOWN_EVENT.set()
+                try:
+                    threading.Thread(target=server.shutdown, daemon=True, name="slc-quit-shutdown").start()
+                except Exception:
+                    pass
+                def _force_exit():
+                    time.sleep(2.0)
+                    os._exit(0)
+                threading.Thread(target=_force_exit, daemon=True, name="slc-force-exit").start()
 
-            threading.Thread(target=_shutdown, daemon=True).start()
+            threading.Thread(target=_shutdown, daemon=True, name="slc-quit-worker").start()
 
     def _dev_loop():
-        while True:
+        while not _SHUTDOWN_EVENT.is_set():
             try:
                 _refresh_devices()
             except Exception:
                 pass
-            time.sleep(25)
+            if _SHUTDOWN_EVENT.wait(timeout=25):
+                break
 
     threading.Thread(target=_dev_loop, daemon=True).start()
     threading.Thread(target=_update_check_loop, daemon=True).start()
@@ -678,4 +709,25 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
 
     server = ThreadingHTTPServer(("127.0.0.1", port), RequestHandler)
     log(f"control server on http://127.0.0.1:{port}  (/cast?url=  /stop  /ping  /devices)")
-    server.serve_forever()
+
+    def _sig_handler(signum, frame):
+        log(f"control: received signal {signum}; shutting down gracefully")
+        _SHUTDOWN_EVENT.set()
+        threading.Thread(target=server.shutdown, daemon=True, name="slc-control-shutdown").start()
+
+    if threading.current_thread() is threading.main_thread():
+        try:
+            signal.signal(signal.SIGTERM, _sig_handler)
+            signal.signal(signal.SIGINT, _sig_handler)
+        except (ValueError, OSError, AttributeError):
+            pass
+
+    try:
+        server.serve_forever()
+    finally:
+        _SHUTDOWN_EVENT.set()
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        log("control: server stopped cleanly")

@@ -43,6 +43,11 @@ class MediaSession:
         self.pipeline = pipeline
         self.watch_policy = watch_policy
 
+    def add_cleanup(self, fn):
+        """Register an additional cleanup callback."""
+        if callable(fn):
+            self.cleanups.append(fn)
+
     def cleanup(self):
         """Clean up background remuxing subprocesses, temp directories, and HTTP servers."""
         if self.pipeline:
@@ -58,5 +63,9 @@ class MediaSession:
         if self.httpd:
             try:
                 self.httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                self.httpd.server_close()
             except Exception:
                 pass

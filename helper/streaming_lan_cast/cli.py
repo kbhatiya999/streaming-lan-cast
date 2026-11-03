@@ -1,6 +1,7 @@
 """Command-line interface and dispatch entrypoints for streaming-lan-cast."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import signal
@@ -87,36 +88,51 @@ def run_stop(args):
 def run_player_session(args, driver, session, is_cast=False):
     """Unified execution loop for active streaming session."""
     target_name = (getattr(args, "cast_name", "") or args.tv) if is_cast else args.tv
-    if not getattr(args, "no_awake", False):
-        held = _keep_awake(f"Casting to {target_name}")
-        log(f"keeping the computer awake ({held})" if held
-            else "could not ask the system to stay awake; it may sleep during the cast")
-
     proto_name = "cast" if is_cast else "dlna"
-    try:
-        if is_cast:
-            driver.connect()
-            driver.play(session, args)
-            driver.monitor(session, args)
-        else:
-            driver.play(session)
-            driver.monitor(session)
-    except KeyboardInterrupt:
-        log(f"{proto_name}: playback interrupted by user")
-    except Exception as e:
-        log(f"{proto_name}: fatal error: {type(e).__name__}: {e}")
-        import traceback
-        traceback.print_exc()
-    finally:
+
+    with ExitStack() as stack:
+        # LIFO execution: cleanups run in reverse order of registration
+        # 1. State & PID cleanup
+        stack.callback(clear_cast_state)
+        stack.callback(_safe_unlink, PIDFILE)
+
+        # 2. Driver stop
         if hasattr(driver, "stop"):
-            try:
-                driver.stop()
-            except Exception:
-                pass
-        session.cleanup()
-        _safe_unlink(PIDFILE)
-        clear_cast_state()
-        os._exit(0)
+            def _safe_driver_stop():
+                try:
+                    driver.stop()
+                except Exception:
+                    pass
+            stack.callback(_safe_driver_stop)
+
+        # 3. MediaSession teardown (subprocesses, sockets, temp dirs)
+        stack.callback(session.cleanup)
+
+        # 4. System sleep assertion management
+        if not getattr(args, "no_awake", False):
+            held = _keep_awake(f"Casting to {target_name}")
+            if held:
+                stack.callback(PLATFORM.release_system_sleep, held)
+                log("keeping the computer awake (active)")
+            else:
+                log("could not ask the system to stay awake; it may sleep during the cast")
+
+        try:
+            if is_cast:
+                driver.connect()
+                driver.play(session, args)
+                driver.monitor(session, args)
+            else:
+                driver.play(session)
+                driver.monitor(session)
+        except KeyboardInterrupt:
+            log(f"{proto_name}: playback interrupted by user")
+        except Exception as e:
+            log(f"{proto_name}: fatal error: {type(e).__name__}: {e}")
+            import traceback
+            traceback.print_exc()
+
+    sys.exit(0)
 
 
 def run_proxy(args):

@@ -312,6 +312,7 @@ def prepare_media_server(args, ip, caps, tv=""):
     renditions based on device capabilities via the adapter registry, and launches the HTTP server.
 
     Returns a MediaSession instance."""
+    from contextlib import ExitStack
     from ..adapters import ADAPTER_REGISTRY, StreamlinkPipeAdapter
 
     page_url = args.url or ""
@@ -321,19 +322,40 @@ def prepare_media_server(args, ip, caps, tv=""):
     hdrs = [h for h in os.environ.get("SLC_HEADERS", "").split("\n") if h]
     hdrs += list(args.add_header or [])
     hmap = _headers_list_to_map(hdrs)
-    cfg = _write_header_config(hdrs)
-    cleanups = []
-    if cfg:
-        cleanups.append(lambda p=cfg: _safe_unlink(p))
-    args._header_cfg = cfg
 
-    # Iterate through registered adapters in priority order
-    for adapter in ADAPTER_REGISTRY:
-        if adapter.can_handle(args, target, hmap):
-            session = adapter.prepare(args, ip, caps, tv, hmap, cleanups)
-            if session:
-                return session
+    with ExitStack() as stack:
+        cfg = _write_header_config(hdrs)
+        if cfg:
+            stack.callback(_safe_unlink, cfg)
+        args._header_cfg = cfg
+        cleanups = []
 
-    # Universal fallback to Streamlink pipe
-    fallback = StreamlinkPipeAdapter()
-    return fallback.prepare(args, ip, caps, tv, hmap, cleanups)
+        def _cleanup_pending():
+            for c in cleanups:
+                try:
+                    c()
+                except Exception:
+                    pass
+        stack.callback(_cleanup_pending)
+
+        session = None
+        # Iterate through registered adapters in priority order
+        for adapter in ADAPTER_REGISTRY:
+            if adapter.can_handle(args, target, hmap):
+                session = adapter.prepare(args, ip, caps, tv, hmap, cleanups)
+                if session:
+                    break
+
+        if not session:
+            # Universal fallback to Streamlink pipe
+            fallback = StreamlinkPipeAdapter()
+            session = fallback.prepare(args, ip, caps, tv, hmap, cleanups)
+
+        if session:
+            # Transfer ownership of cfg cleanup to session and disarm stack
+            stack.pop_all()
+            if cfg:
+                session.add_cleanup(lambda p=cfg: _safe_unlink(p))
+            return session
+
+    return None

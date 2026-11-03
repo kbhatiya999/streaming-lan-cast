@@ -117,8 +117,7 @@ def proxy_alive():
 
 def _keep_awake(why):
     """Keep system awake during media playback."""
-    handle = PLATFORM.prevent_system_sleep(why)
-    return "active" if handle is not None else ""
+    return PLATFORM.prevent_system_sleep(why)
 
 
 def _ytdlp_cmd():
