@@ -280,36 +280,44 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 self._json({"ok": False, "error": "not found"}, 404)
 
         def do_POST(self):
-            if not self._host_ok() or not self._authed():
-                return
-            u = urllib.parse.urlparse(self.path)
             try:
-                length = int(self.headers.get("Content-Length", 0) or 0)
-            except ValueError:
-                length = 0
-            if length > 262144:
-                self._json({"ok": False, "error": "request too large"}, 413)
-                return
-            body = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else ""
-            q = urllib.parse.parse_qs(body)
-            if u.path == "/cast":
-                self._cast(q)
-            elif u.path == "/qualities":
-                self._qualities(q)
-            elif u.path == "/recording":
-                self._recording(q)
-            elif u.path == "/play":
-                self._play(q)
-            elif u.path == "/pause":
-                self._pause(q)
-            elif u.path == "/seek":
-                self._seek(q)
-            elif u.path == "/logs/config":
-                self._logs_config(body)
-            elif u.path == "/quit":
-                self._quit(q)
-            else:
-                self._json({"ok": False, "error": "not found"}, 404)
+                if not self._host_ok() or not self._authed():
+                    return
+                u = urllib.parse.urlparse(self.path)
+                try:
+                    length = int(self.headers.get("Content-Length", 0) or 0)
+                except ValueError:
+                    length = 0
+                if length > 262144:
+                    self._json({"ok": False, "error": "request too large"}, 413)
+                    return
+                body = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else ""
+                q = urllib.parse.parse_qs(body)
+                if u.path == "/cast":
+                    self._cast(q)
+                elif u.path == "/qualities":
+                    self._qualities(q)
+                elif u.path == "/recording":
+                    self._recording(q)
+                elif u.path == "/play":
+                    self._play(q)
+                elif u.path == "/pause":
+                    self._pause(q)
+                elif u.path == "/seek":
+                    self._seek(q)
+                elif u.path == "/logs/config":
+                    self._logs_config(body)
+                elif u.path == "/quit":
+                    self._quit(q)
+                else:
+                    self._json({"ok": False, "error": "not found"}, 404)
+            except Exception as e:
+                import traceback
+                log(f"control: unhandled error in POST {self.path}: {e}\n{traceback.format_exc()}")
+                try:
+                    self._json({"ok": False, "error": str(e)}, 500)
+                except Exception:
+                    pass
 
         def _devices(self, q):
             self._json({"ok": True, "devices": cached_devices()})
@@ -403,12 +411,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
 
             if not media and url:
                 probe = probe_stream(url, headers=headers)
-                if probe["status"] == "ok":
-                    media = probe.get("media_url", "")
-                    src_kind = probe.get("kind", "")
-                    src_vod = probe.get("is_vod", False)
-                    src_ll = probe.get("is_ll", False)
-                elif probe["status"] == "drm":
+                if probe.get("status") == "drm" or probe.reason == "drm":
                     self._json({"ok": False, "reason": "drm", "error": "this stream is DRM-protected and cannot be cast"})
                     return
 

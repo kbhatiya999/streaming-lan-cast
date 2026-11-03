@@ -45,32 +45,58 @@ def _proto_target(url):
     return url
 
 
-def probe_stream(target, header_cfg=""):
+class ProbeResult(dict):
+    """Result of stream probe supporting dict access, attribute access, and tuple unpacking."""
+    def __init__(self, ok: bool, reason: str = "", detail: str = "", **kwargs):
+        super().__init__(
+            ok=ok,
+            status="ok" if ok else reason,
+            reason=reason,
+            detail=detail,
+            **kwargs,
+        )
+        self.ok = ok
+        self.reason = reason
+        self.detail = detail
+
+    def __iter__(self):
+        # Tuple unpacking compatibility: (ok, reason, detail)
+        return iter((self.ok, self.reason, self.detail))
+
+
+def probe_stream(target, header_cfg="", headers=None):
     """Pre-flight a sniffed media target with `streamlink --json` so a doomed cast
     (DRM-protected, offline, unsupported) fails fast with a clear reason instead of
-    silently leaving the TV black. Returns (ok, reason, detail):
+    silently leaving the TV black. Returns ProbeResult(ok, reason, detail):
       ok=True             -> streamlink resolved playable streams
       reason='drm'        -> DRM-protected (uncasteable by design)
       reason='unplayable' -> no plugin / offline / geo-blocked / other resolve failure
     Never raises: if the probe itself can't run, it soft-passes so a transient hiccup
-    doesn't block a stream that might actually play. header_cfg is a private streamlink
-    --config file with the replay headers (keeps Cookie out of argv)."""
-    opts = ["--json"]
-    if header_cfg:
-        opts += ["--config", header_cfg]
-    try:
-        out = subprocess.run(_streamlink_cmd(*opts, "--", target),
-                             capture_output=True, text=True, creationflags=NO_WINDOW, timeout=25)
-        data = json.loads(out.stdout or "{}")
-    except Exception:
-        return True, "", ""          # couldn't probe -> don't block the cast
-    if data.get("streams"):
-        return True, "", ""
-    err = (data.get("error") or "").strip()
-    low = err.lower()
-    if "drm" in low or "protected" in low:
-        return False, "drm", err
-    return False, "unplayable", (err or "streamlink could not resolve the stream")
+    doesn't block a stream that might actually play."""
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        if headers and not header_cfg:
+            cfg = _write_header_config(headers)
+            if cfg:
+                stack.callback(_safe_unlink, cfg)
+                header_cfg = cfg
+
+        opts = ["--json"]
+        if header_cfg:
+            opts += ["--config", header_cfg]
+        try:
+            out = subprocess.run(_streamlink_cmd(*opts, "--", target),
+                                 capture_output=True, text=True, creationflags=NO_WINDOW, timeout=25)
+            data = json.loads(out.stdout or "{}")
+        except Exception:
+            return ProbeResult(True, "", "")          # couldn't probe -> don't block the cast
+        if data.get("streams"):
+            return ProbeResult(True, "", "")
+        err = (data.get("error") or "").strip()
+        low = err.lower()
+        if "drm" in low or "protected" in low:
+            return ProbeResult(False, "drm", err)
+        return ProbeResult(False, "unplayable", (err or "streamlink could not resolve the stream"))
 
 
 def _source_reachable(url, headers):
