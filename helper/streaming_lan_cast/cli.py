@@ -19,6 +19,7 @@ from .config import (
 )
 from .control.server import serve_control
 from .core.engine import prepare_media_server
+from .core.profile import DeviceProfileRegistry
 from .core.session import DeviceCaps
 from .drivers.cast import CastDriver, cast_quit
 from .drivers.dlna import DlnaDriver, _dlna_control_for, soap
@@ -87,7 +88,9 @@ def run_proxy(args):
     _arm_pidfile_cleanup()
 
     ip = lan_ip(args.tv)
-    caps = DeviceCaps(can_dash=False, can_hls=True, needs_clean_url=True, supported_codecs={"avc", "aac"})
+    profile = DeviceProfileRegistry.resolve(name=getattr(args, "tv", ""))
+    caps = DeviceCaps(can_dash=False, can_hls=True, needs_clean_url=True,
+                      supported_codecs={"avc", "aac"}, model=profile.name, profile=profile)
     session = prepare_media_server(args, ip, caps, tv=args.tv)
     driver = DlnaDriver(args.tv, control_url=control_url)
 
@@ -122,9 +125,13 @@ def run_cast(args):
     _arm_pidfile_cleanup()
 
     ip = lan_ip(args.tv)
-    caps = DeviceCaps(can_dash=True, can_hls=True, needs_clean_url=False,
+    profile = DeviceProfileRegistry.resolve(model=getattr(args, "cast_model", ""),
+                                            name=getattr(args, "cast_name", ""))
+    caps = DeviceCaps(can_dash=profile.can_dash, can_hls=True,
+                      needs_clean_url=profile.needs_clean_url,
                       supported_codecs={"avc", "aac", "vp9"},
-                      model=getattr(args, "cast_model", ""))
+                      model=getattr(args, "cast_model", "") or profile.name,
+                      profile=profile)
     session = prepare_media_server(args, ip, caps, tv=args.tv)
     driver = CastDriver(args.tv, port=args.cast_port, uuid=args.cast_uuid,
                         model=args.cast_model, name=args.cast_name)

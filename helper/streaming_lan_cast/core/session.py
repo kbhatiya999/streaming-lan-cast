@@ -6,12 +6,18 @@ from ..utils import log
 class DeviceCaps:
     """Receiver hardware and demuxer capabilities for media format negotiation."""
     def __init__(self, can_dash=False, can_hls=True, needs_clean_url=False,
-                 supported_codecs=None, model=""):
+                 supported_codecs=None, model="", profile=None):
+        if profile is None and model:
+            from .profile import DeviceProfileRegistry
+            profile = DeviceProfileRegistry.resolve(model=model)
+
+        self.profile = profile
         self.can_dash = can_dash
         self.can_hls = can_hls
-        self.needs_clean_url = needs_clean_url
-        self.supported_codecs = supported_codecs or {"avc", "aac"}
-        self.model = model or ""
+        self.needs_clean_url = needs_clean_url or (profile.needs_clean_url if profile else False)
+        self.supports_demuxed_ts = profile.supports_demuxed_ts if profile else True
+        self.supported_codecs = supported_codecs or (profile.supported_codecs if profile else {"avc", "aac"})
+        self.model = model or (profile.name if profile else "")
 
 
 class MediaSession:

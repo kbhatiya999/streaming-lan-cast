@@ -20,10 +20,13 @@ from .engine import (
     prepare_media_server,
     probe_stream,
 )
+from .profile import DeviceProfile, DeviceProfileRegistry
 from .session import DeviceCaps, MediaSession
 
 __all__ = [
     "DeviceCaps",
+    "DeviceProfile",
+    "DeviceProfileRegistry",
     "MediaSession",
     "_classify_source",
     "_declares_drm",
