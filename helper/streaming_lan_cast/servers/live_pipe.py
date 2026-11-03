@@ -346,9 +346,10 @@ def make_vod_handler(spool, tv=""):
                     if not head:
                         self._send_from(0, None)
                     return
-                spool.wait_past(float("inf"))
-                size = spool.size
                 a, b = m.group(1), m.group(2)
+                needed = (int(b) + 1) if b else float("inf")
+                spool.wait_past(needed, timeout=10)
+                size = spool.size
                 if not a:
                     a, b = str(max(0, size - int(b))), ""
                 start = int(a)

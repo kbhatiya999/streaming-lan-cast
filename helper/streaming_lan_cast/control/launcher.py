@@ -47,6 +47,7 @@ def build_cast_args(
     others: bool = False,
     awake: bool = True,
     meta: bool = True,
+    profile: str = "",
 ) -> List[str]:
     """Construct argument list for the detached cast worker process."""
     extra = ["--managed", url]
@@ -91,6 +92,8 @@ def build_cast_args(
         extra += ["--others"]
     if not awake:
         extra += ["--no-awake"]
+    if profile:
+        extra += ["--profile", profile]
 
     cast_info = cast_info or {}
     if kind == "cast" and cast_info:

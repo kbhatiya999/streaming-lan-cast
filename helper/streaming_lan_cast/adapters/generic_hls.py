@@ -21,27 +21,40 @@ from .base import BaseSourceAdapter
 
 def _h264_sibling(url: str, hdr_map: dict) -> str:
     """The non-AV1 rendition beside an AV1 media playlist named for its codec
-
-    (e.g. 1080.av1.mp4.m3u8 -> 1080.mp4.m3u8), or "" when there is none.
-    Some CDNs encode both, and a master's CODECS can misname avc1 over AV1 segments,
-    so the sibling is probed directly.
+    (e.g. 1080.av1.mp4.m3u8 -> 1080.mp4.m3u8 or 720p-av1.mp4 -> 720p.mp4), or "" when none.
     """
     parts = urllib.parse.urlsplit(url)
-    path = re.sub(r"\.av1(?=\.[^/]*$)", "", parts.path, flags=re.IGNORECASE)
-    if path == parts.path:
+    candidates = []
+    # Pattern 1: replace .av1 before extension
+    p1 = re.sub(r"\.av1(?=\.[^/]*$)", "", parts.path, flags=re.IGNORECASE)
+    if p1 != parts.path:
+        candidates.append(p1)
+    # Pattern 2: replace -av1 with -h264 or remove -av1
+    p2 = re.sub(r"([.-])av1(?=[.,/_]|$)", r"\g<1>h264", parts.path, flags=re.IGNORECASE)
+    if p2 != parts.path and p2 not in candidates:
+        candidates.append(p2)
+    p3 = re.sub(r"([.-])av1(?=[.,/_]|$)", "", parts.path, flags=re.IGNORECASE)
+    if p3 != parts.path and p3 not in candidates:
+        candidates.append(p3)
+
+    if not candidates:
         return ""
-    sib = urllib.parse.urlunsplit(parts._replace(path=path))
-    try:
-        hdrs = dict(hdr_map or {})
-        hdrs.setdefault("User-Agent", "Mozilla/5.0")
-        with urllib.request.urlopen(urllib.request.Request(sib, headers=hdrs), timeout=8) as r:
-            body = r.read(65536).decode("utf-8", "replace")
-            if "#EXTINF" not in body:
-                return ""
-    except Exception:
-        return ""
+
     from ..servers.transcode import _hls_video_codec
-    return "" if _hls_video_codec(sib, hdr_map) == "av1" else sib
+    hdrs = dict(hdr_map or {})
+    hdrs.setdefault("User-Agent", "Mozilla/5.0")
+
+    for cand_path in candidates:
+        sib = urllib.parse.urlunsplit(parts._replace(path=cand_path))
+        try:
+            with urllib.request.urlopen(urllib.request.Request(sib, headers=hdrs), timeout=8) as r:
+                body = r.read(65536).decode("utf-8", "replace")
+                if "#EXTINF" in body or "#EXTM3U" in body:
+                    if _hls_video_codec(sib, hdr_map) != "av1":
+                        return sib
+        except Exception:
+            continue
+    return ""
 
 
 class GenericHlsAdapter(BaseSourceAdapter):

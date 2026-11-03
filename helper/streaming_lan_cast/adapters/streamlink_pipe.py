@@ -46,15 +46,16 @@ class StreamlinkPipeAdapter(BaseSourceAdapter):
             extra_sl += ["--http-no-ssl-verify"]
 
         if vod:
-            remux = _ffmpeg_bin() if is_yt else None
+            needs_remux = is_yt or ("av1" not in caps.supported_codecs)
+            remux = _ffmpeg_bin() if needs_remux else None
             shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True)
             os.makedirs(VOD_SPOOL_DIR, exist_ok=True)
             cleanups.append(lambda: shutil.rmtree(VOD_SPOOL_DIR, ignore_errors=True))
             spool = VodSpool(_streamlink_cmd(*sl_flags, *extra_sl, "--stdout", "--", target, args.quality),
                              os.path.join(VOD_SPOOL_DIR, "source"), remux=remux or "")
             t0 = time.monotonic()
-            spool.wait_past(float("inf"), timeout=VOD_PULL_WAIT)
-            log(f"media: vod {'pulled' if spool.done else 'still pulling after'} {time.monotonic() - t0:.0f}s "
+            spool.wait_past(4 * 1024 * 1024, timeout=8)
+            log(f"media: vod {'pulled' if spool.done else 'buffer ready after'} {time.monotonic() - t0:.1f}s "
                 f"({spool.size // 1024}KB) before Play")
             ext = 'mp4' if spool.mime == 'video/mp4' else 'ts'
             mime = spool.mime or MIME

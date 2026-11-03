@@ -43,6 +43,7 @@ from ..core.enums import TransportProtocol
 from ..core.lifecycle import AppLifecycle
 from ..core.logging import LogManager
 from ..core.platform import PLATFORM
+from ..core.profile import DeviceProfileRegistry
 from ..drivers.cast import cast_quit
 from ..drivers.dlna import _dlna_control_for
 from ..drivers.player import NullPlayer, create_player
@@ -458,6 +459,10 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             except (ValueError, TypeError):
                 pass
 
+            dev_name = name or (cast_info.get("name") if cast_info else "") or device
+            dev_model = (cast_info.get("model") if cast_info else "") or ""
+            target_profile = DeviceProfileRegistry.resolve(model=dev_model, name=dev_name)
+
             extra = build_cast_args(
                 url=url,
                 device=device,
@@ -474,6 +479,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 src_ll=src_ll,
                 awake=True,
                 meta=True,
+                profile=target_profile.name if target_profile != DeviceProfileRegistry._DEFAULT else "",
             )
 
             state_mgr.update_session(
