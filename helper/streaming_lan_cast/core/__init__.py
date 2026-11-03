@@ -18,6 +18,7 @@ from .models import (
     CastSessionState,
     PlaybackStatus,
 )
+from .pipeline import MediaPipeline
 from .platform import (
     BasePlatformHandler,
     PLATFORM,
@@ -37,6 +38,7 @@ __all__ = [
     "DeviceProfile",
     "DeviceProfileRegistry",
     "LogManager",
+    "MediaPipeline",
     "MediaSession",
     "PLATFORM",
     "PlaybackStatus",

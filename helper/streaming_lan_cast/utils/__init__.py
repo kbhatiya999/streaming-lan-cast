@@ -9,6 +9,7 @@ from .network import (
     _tcp_open,
     _ver_at_least,
     _write_header_config,
+    find_available_port,
     lan_ip,
 )
 from .process import (
@@ -125,6 +126,7 @@ __all__ = [
     "_write_pidfile",
     "_ytdlp_cmd",
     "clear_cast_state",
+    "find_available_port",
     "kill_previous_proxy",
     "lan_ip",
     "load_cast_state",

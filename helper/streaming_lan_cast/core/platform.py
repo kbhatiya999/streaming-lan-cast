@@ -23,8 +23,9 @@ class BasePlatformHandler:
         """Return subprocess kwargs needed to fully detach a background child process."""
         return {"start_new_session": True}
 
-    def terminate_process_tree(self, pid: int) -> bool:
+    def terminate_process_tree(self, target: Any) -> bool:
         """Terminate a process and all its children cleanly with escalation."""
+        pid = target.pid if hasattr(target, "pid") else int(target)
         if pid <= 0:
             return False
         try:
@@ -69,6 +70,14 @@ class BasePlatformHandler:
         """Return preexec_fn ensuring child cannot outlive parent."""
         return None
 
+    def get_preexec_fn(self) -> Optional[Callable[[], None]]:
+        """Return platform-default preexec_fn for child processes."""
+        return self.get_pdeathsig_preexec_fn()
+
+    def get_creationflags(self) -> int:
+        """Return platform-default subprocess creationflags."""
+        return NO_WINDOW
+
 
 class DarwinPlatformHandler(BasePlatformHandler):
     """Platform handler for macOS (Darwin)."""
@@ -78,7 +87,8 @@ class DarwinPlatformHandler(BasePlatformHandler):
     def get_detached_subprocess_kwargs(self) -> Dict[str, Any]:
         return {"start_new_session": True}
 
-    def terminate_process_tree(self, pid: int) -> bool:
+    def terminate_process_tree(self, target: Any) -> bool:
+        pid = target.pid if hasattr(target, "pid") else int(target)
         if pid <= 0:
             return False
         try:
@@ -87,6 +97,11 @@ class DarwinPlatformHandler(BasePlatformHandler):
             time.sleep(0.2)
             if self.is_process_alive(pid):
                 os.kill(pid, signal.SIGKILL)
+            if hasattr(target, "wait"):
+                try:
+                    target.wait(timeout=0.2)
+                except Exception:
+                    pass
             return True
         except (ProcessLookupError, PermissionError, OSError):
             return False
@@ -159,7 +174,8 @@ class LinuxPlatformHandler(BasePlatformHandler):
     def get_detached_subprocess_kwargs(self) -> Dict[str, Any]:
         return {"start_new_session": True}
 
-    def terminate_process_tree(self, pid: int) -> bool:
+    def terminate_process_tree(self, target: Any) -> bool:
+        pid = target.pid if hasattr(target, "pid") else int(target)
         if pid <= 0:
             return False
         try:
@@ -167,6 +183,11 @@ class LinuxPlatformHandler(BasePlatformHandler):
             time.sleep(0.2)
             if self.is_process_alive(pid):
                 os.kill(pid, signal.SIGKILL)
+            if hasattr(target, "wait"):
+                try:
+                    target.wait(timeout=0.2)
+                except Exception:
+                    pass
             return True
         except (ProcessLookupError, PermissionError, OSError):
             return False
@@ -246,7 +267,8 @@ class WindowsPlatformHandler(BasePlatformHandler):
         # DETACHED_PROCESS (0x00000008) | CREATE_NO_WINDOW (0x08000000)
         return {"creationflags": 0x00000008 | NO_WINDOW}
 
-    def terminate_process_tree(self, pid: int) -> bool:
+    def terminate_process_tree(self, target: Any) -> bool:
+        pid = target.pid if hasattr(target, "pid") else int(target)
         if pid <= 0:
             return False
         try:
@@ -255,6 +277,11 @@ class WindowsPlatformHandler(BasePlatformHandler):
                 capture_output=True,
                 creationflags=NO_WINDOW,
             )
+            if hasattr(target, "wait"):
+                try:
+                    target.wait(timeout=0.2)
+                except Exception:
+                    pass
             return r.returncode == 0
         except Exception:
             return False

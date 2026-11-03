@@ -1,6 +1,6 @@
 """HTTP streaming servers and proxy handlers."""
 
-from .base import ThreadingHTTPServer
+from .base import ThreadingHTTPServer, bind_server_with_fallback
 from .dash_server import (
     _build_mpd,
     _dash_url_refresher,
@@ -36,6 +36,7 @@ from .transcode import (
 
 __all__ = [
     "ThreadingHTTPServer",
+    "bind_server_with_fallback",
     "_build_mpd",
     "_dash_url_refresher",
     "_make_dash_server",

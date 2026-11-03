@@ -10,6 +10,7 @@ import threading
 import time
 
 from ..config import NO_WINDOW
+from ..core.pipeline import MediaPipeline
 from ..core.session import MediaSession
 from ..drivers.dlna import didl_vod
 from ..servers import (
@@ -19,6 +20,7 @@ from ..servers import (
     _make_dash_server,
     _make_dir_server,
     _probe_dash_ranges,
+    bind_server_with_fallback,
     make_hls_proxy,
 )
 from ..utils import (
@@ -130,7 +132,7 @@ def _resolve_youtube(page_url, max_h=2160, itag=None, codecs="avc"):
                     if v.get("format_id") and a.get("format_id") else "")}
 
 
-def _start_youtube_remux(yt, tmpdir):
+def _start_youtube_remux(yt, tmpdir, pipeline=None):
     """Remux the YouTube H.264 video + audio into a growing MPEG-TS HLS playlist in tmpdir: video is
     copied (no re-encode, so ~free) and audio -> AAC for broad HLS compatibility. Returns the ffmpeg
     Popen, or None if ffmpeg isn't installed. The child is killed with the helper (PDEATHSIG)."""
@@ -146,6 +148,8 @@ def _start_youtube_remux(yt, tmpdir):
            "-hls_flags", "independent_segments",
            "-hls_segment_filename", os.path.join(tmpdir, "seg%05d.ts"),
            os.path.join(tmpdir, "index.m3u8")]
+    if pipeline is not None:
+        return pipeline.spawn(cmd, tool="ffmpeg")
     fflog = open(os.path.join(tmpdir, "ffmpeg.log"), "w")
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=fflog, stderr=subprocess.STDOUT,
                             creationflags=NO_WINDOW, preexec_fn=_PDEATHSIG)
@@ -179,15 +183,16 @@ class YouTubeAdapter(BaseSourceAdapter):
         if yt and yt.get("kind") == "live" and yt.get("hls_url") and caps.can_hls:
             hls_source = yt["hls_url"]
             marks = ["ll=1", "ts=1"]
-            local_url = f"http://{ip}:{args.port}/live.m3u8"
+            handler = make_hls_proxy(hls_source, hmap, tv=tv,
+                                     quality="" if qsel == "best" else qsel)
+            httpd, port = bind_server_with_fallback(ip, args.port, handler)
+            args.port = port
+            local_url = f"http://{ip}:{port}/live.m3u8"
             if marks and not caps.needs_clean_url:
                 local_url += "?" + "&".join(marks)
             mime = "application/x-mpegurl"
             title = args.title or (yt.get("title") if yt else None) or page_url
             meta = didl_vod(local_url, title, mime) if caps.needs_clean_url else None
-            handler = make_hls_proxy(hls_source, hmap, tv=tv,
-                                     quality="" if qsel == "best" else qsel)
-            httpd = ThreadingHTTPServer((ip, args.port), handler)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             log(f"media: youtube live HLS reverse proxy server at {local_url}")
             return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=False,
@@ -213,11 +218,12 @@ class YouTubeAdapter(BaseSourceAdapter):
                 yt_refresh = _dash_url_refresher(page_url, {k: v for k, v in fids.items() if v}, ups)
                 hs = "+".join(f"{int(vf.get('height') or 0)}p" for vf in vlist)
                 log(f"media: youtube VOD -> on-demand DASH ({hs}, full timeline)")
-                local_url = f"http://{ip}:{args.port}/manifest.mpd?vod=1"
                 mime = "application/dash+xml"
                 title = args.title or (yt.get("title") if yt else None) or page_url
                 handler = _make_dash_server(*yt_dash, tv=tv, refresh=yt_refresh)
-                httpd = ThreadingHTTPServer((ip, args.port), handler)
+                httpd, port = bind_server_with_fallback(ip, args.port, handler)
+                args.port = port
+                local_url = f"http://{ip}:{port}/manifest.mpd?vod=1"
                 threading.Thread(target=httpd.serve_forever, daemon=True).start()
                 return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
                                     duration=float(yt.get("duration") or 0) if yt else 0.0,
@@ -227,19 +233,12 @@ class YouTubeAdapter(BaseSourceAdapter):
 
         # 4. Local HLS Remux negotiation (for DLNA or when DASH is unavailable)
         if yt and yt.get("kind") == "vod":
-            rf = tempfile.mkdtemp(prefix="slc-yt-")
-            proc = _start_youtube_remux(yt, rf)
+            pipeline = MediaPipeline(name="youtube")
+            rf = pipeline.create_temp_dir()
+            proc = _start_youtube_remux(yt, rf, pipeline=pipeline)
             if proc:
                 log(f"media: youtube VOD -> ffmpeg HLS remux ({yt.get('height')}p)")
-                ready = False
-                for _ in range(60):  # up to 30s
-                    if os.path.exists(os.path.join(rf, "index.m3u8")) and \
-                       any(fn.startswith("seg") for fn in os.listdir(rf)):
-                        ready = True
-                        break
-                    if proc.poll() is not None:
-                        break
-                    time.sleep(0.5)
+                ready = pipeline.wait_for_file(os.path.join(rf, "index.m3u8"), timeout=15.0)
                 if ready:
                     yt_fname = "full.mp4"
                     ytcmd = _ytdlp_cmd()
@@ -253,64 +252,46 @@ class YouTubeAdapter(BaseSourceAdapter):
                             ffb = _ffmpeg_bin()
                             if ffb:
                                 dlcmd += ["--ffmpeg-location", ffb]
-                            dllog = open(os.path.join(rf, "yt-dlp.log"), "w")
-                            yt_dl = subprocess.Popen(dlcmd + ["--", page_url], stdin=subprocess.DEVNULL,
-                                                     stdout=dllog, stderr=subprocess.STDOUT,
-                                                     creationflags=NO_WINDOW, preexec_fn=_PDEATHSIG)
-                            dllog.close()
+                            yt_dl = pipeline.spawn(dlcmd + ["--", page_url], tool="yt-dlp")
                             log(f"media: downloading the full video in parallel ({yt.get('height')}p file; free seek once it lands)")
                         except Exception as e:
                             yt_dl = None
                             log(f"media: parallel download not started: {type(e).__name__}")
 
-                    def _cleanup_yt(p=proc, d=rf, dl=yt_dl):
-                        for pr in (p, dl):
-                            if pr:
-                                try:
-                                    pr.terminate()
-                                    pr.wait(timeout=2)
-                                except Exception:
-                                    try:
-                                        pr.kill()
-                                    except Exception:
-                                        pass
-                        shutil.rmtree(d, ignore_errors=True)
-                    cleanups.append(_cleanup_yt)
-
-                    local_url = f"http://{ip}:{args.port}/index.m3u8" + ("" if caps.needs_clean_url else "?vod=1")
                     mime = "application/x-mpegurl"
                     title = args.title or (f"{yt.get('height')}p: {page_url}" if yt else page_url)
-                    meta = didl_vod(local_url, title, mime)
                     handler = _make_dir_server(rf, tv=tv)
-                    httpd = ThreadingHTTPServer((ip, args.port), handler)
+                    httpd, port = bind_server_with_fallback(ip, args.port, handler)
+                    args.port = port
+                    local_url = f"http://{ip}:{port}/index.m3u8" + ("" if caps.needs_clean_url else "?vod=1")
+                    meta = didl_vod(local_url, title, mime)
                     threading.Thread(target=httpd.serve_forever, daemon=True).start()
                     log(f"media: on-demand YouTube HLS server at {local_url}" + (f" ({yt.get('height')}p)" if yt else ""))
                     extra = {"yt_ff": proc, "yt_dl": yt_dl, "yt_dir": rf, "yt_fname": yt_fname}
                     return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
                                         duration=float(yt.get("duration") or 0) if yt else 0.0,
-                                        meta=meta, httpd=httpd, cleanups=cleanups, extra=extra)
+                                        meta=meta, httpd=httpd, cleanups=cleanups, extra=extra, pipeline=pipeline)
                 else:
                     log("media: youtube remux produced no output (ffmpeg failed); falling back")
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    shutil.rmtree(rf, ignore_errors=True)
+                    pipeline.close()
 
-        # 4. Streamlink fallback for live or unhandled YouTube streams
+        # 5. Streamlink fallback for live or unhandled YouTube streams
         resolved = _resolve_hls_url(page_url, qsel, hmap)
         if resolved and caps.can_hls:
             marks = ["ll=1", "ts=1"]
-            local_url = f"http://{ip}:{args.port}/live.m3u8"
-            if marks and not caps.needs_clean_url:
-                local_url += "?" + "&".join(marks)
             mime = "application/x-mpegurl"
             title = args.title or page_url
             handler = make_hls_proxy(resolved, hmap, tv=tv, quality="" if qsel == "best" else qsel)
-            httpd = ThreadingHTTPServer((ip, args.port), handler)
+            httpd, port = bind_server_with_fallback(ip, args.port, handler)
+            args.port = port
+            local_url = f"http://{ip}:{port}/live.m3u8"
+            if marks and not caps.needs_clean_url:
+                local_url += "?" + "&".join(marks)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             log(f"media: youtube streamlink fallback HLS proxy server at {local_url}")
             return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=False,
                                 meta=None, httpd=httpd, cleanups=cleanups)
+
+        return None
 
         return None

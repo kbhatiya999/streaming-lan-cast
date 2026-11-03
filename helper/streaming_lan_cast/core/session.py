@@ -23,7 +23,7 @@ class DeviceCaps:
 class MediaSession:
     """Encapsulates a running local HTTP media server and its lifecycle."""
     def __init__(self, local_url, mime_type, title, is_vod=False, duration=0.0,
-                 meta=None, httpd=None, cleanups=None, extra=None):
+                 meta=None, httpd=None, cleanups=None, extra=None, pipeline=None):
         self.local_url = local_url
         self.mime_type = mime_type
         self.title = title
@@ -33,9 +33,15 @@ class MediaSession:
         self.httpd = httpd
         self.cleanups = cleanups or []
         self.extra = extra or {}
+        self.pipeline = pipeline
 
     def cleanup(self):
         """Clean up background remuxing subprocesses, temp directories, and HTTP servers."""
+        if self.pipeline:
+            try:
+                self.pipeline.close()
+            except Exception as e:
+                logging.getLogger("slc.session").warning(f"MediaSession pipeline close error: {e}")
         for fn in self.cleanups:
             try:
                 fn()

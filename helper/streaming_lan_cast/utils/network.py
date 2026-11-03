@@ -134,3 +134,22 @@ def _ver_at_least(ver, want) -> bool:
         return parts >= want
     except Exception:
         return False
+
+
+def find_available_port(host: str = "0.0.0.0", start_port: int = 8088, max_attempts: int = 20) -> int:
+    """Find the first available TCP port starting from start_port.
+
+    Tries up to max_attempts sequential ports by probing socket bind with SO_REUSEADDR.
+    Raises OSError if no available port is found.
+    """
+    for offset in range(max_attempts):
+        port = start_port + offset
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((host, port))
+                return port
+        except OSError:
+            continue
+    raise OSError(f"No available port found in range {start_port}..{start_port + max_attempts - 1} on {host}")
+

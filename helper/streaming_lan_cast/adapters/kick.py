@@ -5,7 +5,11 @@ import threading
 import time
 
 from ..core.session import MediaSession
-from ..servers import ThreadingHTTPServer, make_hls_proxy
+from ..servers import (
+    ThreadingHTTPServer,
+    bind_server_with_fallback,
+    make_hls_proxy,
+)
 from ..utils import log
 from .base import BaseSourceAdapter
 
@@ -44,16 +48,18 @@ class KickAdapter(BaseSourceAdapter):
                 pass
 
         marks = ["ll=1"]
-        local_url = f"http://{ip}:{args.port}/live.m3u8"
+        handler = make_hls_proxy(resolved, hmap, tv=tv,
+                                 quality="" if vq == "best" else (vq or ""),
+                                 fallbacks=fbs, dvr_urls=dvrs)
+        httpd, port = bind_server_with_fallback(ip, args.port, handler)
+        args.port = port
+
+        local_url = f"http://{ip}:{port}/live.m3u8"
         if not caps.needs_clean_url:
             local_url += "?" + "&".join(marks)
 
         mime = "application/x-mpegurl"
         title = args.title or f"Kick: {page_url}"
-        handler = make_hls_proxy(resolved, hmap, tv=tv,
-                                 quality="" if vq == "best" else (vq or ""),
-                                 fallbacks=fbs, dvr_urls=dvrs)
-        httpd = ThreadingHTTPServer((ip, args.port), handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         log(f"media: kick HLS proxy server at {local_url}")
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=False,

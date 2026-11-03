@@ -9,9 +9,15 @@ import time
 import urllib.request
 
 from ..config import NO_WINDOW
+from ..core.pipeline import MediaPipeline
 from ..core.session import MediaSession
 from ..drivers.dlna import didl_vod
-from ..servers import ThreadingHTTPServer, _make_dir_server, make_file_vod_handler
+from ..servers import (
+    ThreadingHTTPServer,
+    _make_dir_server,
+    bind_server_with_fallback,
+    make_file_vod_handler,
+)
 from ..utils import _ffmpeg_bin, _PDEATHSIG, log
 from .base import BaseSourceAdapter
 
@@ -45,7 +51,7 @@ def _mp4_moov_at_end(url, hdr_map):
     return False
 
 
-def _start_file_remux(url, hdr_map, tmpdir):
+def _start_file_remux(url, hdr_map, tmpdir, pipeline=None):
     """Remux a direct media file a Cast device can't start (e.g. a progressive MP4 with its moov at
     the end) into a growing MPEG-TS HLS playlist in tmpdir: video copied (no re-encode), audio -> AAC.
     The event playlist plays while ffmpeg runs and gains #EXT-X-ENDLIST (fully seekable) when it
@@ -66,6 +72,8 @@ def _start_file_remux(url, hdr_map, tmpdir):
            "-hls_flags", "independent_segments",
            "-hls_segment_filename", os.path.join(tmpdir, "seg%05d.ts"),
            os.path.join(tmpdir, "index.m3u8")]
+    if pipeline is not None:
+        return pipeline.spawn(cmd, tool="ffmpeg")
     fflog = open(os.path.join(tmpdir, "ffmpeg.log"), "w")
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=fflog, stderr=subprocess.STDOUT,
                             creationflags=NO_WINDOW, preexec_fn=_PDEATHSIG)
@@ -97,34 +105,32 @@ class GenericFileAdapter(BaseSourceAdapter):
 
         # Check for non-fast-start MP4 on Cast receivers: remux if moov is at the end
         if ext == "mp4" and not caps.needs_clean_url and _mp4_moov_at_end(source_url, hmap):
-            tmpdir = tempfile.mkdtemp(prefix="slc-file-")
-            proc = _start_file_remux(source_url, hmap, tmpdir)
+            pipeline = MediaPipeline(name="file-remux")
+            tmpdir = pipeline.create_temp_dir()
+            proc = _start_file_remux(source_url, hmap, tmpdir, pipeline=pipeline)
             if proc:
                 log("media: progressive MP4 moov atom is at end; remuxing to HLS on the fly")
-                ready = False
-                for _ in range(30):
-                    if os.path.exists(os.path.join(tmpdir, "index.m3u8")):
-                        ready = True
-                        break
-                    time.sleep(0.2)
-                if ready:
-                    cleanups.append(lambda d=tmpdir, p=proc: (p.terminate(), shutil.rmtree(d, ignore_errors=True)))
-                    local_url = f"http://{ip}:{args.port}/index.m3u8?vod=1"
+                if pipeline.wait_for_file(os.path.join(tmpdir, "index.m3u8"), timeout=6.0):
+                    handler = _make_dir_server(tmpdir, tv=tv)
+                    httpd, port = bind_server_with_fallback(ip, args.port, handler)
+                    args.port = port
+                    local_url = f"http://{ip}:{port}/index.m3u8?vod=1"
                     mime = "application/x-mpegurl"
                     meta = didl_vod(local_url, title, mime)
-                    handler = _make_dir_server(tmpdir, tv=tv)
-                    httpd = ThreadingHTTPServer((ip, args.port), handler)
                     threading.Thread(target=httpd.serve_forever, daemon=True).start()
                     return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
-                                        meta=meta, httpd=httpd, cleanups=cleanups)
+                                        meta=meta, httpd=httpd, cleanups=cleanups, pipeline=pipeline)
+                pipeline.close()
 
         # Standard direct file proxy via HTTP 206 byte ranges
         mime = f"video/{ext}"
-        local_url = f"http://{ip}:{args.port}/video.{ext}"
-        meta = didl_vod(local_url, title, mime)
         handler = make_file_vod_handler(source_url, hmap, tv=tv, mime=mime)
-        httpd = ThreadingHTTPServer((ip, args.port), handler)
+        httpd, port = bind_server_with_fallback(ip, args.port, handler)
+        args.port = port
+        local_url = f"http://{ip}:{port}/video.{ext}"
+        meta = didl_vod(local_url, title, mime)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         log(f"media: on-demand direct file HTTP proxy at {local_url} ({mime})")
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
+                            meta=meta, httpd=httpd, cleanups=cleanups)
                             meta=meta, httpd=httpd, cleanups=cleanups)

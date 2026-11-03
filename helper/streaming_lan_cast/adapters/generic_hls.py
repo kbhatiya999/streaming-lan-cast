@@ -6,7 +6,12 @@ import threading
 
 from ..core.session import MediaSession
 from ..drivers.dlna import didl_vod
-from ..servers import ThreadingHTTPServer, _hls_variants, make_hls_proxy
+from ..servers import (
+    ThreadingHTTPServer,
+    _hls_variants,
+    bind_server_with_fallback,
+    make_hls_proxy,
+)
 from ..utils import log
 from .base import BaseSourceAdapter
 
@@ -50,7 +55,13 @@ class GenericHlsAdapter(BaseSourceAdapter):
         if getattr(args, "is_ts", False):
             marks.append("ts=1")
 
-        local_url = f"http://{ip}:{args.port}/live.m3u8"
+        handler = make_hls_proxy(source_url, hmap, tv=tv,
+                                 quality="" if vq == "best" else vq,
+                                 fallbacks=fbs, dvr_urls=dvrs)
+        httpd, port = bind_server_with_fallback(ip, args.port, handler)
+        args.port = port
+
+        local_url = f"http://{ip}:{port}/live.m3u8"
         if marks and not caps.needs_clean_url:
             local_url += "?" + "&".join(marks)
 
@@ -58,22 +69,6 @@ class GenericHlsAdapter(BaseSourceAdapter):
         title = args.title or args.url or source_url
         meta = didl_vod(local_url, title, mime) if vod else None
 
-        fbs, dvrs = [], []
-        if getattr(args, "fallback_media", ""):
-            try:
-                fbs = json.loads(args.fallback_media)
-            except Exception:
-                pass
-        if getattr(args, "dvr_media", ""):
-            try:
-                dvrs = json.loads(args.dvr_media)
-            except Exception:
-                pass
-
-        handler = make_hls_proxy(source_url, hmap, tv=tv,
-                                 quality="" if vq == "best" else vq,
-                                 fallbacks=fbs, dvr_urls=dvrs)
-        httpd = ThreadingHTTPServer((ip, args.port), handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         log(f"media: generic HLS reverse proxy server at {local_url} ({'VOD' if vod else 'Live'})")
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=vod,

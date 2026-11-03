@@ -8,7 +8,13 @@ import time
 from ..config import MIME, VOD_PULL_WAIT, VOD_SPOOL_DIR
 from ..core.session import MediaSession
 from ..drivers.dlna import didl_vod
-from ..servers import ThreadingHTTPServer, VodSpool, make_handler, make_vod_handler
+from ..servers import (
+    ThreadingHTTPServer,
+    VodSpool,
+    bind_server_with_fallback,
+    make_handler,
+    make_vod_handler,
+)
 from ..utils import _ffmpeg_bin, _streamlink_cmd, log
 from .base import BaseSourceAdapter
 
@@ -52,22 +58,24 @@ class StreamlinkPipeAdapter(BaseSourceAdapter):
                 f"({spool.size // 1024}KB) before Play")
             ext = 'mp4' if spool.mime == 'video/mp4' else 'ts'
             mime = spool.mime or MIME
-            local_url = f"http://{ip}:{args.port}/video.{ext}"
+            handler = make_vod_handler(spool, tv=tv)
+            httpd, port = bind_server_with_fallback(ip, args.port, handler)
+            args.port = port
+            local_url = f"http://{ip}:{port}/video.{ext}"
             title = args.title or page_url
             meta = didl_vod(local_url, title, mime)
-            handler = make_vod_handler(spool, tv=tv)
-            httpd = ThreadingHTTPServer((ip, args.port), handler)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             log(f"media: on-demand spooled HTTP server at {local_url} ({mime}, quality={args.quality})")
             return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
                                 meta=meta, httpd=httpd, cleanups=cleanups)
         else:
             remux = _ffmpeg_bin() if is_yt else None
-            local_url = f"http://{ip}:{args.port}/live.ts"
+            handler = make_handler(target, args.quality, sl_flags, extra_sl, tv=tv, remux=remux or "")
+            httpd, port = bind_server_with_fallback(ip, args.port, handler)
+            args.port = port
+            local_url = f"http://{ip}:{port}/live.ts"
             mime = "video/mp2t"
             title = args.title or f"LIVE: {page_url}"
-            handler = make_handler(target, args.quality, sl_flags, extra_sl, tv=tv, remux=remux or "")
-            httpd = ThreadingHTTPServer((ip, args.port), handler)
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             log(f"media: live HTTP server at {local_url} (live-edge={args.live_edge}, quality={args.quality}"
                 + (", remuxed with a clock" if remux else "") + ")")
