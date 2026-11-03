@@ -31,9 +31,11 @@ PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"          # macOS
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
   HELPER_SRC="$SCRIPT_DIR/../../helper/streaming-lan-cast-helper.py"
+  PKG_SRC="$SCRIPT_DIR/../../helper/streaming_lan_cast"
 else
   SCRIPT_DIR=""
   HELPER_SRC=""   # piped install, forces the fetch (download) branches
+  PKG_SRC=""
 fi
 
 # Plain output, with color only on a real terminal.
@@ -59,6 +61,7 @@ ask_yn() {
 # Where to fetch files when running WITHOUT a local checkout (i.e. `curl ... | bash`).
 # Override via SLC_REPO_RAW=... to install from a fork.
 REPO_RAW="${SLC_REPO_RAW:-https://raw.githubusercontent.com/fabriziosantidev/streaming-lan-cast/main}"
+REPO_TAR="${SLC_REPO_TAR:-https://github.com/fabriziosantidev/streaming-lan-cast/archive/refs/heads/main.tar.gz}"
 HELPER_URL="${SLC_HELPER_URL:-$REPO_RAW/helper/streaming-lan-cast-helper.py}"
 UNINSTALL_URL="${SLC_UNINSTALL_URL:-$REPO_RAW/installer/unix/uninstall.sh}"
 
@@ -233,12 +236,33 @@ fi
 step "[2/4] Helper"
 if [ -f "$HELPER_SRC" ]; then
   install -m 0644 "$HELPER_SRC" "$HELPER_DST"           # local checkout
-  say "  installed $HELPER_DST"
+  if [ -d "$PKG_SRC" ]; then
+    rm -rf "$DATA_DIR/streaming_lan_cast"
+    cp -R "$PKG_SRC" "$DATA_DIR/streaming_lan_cast"
+  fi
+  say "  installed $HELPER_DST and streaming_lan_cast package"
 else
-  say "  downloading helper"                              # curl|bash install (no checkout)
-  fetch "$HELPER_URL" "$HELPER_DST" || die "could not download the helper from $HELPER_URL"
-  chmod 0644 "$HELPER_DST"
-  say "  installed $HELPER_DST"
+  say "  downloading helper and package"                # curl|bash install (no checkout)
+  tmp_dir="$(mktemp -d)"
+  tmp_tar="$tmp_dir/repo.tar.gz"
+  if fetch "$REPO_TAR" "$tmp_tar"; then
+    tar -xzf "$tmp_tar" -C "$tmp_dir"
+    extracted_helper="$(find "$tmp_dir" -type f -name "streaming-lan-cast-helper.py" 2>/dev/null | head -1)"
+    extracted_pkg="$(find "$tmp_dir" -type d -name "streaming_lan_cast" 2>/dev/null | head -1)"
+    if [ -n "$extracted_helper" ] && [ -n "$extracted_pkg" ]; then
+      install -m 0644 "$extracted_helper" "$HELPER_DST"
+      rm -rf "$DATA_DIR/streaming_lan_cast"
+      cp -R "$extracted_pkg" "$DATA_DIR/streaming_lan_cast"
+      say "  installed $HELPER_DST and streaming_lan_cast package"
+    else
+      rm -rf "$tmp_dir"
+      die "could not locate helper and package inside downloaded repository archive"
+    fi
+    rm -rf "$tmp_dir"
+  else
+    rm -rf "$tmp_dir"
+    die "could not download repository archive from $REPO_TAR"
+  fi
 fi
 # Drop a self-contained uninstaller into the data dir so the install can be removed
 # later WITHOUT the repo (e.g. after a curl|bash install). It detects the OS itself.
