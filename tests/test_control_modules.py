@@ -3,11 +3,14 @@
 import json
 import time
 import unittest
+from unittest.mock import MagicMock
 
 from helper.streaming_lan_cast.control.launcher import build_cast_args
 from helper.streaming_lan_cast.control.qualities import resolve_qualities
 from helper.streaming_lan_cast.control.state import CastStateManager
 from helper.streaming_lan_cast.core.enums import TransportProtocol
+from helper.streaming_lan_cast.core.models import ActionResponse
+from helper.streaming_lan_cast.drivers.player import BaseRemotePlayer, NullPlayer
 
 
 class TestControlModules(unittest.TestCase):
@@ -57,9 +60,22 @@ class TestControlModules(unittest.TestCase):
         self.assertFalse(alive)
         self.assertEqual(snap_stopping["url"], "")
 
+        # Test player management
+        self.assertIsInstance(mgr.get_player(), NullPlayer)
+        mock_player = MagicMock(spec=BaseRemotePlayer)
+        mgr.set_player(mock_player)
+        self.assertIs(mgr.get_player(), mock_player)
+
+        # Test error tracking
+        err = ActionResponse(ok=False, reason="UNSUPPORTED_CAPABILITY", error_detail="Seeking not supported")
+        mgr.set_last_error(err)
+        self.assertEqual(mgr.get_last_error(), err)
+
         # Test reset
         mgr.reset()
         self.assertEqual(mgr.state.url, "")
+        self.assertIsInstance(mgr.get_player(), NullPlayer)
+        self.assertIsNone(mgr.get_last_error())
 
     def test_build_cast_args(self):
         # DLNA args

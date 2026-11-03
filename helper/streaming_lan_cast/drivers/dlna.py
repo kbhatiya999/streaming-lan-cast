@@ -68,9 +68,10 @@ def didl_vod(stream_url, title, mime):
     return _didl(stream_url, title, "object.item.videoItem", proto)
 
 
-def didl_hls(playlist_url, title):
+def didl_hls(playlist_url, title, mime="application/vnd.apple.mpegurl"):
     """Construct DIDL metadata for an on-demand HLS playlist to allow native seeking."""
-    return _didl(playlist_url, title, "object.item.videoItem", "http-get:*:application/vnd.apple.mpegurl:*")
+    clean_mime = mime or "application/vnd.apple.mpegurl"
+    return _didl(playlist_url, title, "object.item.videoItem", f"http-get:*:{clean_mime}:*")
 
 
 def set_and_play(control_url, url, title, meta=None):

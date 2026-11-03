@@ -44,6 +44,7 @@ class DeviceProfile:
     can_hls: bool = True                       # Receiver supports HLS playlists
     can_dlna_hls_vod: bool = False             # True if DLNA renderer plays on-demand HLS playlists natively
     requires_segment_ranges: bool = False      # True if renderer requests segments via HTTP Range slices (e.g. 4XVR)
+    hls_mime_type: str = "application/vnd.apple.mpegurl" # DLNA DIDL metadata MIME for HLS
     preferred_transport: Optional[str] = None  # "dlna" | "cast" | None (no preference)
     supported_codecs: Set[str] = field(default_factory=lambda: {"avc", "aac"})
     quirks: Set[str] = field(default_factory=set)
@@ -133,6 +134,8 @@ class DeviceProfileRegistry:
             return cls._DEFAULT
 
         for profile in cls._PROFILES:
+            if profile.name.lower() in haystack or haystack in profile.name.lower():
+                return profile
             for pattern in profile.model_patterns:
                 try:
                     if re.search(pattern.lower(), haystack):

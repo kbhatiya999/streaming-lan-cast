@@ -25,6 +25,7 @@ from .core.profile import DeviceProfileRegistry
 from .core.session import DeviceCaps
 from .drivers.cast import CastDriver, cast_quit
 from .drivers.dlna import DlnaDriver, _dlna_control_for, soap
+from .drivers.player import create_player
 from .utils import (
     _arm_pidfile_cleanup,
     _install_safe_url_opener,
@@ -42,26 +43,78 @@ from .utils import (
 def run_stop(args):
     target = int(args.kill_pid) if args.kill_pid.isdigit() else 0
     managed = bool(args.kill_pid)
+    kind = "cast" if args.cast else "dlna"
+    ctrl = getattr(args, "dlna_control", "") or (_dlna_control_for(args.tv, "") if not args.cast else "")
+    player = create_player(
+        kind=kind,
+        target=args.tv,
+        control_url=ctrl,
+        port=args.cast_port,
+        uuid=args.cast_uuid,
+        model=args.cast_model,
+        name=args.cast_name,
+    )
     if (not args.cast) and ((not managed) or (target and _pid_is_proxy(target))):
         try:
-            soap(_dlna_control_for(args.tv, getattr(args, "dlna_control", "")), "Stop", "<InstanceID>0</InstanceID>")
+            player.stop()
         except Exception:
             pass
         time.sleep(0.4)
     if managed:
         if target and _pid_is_proxy(target):
             if args.cast:
-                cast_quit(args.tv, args.cast_port, args.cast_uuid, args.cast_model, args.cast_name)
+                try:
+                    player.stop()
+                except Exception:
+                    pass
             PLATFORM.terminate_process_tree(target)
         if _read_pidfile() == target:
             _safe_unlink(PIDFILE)
     else:
         kill_previous_proxy()
         if args.cast:
-            cast_quit(args.tv, args.cast_port, args.cast_uuid, args.cast_model, args.cast_name)
+            try:
+                player.stop()
+            except Exception:
+                pass
         _safe_unlink(PIDFILE)
         clear_cast_state()
     return
+
+
+def run_player_session(args, driver, session, is_cast=False):
+    """Unified execution loop for active streaming session."""
+    target_name = (getattr(args, "cast_name", "") or args.tv) if is_cast else args.tv
+    if not getattr(args, "no_awake", False):
+        held = _keep_awake(f"Casting to {target_name}")
+        log(f"keeping the computer awake ({held})" if held
+            else "could not ask the system to stay awake; it may sleep during the cast")
+
+    proto_name = "cast" if is_cast else "dlna"
+    try:
+        if is_cast:
+            driver.connect()
+            driver.play(session, args)
+            driver.monitor(session, args)
+        else:
+            driver.play(session)
+            driver.monitor(session)
+    except KeyboardInterrupt:
+        log(f"{proto_name}: playback interrupted by user")
+    except Exception as e:
+        log(f"{proto_name}: fatal error: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        if hasattr(driver, "stop"):
+            try:
+                driver.stop()
+            except Exception:
+                pass
+        session.cleanup()
+        _safe_unlink(PIDFILE)
+        clear_cast_state()
+        os._exit(0)
 
 
 def run_proxy(args):
@@ -84,39 +137,23 @@ def run_proxy(args):
     _arm_pidfile_cleanup()
 
     ip = lan_ip(args.tv)
-    profile = DeviceProfileRegistry.resolve(name=getattr(args, "tv", ""))
+    profile_override = getattr(args, "profile", "")
+    if profile_override:
+        profile = DeviceProfileRegistry.resolve(name=profile_override, model=profile_override)
+    else:
+        profile = DeviceProfileRegistry.resolve(name=getattr(args, "tv", ""))
+
     caps = DeviceCaps(can_dash=profile.can_dash, can_hls=profile.can_hls,
                       needs_clean_url=profile.needs_clean_url,
-                      can_dlna_hls_vod=profile.can_dlna_hls_vod,
+                      can_dlna_hls_vod=profile.can_dlna_hls_vod or getattr(args, "force_hls", False),
                       requires_segment_ranges=profile.requires_segment_ranges,
+                      hls_mime_type=profile.hls_mime_type,
                       supported_codecs=profile.supported_codecs,
                       model=profile.name, profile=profile,
                       watch_policy=profile.watch_policy)
     session = prepare_media_server(args, ip, caps, tv=args.tv)
     driver = DlnaDriver(args.tv, control_url=control_url)
-
-    if not getattr(args, "no_awake", False):
-        held = _keep_awake(f"Casting to {args.tv}")
-        log(f"keeping the computer awake ({held})" if held
-            else "could not ask the system to stay awake; it may sleep during the cast")
-
-    try:
-        driver.play(session)
-        driver.monitor(session)
-    except KeyboardInterrupt:
-        log("dlna: playback interrupted by user")
-    except Exception as e:
-        log(f"dlna: fatal error: {type(e).__name__}: {e}")
-        import traceback
-        traceback.print_exc()
-    finally:
-        session.cleanup()
-        try:
-            os.remove(PIDFILE)
-        except OSError:
-            pass
-        clear_cast_state()
-        os._exit(0)
+    run_player_session(args, driver, session, is_cast=False)
 
 
 def run_cast(args):
@@ -127,8 +164,13 @@ def run_cast(args):
     _arm_pidfile_cleanup()
 
     ip = lan_ip(args.tv)
-    profile = DeviceProfileRegistry.resolve(model=getattr(args, "cast_model", ""),
-                                            name=getattr(args, "cast_name", ""))
+    profile_override = getattr(args, "profile", "")
+    if profile_override:
+        profile = DeviceProfileRegistry.resolve(name=profile_override, model=profile_override)
+    else:
+        profile = DeviceProfileRegistry.resolve(model=getattr(args, "cast_model", ""),
+                                                name=getattr(args, "cast_name", ""))
+
     caps = DeviceCaps(can_dash=profile.can_dash, can_hls=True,
                       needs_clean_url=profile.needs_clean_url,
                       supported_codecs={"avc", "aac", "vp9"},
@@ -137,28 +179,7 @@ def run_cast(args):
     session = prepare_media_server(args, ip, caps, tv=args.tv)
     driver = CastDriver(args.tv, port=args.cast_port, uuid=args.cast_uuid,
                         model=args.cast_model, name=args.cast_name)
-
-    if not getattr(args, "no_awake", False):
-        held = _keep_awake(f"Casting to {args.cast_name or args.tv}")
-        log(f"keeping the computer awake ({held})" if held
-            else "could not ask the system to stay awake; it may sleep during the cast")
-
-    try:
-        driver.connect()
-        driver.play(session, args)
-        driver.monitor(session, args)
-    except KeyboardInterrupt:
-        log("cast: playback interrupted by user")
-    except Exception as e:
-        log(f"cast: fatal error: {type(e).__name__}: {e}")
-        import traceback
-        traceback.print_exc()
-    finally:
-        driver.stop()
-        session.cleanup()
-        _safe_unlink(PIDFILE)
-        clear_cast_state()
-        os._exit(0)
+    run_player_session(args, driver, session, is_cast=True)
 
 
 def main():
@@ -205,6 +226,8 @@ def main():
     ap.add_argument("--cast-uuid", default="", help=argparse.SUPPRESS)
     ap.add_argument("--cast-name", default="", help=argparse.SUPPRESS)
     ap.add_argument("--cast-model", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--profile", default="", help="device profile override (e.g. quest2, airscreen, bravia, webos)")
+    ap.add_argument("--force-hls", action="store_true", help="force HLS delivery even on DLNA renderers")
     ap.add_argument("--serve", action="store_true", help="run the local control server for the browser extension")
     ap.add_argument("--control-port", type=int, default=9988, help="control server port (localhost)")
     args = ap.parse_args()

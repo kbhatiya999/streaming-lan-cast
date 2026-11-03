@@ -10,7 +10,8 @@ from ..config import (
     PIDFILE,
 )
 from ..core.enums import SourceKind, TransportProtocol, TransportState
-from ..core.models import CastSessionState
+from ..core.models import ActionResponse, CastSessionState
+from ..drivers.player import BaseRemotePlayer, NullPlayer
 from ..utils import (
     clear_cast_state,
     kill_previous_proxy,
@@ -26,6 +27,8 @@ class CastStateManager:
     def __init__(self):
         self._lock = threading.Lock()
         self.state = CastSessionState()
+        self.active_player: BaseRemotePlayer = NullPlayer()
+        self.last_error: Optional[ActionResponse] = None
         self.grace_until: float = 0.0
         self.stopping_until: float = 0.0
         self.epoch: int = 0
@@ -132,10 +135,32 @@ class CastStateManager:
                 return True
             return False
 
+    def set_player(self, player: BaseRemotePlayer) -> None:
+        """Assign active remote player driver."""
+        with self._lock:
+            self.active_player = player
+
+    def get_player(self) -> BaseRemotePlayer:
+        """Retrieve active remote player driver (NullPlayer if none)."""
+        with self._lock:
+            return self.active_player
+
+    def set_last_error(self, err: Optional[ActionResponse]) -> None:
+        """Record the most recent transport error."""
+        with self._lock:
+            self.last_error = err
+
+    def get_last_error(self) -> Optional[ActionResponse]:
+        """Return the most recent transport error."""
+        with self._lock:
+            return self.last_error
+
     def reset(self) -> None:
         """Reset state back to empty idle state."""
         with self._lock:
             self.state.reset()
+            self.active_player = NullPlayer()
+            self.last_error = None
             self.dvr_urls.clear()
             self.dvr_told = False
             clear_cast_state()

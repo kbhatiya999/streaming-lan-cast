@@ -13,15 +13,27 @@ from .dlna import (
     soap,
     transport_state,
 )
+from .player import (
+    BaseRemotePlayer,
+    CastPlayer,
+    DlnaPlayer,
+    NullPlayer,
+    create_player,
+)
 
 __all__ = [
+    "BaseRemotePlayer",
     "CastDriver",
+    "CastPlayer",
+    "DlnaDriver",
+    "DlnaPlayer",
+    "NullPlayer",
     "_cast_card",
     "_cast_connect",
-    "cast_quit",
-    "DlnaDriver",
     "_didl",
     "_dlna_control_for",
+    "cast_quit",
+    "create_player",
     "didl",
     "didl_hls",
     "didl_vod",

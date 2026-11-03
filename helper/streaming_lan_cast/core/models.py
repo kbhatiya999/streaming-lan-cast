@@ -12,12 +12,15 @@ class ActionResponse:
     """Uniform response object for remote transport and player actions."""
     ok: bool
     reason: Optional[str] = None
+    error_detail: Optional[str] = None
     data: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {"ok": self.ok}
         if self.reason is not None:
             d["reason"] = self.reason
+        if self.error_detail is not None:
+            d["error_detail"] = self.error_detail
         if self.data:
             d.update(self.data)
         return d

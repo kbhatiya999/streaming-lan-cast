@@ -261,6 +261,9 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 "/qualities": self._qualities,
                 "/quality": self._quality,
                 "/stop": self._stop,
+                "/play": self._play,
+                "/pause": self._pause,
+                "/seek": self._seek,
                 "/rewind": self._rewind,
                 "/status": self._status,
                 "/ping": self._ping,
@@ -290,6 +293,12 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 self._qualities(q)
             elif u.path == "/recording":
                 self._recording(q)
+            elif u.path == "/play":
+                self._play(q)
+            elif u.path == "/pause":
+                self._pause(q)
+            elif u.path == "/seek":
+                self._seek(q)
             elif u.path == "/logs/config":
                 self._logs_config(body)
             elif u.path == "/quit":
@@ -501,10 +510,38 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 "model": state_mgr.state.cast_model,
                 "name": state_mgr.state.cast_name,
             }
+            player = state_mgr.get_player()
+            player.stop()
             state_mgr.reset()
             state_mgr.start_stopping(6.0)
             launch_stop(target_pid=pid, device=dev, kind=kind, cast_info=cinfo, self_script=self_script)
             self._json({"ok": True})
+
+        def _play(self, q):
+            player = state_mgr.get_player()
+            res = player.play()
+            if not res.ok:
+                state_mgr.set_last_error(res)
+            self._json(res.to_dict())
+
+        def _pause(self, q):
+            player = state_mgr.get_player()
+            res = player.pause()
+            if not res.ok:
+                state_mgr.set_last_error(res)
+            self._json(res.to_dict())
+
+        def _seek(self, q):
+            raw_pos = (q.get("pos", [""])[0] or q.get("at", ["0"])[0]).strip()
+            try:
+                pos = float(raw_pos)
+            except (ValueError, TypeError):
+                pos = 0.0
+            player = state_mgr.get_player()
+            res = player.seek(pos)
+            if not res.ok:
+                state_mgr.set_last_error(res)
+            self._json(res.to_dict())
 
         def _rewind(self, q):
             alive, snap = state_mgr.get_snap()
@@ -552,6 +589,16 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 resp["nolive"] = True
             if _seekable and alive:
                 resp["seekable"] = True
+
+            player = state_mgr.get_player()
+            resp["capabilities"] = sorted([
+                c.value if hasattr(c, "value") else str(c)
+                for c in player.capabilities
+            ])
+            last_err = state_mgr.get_last_error()
+            if last_err:
+                resp["last_error"] = last_err.to_dict()
+
             self._json(resp)
 
         def _ping(self, q):
