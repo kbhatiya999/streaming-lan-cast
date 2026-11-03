@@ -68,6 +68,11 @@ def didl_vod(stream_url, title, mime):
     return _didl(stream_url, title, "object.item.videoItem", proto)
 
 
+def didl_hls(playlist_url, title):
+    """Construct DIDL metadata for an on-demand HLS playlist to allow native seeking."""
+    return _didl(playlist_url, title, "object.item.videoItem", "http-get:*:application/vnd.apple.mpegurl:*")
+
+
 def set_and_play(control_url, url, title, meta=None):
     log("SetAVTransportURI ...")
     soap(control_url, "SetAVTransportURI",
@@ -136,8 +141,13 @@ class DlnaDriver:
 
     def monitor(self, session: MediaSession):
         played, gone, retries = False, 0, 0
-        active_states = ("PLAYING", "TRANSITIONING") + (("PAUSED_PLAYBACK",) if session.is_vod else ())
-        patience = 8 if session.is_vod else 3
+        policy = getattr(session, "watch_policy", None)
+        if policy is not None:
+            active_states = policy.active_states
+            patience = max(1, int(round(policy.dropout_patience_seconds / 2.0)))
+        else:
+            active_states = ("PLAYING", "TRANSITIONING") + (("PAUSED_PLAYBACK",) if session.is_vod else ())
+            patience = 8 if session.is_vod else 3
         try:
             while True:
                 time.sleep(2)

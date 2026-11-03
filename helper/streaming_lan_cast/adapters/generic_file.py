@@ -133,4 +133,3 @@ class GenericFileAdapter(BaseSourceAdapter):
         log(f"media: on-demand direct file HTTP proxy at {local_url} ({mime})")
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=True,
                             meta=meta, httpd=httpd, cleanups=cleanups)
-                            meta=meta, httpd=httpd, cleanups=cleanups)

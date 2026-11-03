@@ -85,8 +85,13 @@ def run_proxy(args):
 
     ip = lan_ip(args.tv)
     profile = DeviceProfileRegistry.resolve(name=getattr(args, "tv", ""))
-    caps = DeviceCaps(can_dash=False, can_hls=True, needs_clean_url=True,
-                      supported_codecs={"avc", "aac"}, model=profile.name, profile=profile)
+    caps = DeviceCaps(can_dash=profile.can_dash, can_hls=profile.can_hls,
+                      needs_clean_url=profile.needs_clean_url,
+                      can_dlna_hls_vod=profile.can_dlna_hls_vod,
+                      requires_segment_ranges=profile.requires_segment_ranges,
+                      supported_codecs=profile.supported_codecs,
+                      model=profile.name, profile=profile,
+                      watch_policy=profile.watch_policy)
     session = prepare_media_server(args, ip, caps, tv=args.tv)
     driver = DlnaDriver(args.tv, control_url=control_url)
 

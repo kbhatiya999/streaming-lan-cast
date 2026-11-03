@@ -24,7 +24,7 @@ from .platform import (
     PLATFORM,
     get_platform_handler,
 )
-from .profile import DeviceProfile, DeviceProfileRegistry
+from .profile import DeviceProfile, DeviceProfileRegistry, WatchPolicy
 from .session import DeviceCaps, MediaSession
 
 # Core platform, session, models, and logging
@@ -48,5 +48,6 @@ __all__ = [
     "TransportCapability",
     "TransportProtocol",
     "TransportState",
+    "WatchPolicy",
     "get_platform_handler",
 ]

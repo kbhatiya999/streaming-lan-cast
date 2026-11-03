@@ -6,7 +6,8 @@ import logging
 class DeviceCaps:
     """Receiver hardware and demuxer capabilities for media format negotiation."""
     def __init__(self, can_dash=False, can_hls=True, needs_clean_url=False,
-                 supported_codecs=None, model="", profile=None):
+                 can_dlna_hls_vod=False, requires_segment_ranges=False,
+                 supported_codecs=None, model="", profile=None, watch_policy=None):
         if profile is None and model:
             from .profile import DeviceProfileRegistry
             profile = DeviceProfileRegistry.resolve(model=model)
@@ -15,15 +16,19 @@ class DeviceCaps:
         self.can_dash = can_dash
         self.can_hls = can_hls
         self.needs_clean_url = needs_clean_url or (profile.needs_clean_url if profile else False)
+        self.can_dlna_hls_vod = can_dlna_hls_vod or (getattr(profile, "can_dlna_hls_vod", False) if profile else False)
+        self.requires_segment_ranges = requires_segment_ranges or (getattr(profile, "requires_segment_ranges", False) if profile else False)
         self.supports_demuxed_ts = profile.supports_demuxed_ts if profile else True
         self.supported_codecs = supported_codecs or (profile.supported_codecs if profile else {"avc", "aac"})
         self.model = model or (profile.name if profile else "")
+        self.watch_policy = watch_policy or getattr(profile, "watch_policy", None)
 
 
 class MediaSession:
     """Encapsulates a running local HTTP media server and its lifecycle."""
     def __init__(self, local_url, mime_type, title, is_vod=False, duration=0.0,
-                 meta=None, httpd=None, cleanups=None, extra=None, pipeline=None):
+                 meta=None, httpd=None, cleanups=None, extra=None, pipeline=None,
+                 watch_policy=None):
         self.local_url = local_url
         self.mime_type = mime_type
         self.title = title
@@ -34,6 +39,7 @@ class MediaSession:
         self.cleanups = cleanups or []
         self.extra = extra or {}
         self.pipeline = pipeline
+        self.watch_policy = watch_policy
 
     def cleanup(self):
         """Clean up background remuxing subprocesses, temp directories, and HTTP servers."""

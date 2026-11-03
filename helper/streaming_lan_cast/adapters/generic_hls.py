@@ -3,9 +3,12 @@
 import json
 import re
 import threading
+import urllib.parse
+import urllib.request
 
+from ..core.profile import WatchPolicy
 from ..core.session import MediaSession
-from ..drivers.dlna import didl_vod
+from ..drivers.dlna import didl, didl_hls, didl_vod
 from ..servers import (
     ThreadingHTTPServer,
     _hls_variants,
@@ -16,19 +19,55 @@ from ..utils import log
 from .base import BaseSourceAdapter
 
 
+def _h264_sibling(url: str, hdr_map: dict) -> str:
+    """The non-AV1 rendition beside an AV1 media playlist named for its codec
+
+    (e.g. 1080.av1.mp4.m3u8 -> 1080.mp4.m3u8), or "" when there is none.
+    Some CDNs encode both, and a master's CODECS can misname avc1 over AV1 segments,
+    so the sibling is probed directly.
+    """
+    parts = urllib.parse.urlsplit(url)
+    path = re.sub(r"\.av1(?=\.[^/]*$)", "", parts.path, flags=re.IGNORECASE)
+    if path == parts.path:
+        return ""
+    sib = urllib.parse.urlunsplit(parts._replace(path=path))
+    try:
+        hdrs = dict(hdr_map or {})
+        hdrs.setdefault("User-Agent", "Mozilla/5.0")
+        with urllib.request.urlopen(urllib.request.Request(sib, headers=hdrs), timeout=8) as r:
+            body = r.read(65536).decode("utf-8", "replace")
+            if "#EXTINF" not in body:
+                return ""
+    except Exception:
+        return ""
+    from ..servers.transcode import _hls_video_codec
+    return "" if _hls_video_codec(sib, hdr_map) == "av1" else sib
+
+
 class GenericHlsAdapter(BaseSourceAdapter):
     """Universal adapter for standard HLS (.m3u8) streams."""
 
     def can_handle(self, args, target: str, hmap: dict) -> bool:
         source_url = args.media_url or args.url or ""
         u = source_url.split("?")[0].lower()
-        if u.endswith(".m3u8") or ".m3u8?" in source_url.lower():
-            return True
-        if args.media_url:
+        is_hls = u.endswith(".m3u8") or ".m3u8?" in source_url.lower()
+        if not is_hls and args.media_url:
             from ..core.engine import _classify_source
             k, _, _, _ = _classify_source(source_url, hmap)
-            return k == "hls"
-        return False
+            is_hls = (k == "hls")
+        if not is_hls:
+            return False
+
+        # If targeting DLNA without native HLS VOD capability:
+        # Legacy/generic DLNA TVs cannot parse .m3u8 playlists.
+        # Fall back to StreamlinkPipeAdapter for continuous MPEG-TS pipe streaming.
+        if not getattr(args, "cast", False) and getattr(args, "tv", ""):
+            from ..core.profile import DeviceProfileRegistry
+            profile = DeviceProfileRegistry.resolve(name=args.tv)
+            if not profile.can_dlna_hls_vod and not getattr(args, "force_hls", False):
+                return False
+
+        return True
 
     def prepare(self, args, ip: str, caps, tv: str, hmap: dict, cleanups: list):
         from ..core.engine import _classify_source, _hls_is_vod
@@ -44,6 +83,17 @@ class GenericHlsAdapter(BaseSourceAdapter):
                     log(f"media: sniffed HLS -> variant {vq}")
                     break
 
+        # Codec negotiation: if source is AV1 and target device lacks AV1 decoder
+        if "av1" not in caps.supported_codecs:
+            from ..servers.transcode import _hls_video_codec
+            if _hls_video_codec(source_url, hmap) == "av1":
+                sib = _h264_sibling(source_url, hmap)
+                if sib:
+                    log(f"dlna: AV1 source detected -> swapped to compatible H.264 rendition: {sib}")
+                    source_url = sib
+                else:
+                    log("dlna: AV1 source detected, but no H.264 sibling found; proceeding with original")
+
         _, is_vod, _, is_ll = _classify_source(source_url, hmap)
         vod = is_vod or bool(getattr(args, "src_vod", False))
 
@@ -54,6 +104,18 @@ class GenericHlsAdapter(BaseSourceAdapter):
             marks.append("ll=1")
         if getattr(args, "is_ts", False):
             marks.append("ts=1")
+
+        fbs, dvrs = [], []
+        if getattr(args, "fallback_media", ""):
+            try:
+                fbs = json.loads(args.fallback_media)
+            except Exception:
+                pass
+        if getattr(args, "dvr_media", ""):
+            try:
+                dvrs = json.loads(args.dvr_media)
+            except Exception:
+                pass
 
         handler = make_hls_proxy(source_url, hmap, tv=tv,
                                  quality="" if vq == "best" else vq,
@@ -67,9 +129,16 @@ class GenericHlsAdapter(BaseSourceAdapter):
 
         mime = "application/x-mpegurl"
         title = args.title or args.url or source_url
-        meta = didl_vod(local_url, title, mime) if vod else None
+
+        if not getattr(args, "cast", False):
+            # DLNA target: use didl_hls for seekable on-demand HLS, else standard live broadcast didl
+            meta = didl_hls(local_url, title) if vod else didl(local_url, title)
+        else:
+            meta = didl_vod(local_url, title, mime) if vod else None
+
+        watch_policy = caps.watch_policy or (WatchPolicy.RELAXED_SEEKABLE if vod else WatchPolicy.STRICT_LIVE)
 
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         log(f"media: generic HLS reverse proxy server at {local_url} ({'VOD' if vod else 'Live'})")
         return MediaSession(local_url=local_url, mime_type=mime, title=title, is_vod=vod,
-                            meta=meta, httpd=httpd, cleanups=cleanups)
+                            meta=meta, httpd=httpd, cleanups=cleanups, watch_policy=watch_policy)

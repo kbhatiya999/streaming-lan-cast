@@ -6,7 +6,31 @@ and display limitations) from network transport protocols (Google Cast vs DLNA).
 
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional, Set
+from typing import ClassVar, List, Optional, Set, Tuple
+
+
+@dataclass(slots=True, frozen=True)
+class WatchPolicy:
+    """Policy governing state tracking and dropout patience in playback monitor loops."""
+    active_states: Tuple[str, ...]
+    dropout_patience_seconds: float = 6.0
+    allow_external_pause: bool = False
+
+    STRICT_LIVE: ClassVar["WatchPolicy"]
+    RELAXED_SEEKABLE: ClassVar["WatchPolicy"]
+
+
+WatchPolicy.STRICT_LIVE = WatchPolicy(
+    active_states=("PLAYING", "TRANSITIONING"),
+    dropout_patience_seconds=6.0,
+    allow_external_pause=False,
+)
+
+WatchPolicy.RELAXED_SEEKABLE = WatchPolicy(
+    active_states=("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"),
+    dropout_patience_seconds=16.0,
+    allow_external_pause=True,
+)
 
 
 @dataclass
@@ -18,9 +42,12 @@ class DeviceProfile:
     needs_clean_url: bool = False              # True if receiver rejects URL queries (e.g. 4XVR Quest)
     can_dash: bool = True                      # Receiver supports MPEG-DASH manifests
     can_hls: bool = True                       # Receiver supports HLS playlists
+    can_dlna_hls_vod: bool = False             # True if DLNA renderer plays on-demand HLS playlists natively
+    requires_segment_ranges: bool = False      # True if renderer requests segments via HTTP Range slices (e.g. 4XVR)
     preferred_transport: Optional[str] = None  # "dlna" | "cast" | None (no preference)
     supported_codecs: Set[str] = field(default_factory=lambda: {"avc", "aac"})
     quirks: Set[str] = field(default_factory=set)
+    watch_policy: WatchPolicy = field(default_factory=lambda: WatchPolicy.STRICT_LIVE)
 
 
 class DeviceProfileRegistry:
@@ -45,9 +72,12 @@ class DeviceProfileRegistry:
             needs_clean_url=True,              # 4XVR rejects URLs with ?vod=1
             can_dash=False,
             can_hls=True,
+            can_dlna_hls_vod=True,             # Plays on-demand HLS playlists over DLNA (vnd.apple.mpegurl)
+            requires_segment_ranges=True,      # Reads segments in 1 MiB slices
             preferred_transport="dlna",
-            supported_codecs={"avc", "aac", "hevc"},
-            quirks={"REQUIRE_CLEAN_URL"}
+            supported_codecs={"avc", "h264", "aac", "hevc"},  # No AV1 decoder hardware on Quest 2
+            quirks={"REQUIRE_CLEAN_URL", "DLNA_HLS_VOD", "REQUIRES_BYTE_RANGES"},
+            watch_policy=WatchPolicy.RELAXED_SEEKABLE,
         ),
         DeviceProfile(
             name="Chromecast Hardware",
