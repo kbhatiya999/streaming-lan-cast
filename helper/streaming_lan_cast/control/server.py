@@ -212,6 +212,12 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         def log_message(self, *a):
             pass
 
+        def log_error(self, format, *args):
+            try:
+                log(f"control: HTTP error: {format % args}")
+            except Exception:
+                pass
+
         def _allow_origin(self):
             o = self.headers.get("Origin", "")
             return o if (o.startswith("moz-extension://") or o.startswith("chrome-extension://")) else ""
@@ -257,27 +263,35 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             return True
 
         def do_GET(self):
-            if not self._host_ok() or not self._authed():
-                return
-            u = urllib.parse.urlparse(self.path)
-            q = urllib.parse.parse_qs(u.query)
-            handler = {
-                "/devices": self._devices,
-                "/qualities": self._qualities,
-                "/quality": self._quality,
-                "/stop": self._stop,
-                "/play": self._play,
-                "/pause": self._pause,
-                "/seek": self._seek,
-                "/rewind": self._rewind,
-                "/status": self._status,
-                "/ping": self._ping,
-                "/logs/tail": self._logs_tail,
-            }.get(u.path)
-            if handler:
-                handler(q)
-            else:
-                self._json({"ok": False, "error": "not found"}, 404)
+            try:
+                if not self._host_ok() or not self._authed():
+                    return
+                u = urllib.parse.urlparse(self.path)
+                q = urllib.parse.parse_qs(u.query)
+                handler = {
+                    "/devices": self._devices,
+                    "/qualities": self._qualities,
+                    "/quality": self._quality,
+                    "/stop": self._stop,
+                    "/play": self._play,
+                    "/pause": self._pause,
+                    "/seek": self._seek,
+                    "/rewind": self._rewind,
+                    "/status": self._status,
+                    "/ping": self._ping,
+                    "/logs/tail": self._logs_tail,
+                }.get(u.path)
+                if handler:
+                    handler(q)
+                else:
+                    self._json({"ok": False, "error": "not found"}, 404)
+            except Exception as e:
+                import traceback
+                log(f"control: unhandled error in GET {self.path}: {e}\n{traceback.format_exc()}")
+                try:
+                    self._json({"ok": False, "error": str(e)}, 500)
+                except Exception:
+                    pass
 
         def do_POST(self):
             try:
@@ -386,9 +400,9 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 if model is None and medias:
                     model = _classify_stream(medias, hmap)
                 if model is not None:
-                    if not model["source"] or not model["castable"]:
-                        reason = model["reason"] or "unplayable"
-                        log(f"control: cast rejected ({reason}) {_redact_url(model['source'])[:70]}")
+                    if not model.get("source") or not model.get("castable"):
+                        reason = model.get("reason") or "unplayable"
+                        log(f"control: cast rejected ({reason}) {_redact_url(model.get('source', ''))[:70]}")
                         _emsg = {
                             "obfuscated": "this server hides the video inside images - try another server",
                             "drm": "this stream is DRM-protected",
@@ -397,16 +411,29 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                         return
 
                     target = model["source"]
-                    src_kind, src_vod, src_ll = model["kind"], model["vod"], model["ll"]
+                    vs = model.get("variants") or []
+                    pick = next((v for v in vs if v.get("quality") == quality), None) or (vs[0] if vs else None)
+                    if pick and pick.get("url"):
+                        target = pick["url"]
+
                     _lad = _page_hls_ladder(q.get("ladder", [""])[0], target)
                     if _lad:
-                        pick = _prefer_h264_codec(_lad, _safe_quality(quality))
-                        if pick.get("url"):
-                            if pick.get("height", 0) > _H264_MAXH:
-                                log(f"control: rendition too tall for the decoder -> {pick.get('height', 0)}p")
+                        ladder_pick = _prefer_h264_codec(_lad, _safe_quality(quality))
+                        if ladder_pick.get("url"):
+                            if ladder_pick.get("height", 0) > _H264_MAXH:
+                                log(f"control: rendition too tall for the decoder -> {ladder_pick.get('height', 0)}p")
                             else:
-                                target = pick["url"]
-                                quality = f"{pick['height']}p"
+                                target = ladder_pick["url"]
+                                quality = f"{ladder_pick['height']}p"
+                    elif pick and pick.get("height", 0) > _H264_MAXH and pick.get("vcodec", "") in ("h264", ""):
+                        log(f"control: rendition too tall for the decoder -> {pick.get('height', 0)}p")
+
+                    if model.get("live") and model.get("source"):
+                        target = model["source"]
+
+                    src_kind = str(model.get("kind") or "hls")
+                    src_vod = bool(model.get("vod", not model.get("live", True)))
+                    src_ll = bool(model.get("ll", model.get("low_latency", False)))
                     media = target
 
             if not media and url:

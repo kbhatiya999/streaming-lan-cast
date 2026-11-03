@@ -736,7 +736,7 @@ def _classify_stream(urls, hdr_map, probe_media=True):
     model = {"source": src, "role": "master" if variants else "media", "variants": variants,
              "video_codec": variants[0]["vcodec"] if variants else "", "container": "?",
              "live": True, "low_latency": False, "separate_av": False, "encryption": "",
-             "castable": bool(src), "reason": ""}
+             "castable": bool(src), "reason": "", "kind": "hls", "vod": False, "ll": False}
     # A resolved master tells us the delivery shape: whether audio is a separate rendition and whether it
     # is low-latency.
     if master_text and variants:
@@ -822,6 +822,8 @@ def _classify_stream(urls, hdr_map, probe_media=True):
         f" vcodec={model['video_codec'] or '?'}{(' enc=' + model['encryption']) if model['encryption'] else ''}"
         f" src={model['source'].split('?')[0].rsplit('/', 1)[-1][:44]}"
         f" -> {'cast' if model['castable'] else 'reject:' + model['reason']}")
+    model["vod"] = not model["live"]
+    model["ll"] = bool(model["low_latency"])
     return model
 
 

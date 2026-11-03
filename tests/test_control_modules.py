@@ -114,6 +114,30 @@ class TestControlModules(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["qualities"], ["1080p", "720p"])
 
+    def test_build_cast_args_with_src_flags(self):
+        args = build_cast_args(
+            url="https://example.com/stream.m3u8",
+            device="192.168.1.50",
+            src_kind="hls",
+            src_vod=True,
+            src_ll=False,
+        )
+        self.assertIn("--src-kind", args)
+        self.assertIn("hls", args)
+        self.assertIn("--src-vod", args)
+        self.assertNotIn("--src-ll", args)
+
+    def test_classify_stream_model_attributes(self):
+        from helper.streaming_lan_cast.servers.hls_proxy import _classify_stream
+        # Pass empty list or non-resolving url
+        model = _classify_stream(["https://example.com/test.m3u8"], {}, probe_media=False)
+        self.assertIn("kind", model)
+        self.assertEqual(model["kind"], "hls")
+        self.assertIn("vod", model)
+        self.assertIn("ll", model)
+        self.assertIn("role", model)
+        self.assertIn("source", model)
+
 
 if __name__ == "__main__":
     unittest.main()
