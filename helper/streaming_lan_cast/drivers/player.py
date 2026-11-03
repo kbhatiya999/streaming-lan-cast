@@ -399,20 +399,28 @@ def create_player(
     """Strategy Factory: Instantiates the appropriate RemotePlayer implementation."""
     clean_kind = str(getattr(kind, "value", kind)).lower()
     if clean_kind in ("cast", "google_cast"):
-        return CastPlayer(
-            tv=target,
-            port=port,
-            uuid=uuid,
-            model=model,
-            name=name,
-            session=session,
-            caps=caps,
-        )
+        try:
+            return CastPlayer(
+                tv=target,
+                port=port,
+                uuid=uuid,
+                model=model,
+                name=name,
+                session=session,
+                caps=caps,
+            )
+        except Exception as e:
+            log(f"player: failed to initialize CastPlayer for {target}: {e}")
+            return NullPlayer()
     elif clean_kind == "dlna":
-        return DlnaPlayer(
-            tv=target,
-            control_url=control_url,
-            session=session,
-            caps=caps,
-        )
+        try:
+            return DlnaPlayer(
+                tv=target,
+                control_url=control_url,
+                session=session,
+                caps=caps,
+            )
+        except Exception as e:
+            log(f"player: failed to initialize DlnaPlayer for {target}: {e}")
+            return NullPlayer()
     return NullPlayer()

@@ -44,6 +44,8 @@ from ..core.lifecycle import AppLifecycle
 from ..core.logging import LogManager
 from ..core.platform import PLATFORM
 from ..drivers.cast import cast_quit
+from ..drivers.dlna import _dlna_control_for
+from ..drivers.player import NullPlayer, create_player
 from ..servers import (
     ThreadingHTTPServer,
     _classify_stream,
@@ -488,6 +490,23 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 cast_name=cast_info.get("name", "") if is_cast else "",
                 headers={h.split(":", 1)[0].strip(): h.split(":", 1)[1].strip() for h in headers if ":" in h},
             )
+            ctrl = cast_info.get("control_url", "") if (cast_info and not is_cast) else ""
+            if not ctrl and not is_cast and device:
+                dev_peek = peek_device_by_host(device)
+                ctrl = dev_peek.get("control_url", "") if dev_peek else ""
+                if not ctrl:
+                    ctrl = _dlna_control_for(device, "")
+            active_player = create_player(
+                kind=kind_proto.value,
+                target=device,
+                control_url=ctrl,
+                port=cast_info.get("port", 8009) if (cast_info and is_cast) else 8009,
+                uuid=cast_info.get("uuid", "") if (cast_info and is_cast) else "",
+                model=cast_info.get("model", "") if (cast_info and is_cast) else "",
+                name=cast_info.get("name", "") if (cast_info and is_cast) else "",
+            )
+            state_mgr.set_player(active_player)
+
             state_mgr.set_grace(12.0)
             epoch = state_mgr.bump_epoch()
 
@@ -546,19 +565,39 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 "name": state_mgr.state.cast_name,
             }
             player = state_mgr.get_player()
-            player.stop()
+            if isinstance(player, NullPlayer) and dev:
+                ctrl = ""
+                if kind != "cast":
+                    dev_peek = peek_device_by_host(dev)
+                    ctrl = dev_peek.get("control_url", "") if dev_peek else ""
+                    if not ctrl:
+                        ctrl = _dlna_control_for(dev, "")
+                player = create_player(
+                    kind=kind,
+                    target=dev,
+                    control_url=ctrl,
+                    port=cinfo.get("port", 8009),
+                    uuid=cinfo.get("uuid", ""),
+                    model=cinfo.get("model", ""),
+                    name=cinfo.get("name", ""),
+                )
             state_mgr.reset()
             state_mgr.start_stopping(6.0)
 
-            def _async_terminate(target_pid: Optional[int]):
+            def _async_stop(target_player, target_pid: Optional[int], target_dev: str):
+                try:
+                    res = target_player.stop()
+                    log(f"control: stop sent to {target_dev or 'player'} (ok={res.ok})")
+                except Exception as e:
+                    log(f"control: error sending stop to player: {e}")
                 if target_pid and _pid_is_proxy(target_pid):
                     PLATFORM.terminate_process_tree(target_pid)
                 if _read_pidfile() == target_pid:
                     _safe_unlink(PIDFILE)
 
             threading.Thread(
-                target=_async_terminate,
-                args=(pid,),
+                target=_async_stop,
+                args=(player, pid, dev),
                 daemon=True,
                 name="slc-stop-worker",
             ).start()
