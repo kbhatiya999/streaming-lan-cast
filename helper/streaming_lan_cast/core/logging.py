@@ -1,6 +1,7 @@
 """Smart logging architecture: signal-over-noise engine for streaming-lan-cast."""
 
 import collections
+import configparser
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -12,6 +13,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..config import (
     CAST_LOG,
+    CONFIG_FILE,
     DAEMON_LOG,
     HELPER_VERSION,
     LOG_DIR,
@@ -191,7 +193,7 @@ class ShortNameFormatter(logging.Formatter):
 class LogManager:
     """Central logging controller and configuration manager for streaming-lan-cast."""
 
-    _lock = threading.Lock()
+    _lock = threading.RLock()
     _initialized = False
     _ring_buffer: Optional[RingBufferHandler] = None
     _file_handler: Optional[SafeRotatingFileHandler] = None
@@ -213,6 +215,7 @@ class LogManager:
         level: Optional[str] = None,
         log_dir: Optional[str] = None,
         console: bool = True,
+        config_file: Optional[str] = None,
     ) -> None:
         """Initialize the logging subsystem for the current process (daemon or cast worker)."""
         with cls._lock:
@@ -225,9 +228,33 @@ class LogManager:
 
             cls._log_file = os.path.join(cls._log_dir, f"{process_type}.log")
 
-            # Resolve base logging level
-            env_level = os.environ.get("SLC_LOG_LEVEL", "INFO").upper()
-            target_level_name = (level or env_level).upper()
+            # Check config.ini if present
+            config_path = config_file or CONFIG_FILE
+            ini_level: Optional[str] = None
+            ini_subsystems: Dict[str, str] = {}
+            if config_path and os.path.exists(config_path):
+                try:
+                    cp = configparser.ConfigParser()
+                    cp.read(config_path, encoding="utf-8")
+                    if cp.has_section("logging"):
+                        ini_level = cp.get("logging", "level", fallback=None)
+                        for k, v in cp.items("logging"):
+                            k_clean = k.strip().lower()
+                            if k_clean == "level":
+                                continue
+                            elif k_clean == "subsystems":
+                                for part in v.split(","):
+                                    if ":" in part:
+                                        s, l = part.split(":", 1)
+                                        ini_subsystems[s.strip()] = l.strip()
+                            else:
+                                ini_subsystems[k.strip()] = v.strip()
+                except Exception:
+                    pass
+
+            # Resolve base logging level: arg > env var > config.ini > INFO
+            env_level = os.environ.get("SLC_LOG_LEVEL")
+            target_level_name = (level or env_level or ini_level or "INFO").upper()
             cls._root_level = getattr(logging, target_level_name, logging.INFO)
 
             # Formatter for persistent files and in-memory ring buffer
@@ -295,7 +322,11 @@ class LogManager:
             # Configure 3rd-party loggers with smart filters
             cls._configure_third_party_loggers()
 
-            # Parse granular subsystem overrides if present (e.g. SLC_LOG_CONFIG="cast:DEBUG,media:INFO")
+            # Apply subsystem overrides from config.ini
+            for sub, lvl in ini_subsystems.items():
+                cls.set_level(lvl, sub)
+
+            # Parse granular subsystem overrides from env (e.g. SLC_LOG_CONFIG="cast:DEBUG,media:INFO")
             cfg = os.environ.get("SLC_LOG_CONFIG", "").strip()
             if cfg:
                 for part in cfg.split(","):

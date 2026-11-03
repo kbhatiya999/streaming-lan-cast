@@ -23,6 +23,7 @@ PROXY_SEEK_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-seekab
 
 # Token directory and secret auth token file
 TOKEN_DIR = os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
+CONFIG_FILE = os.path.join(TOKEN_DIR, "config.ini")
 YTDLP_STAMP = os.path.join(TOKEN_DIR, "ytdlp-refreshed")
 TOKEN_FILE = os.path.join(TOKEN_DIR, "token")
 

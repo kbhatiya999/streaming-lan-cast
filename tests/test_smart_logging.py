@@ -148,6 +148,25 @@ class TestSmartLogging(unittest.TestCase):
         LogManager.set_level("DEBUG", subsystem="ffmpeg")
         self.assertEqual(logging.getLogger("slc.ffmpeg").level, logging.DEBUG)
 
+    def test_config_ini_loading(self):
+        """Verifies LogManager parses [logging] from config.ini correctly."""
+        ini_path = os.path.join(self.test_dir, "config.ini")
+        with open(ini_path, "w", encoding="utf-8") as f:
+            f.write("""[logging]
+level = WARNING
+cast = DEBUG
+pipeline = INFO
+""")
+        LogManager.setup(
+            process_type="daemon",
+            log_dir=self.test_dir,
+            console=False,
+            config_file=ini_path,
+        )
+        self.assertEqual(LogManager.get_level(), "WARNING")
+        self.assertEqual(logging.getLogger("slc.cast").level, logging.DEBUG)
+        self.assertEqual(logging.getLogger("slc.pipeline").level, logging.INFO)
+
 
 if __name__ == "__main__":
     unittest.main()
