@@ -16,6 +16,7 @@ from .config import (
     NO_WINDOW,
     PIDFILE,
     PROXY_ERR_FILE,
+    get_settings,
 )
 from .control.server import serve_control
 from .core.engine import prepare_media_server
@@ -189,17 +190,18 @@ def main():
         sys.exit(_sl_main())
 
     _install_safe_url_opener()
+    settings = get_settings()
     ap = argparse.ArgumentParser(description="streaming-lan-cast helper")
     ap.add_argument("url", nargs="?", default=DEFAULT_URL, help="stream page URL (any site streamlink supports)")
-    ap.add_argument("--tv", default=DEFAULT_TV, help="DLNA renderer IP (the extension sets this per device)")
+    ap.add_argument("--tv", default=settings.device.default_tv or DEFAULT_TV, help="DLNA renderer IP (the extension sets this per device)")
     ap.add_argument("--dlna-control", default="", help=argparse.SUPPRESS)
-    ap.add_argument("--quality", default="best", help="streamlink quality (best, 720p60, ...)")
+    ap.add_argument("--quality", default=settings.playback.default_quality, help="streamlink quality (best, 720p60, ...)")
     ap.add_argument("--proxy", action="store_true", help="serve as MPEG-TS via our live HTTP server")
-    ap.add_argument("--port", type=int, default=8088, help="local proxy port")
-    ap.add_argument("--live-edge", type=int, default=2, help="HLS segments behind live edge (1=lowest latency, default 2)")
-    ap.add_argument("--threads", type=int, default=3, help="segment download threads")
-    ap.add_argument("--ringbuffer", default="8M", help="streamlink ringbuffer size")
-    ap.add_argument("--low-latency", action="store_true", help="aggressive: live-edge 1")
+    ap.add_argument("--port", type=int, default=settings.network.proxy_port, help="local proxy port")
+    ap.add_argument("--live-edge", type=int, default=settings.playback.live_edge, help="HLS segments behind live edge (1=lowest latency, default 2)")
+    ap.add_argument("--threads", type=int, default=settings.playback.threads, help="segment download threads")
+    ap.add_argument("--ringbuffer", default=settings.playback.ringbuffer, help="streamlink ringbuffer size")
+    ap.add_argument("--low-latency", action="store_true", default=settings.playback.low_latency, help="aggressive: live-edge 1")
     ap.add_argument("--stop", action="store_true", help="just stop playback on the TV")
     ap.add_argument("--media-url", default="", help="direct media URL (HLS/DASH/file) to cast instead of resolving the page")
     ap.add_argument("--fallback-media", default="", help=argparse.SUPPRESS)
@@ -226,10 +228,10 @@ def main():
     ap.add_argument("--cast-uuid", default="", help=argparse.SUPPRESS)
     ap.add_argument("--cast-name", default="", help=argparse.SUPPRESS)
     ap.add_argument("--cast-model", default="", help=argparse.SUPPRESS)
-    ap.add_argument("--profile", default="", help="device profile override (e.g. quest2, airscreen, bravia, webos)")
-    ap.add_argument("--force-hls", action="store_true", help="force HLS delivery even on DLNA renderers")
+    ap.add_argument("--profile", default=settings.device.profile, help="device profile override (e.g. quest2, airscreen, bravia, webos)")
+    ap.add_argument("--force-hls", action="store_true", default=settings.device.force_hls, help="force HLS delivery even on DLNA renderers")
     ap.add_argument("--serve", action="store_true", help="run the local control server for the browser extension")
-    ap.add_argument("--control-port", type=int, default=9988, help="control server port (localhost)")
+    ap.add_argument("--control-port", type=int, default=settings.network.control_port, help="control server port (localhost)")
     args = ap.parse_args()
     if args.low_latency:
         args.live_edge = 1

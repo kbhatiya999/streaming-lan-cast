@@ -18,6 +18,7 @@ from ..config import (
     HELPER_VERSION,
     LOG_DIR,
     LOG_MAX,
+    get_settings,
 )
 from .platform import PLATFORM
 
@@ -226,36 +227,18 @@ class LogManager:
             except OSError:
                 pass
 
-            cls._log_file = os.path.join(cls._log_dir, f"{process_type}.log")
-
-            # Check config.ini if present
-            config_path = config_file or CONFIG_FILE
-            ini_level: Optional[str] = None
-            ini_subsystems: Dict[str, str] = {}
-            if config_path and os.path.exists(config_path):
-                try:
-                    cp = configparser.ConfigParser()
-                    cp.read(config_path, encoding="utf-8")
-                    if cp.has_section("logging"):
-                        ini_level = cp.get("logging", "level", fallback=None)
-                        for k, v in cp.items("logging"):
-                            k_clean = k.strip().lower()
-                            if k_clean == "level":
-                                continue
-                            elif k_clean == "subsystems":
-                                for part in v.split(","):
-                                    if ":" in part:
-                                        s, l = part.split(":", 1)
-                                        ini_subsystems[s.strip()] = l.strip()
-                            else:
-                                ini_subsystems[k.strip()] = v.strip()
-                except Exception:
-                    pass
-
-            # Resolve base logging level: arg > env var > config.ini > INFO
-            env_level = os.environ.get("SLC_LOG_LEVEL")
-            target_level_name = (level or env_level or ini_level or "INFO").upper()
+            # Resolve settings hierarchy
+            settings = get_settings(ini_path=config_file)
+            target_level_name = (level or settings.logging.level).upper()
             cls._root_level = getattr(logging, target_level_name, logging.INFO)
+
+            cls._log_dir = os.path.abspath(log_dir or settings.logging.log_dir or LOG_DIR)
+            try:
+                os.makedirs(cls._log_dir, mode=0o700, exist_ok=True)
+            except OSError:
+                pass
+
+            cls._log_file = os.path.join(cls._log_dir, f"{process_type}.log")
 
             # Formatter for persistent files and in-memory ring buffer
             file_formatter = logging.Formatter(
@@ -281,8 +264,8 @@ class LogManager:
             try:
                 cls._file_handler = SafeRotatingFileHandler(
                     cls._log_file,
-                    maxBytes=LOG_MAX,
-                    backupCount=1,
+                    maxBytes=settings.logging.max_bytes or LOG_MAX,
+                    backupCount=settings.logging.backup_count or 1,
                     encoding="utf-8",
                 )
                 cls._file_handler.setFormatter(file_formatter)
@@ -298,7 +281,8 @@ class LogManager:
             cls._ring_buffer.addFilter(RateLimitFilter(5.0))
 
             # Setup console handler
-            if console:
+            use_console = console if console is not None else settings.logging.console
+            if use_console:
                 cls._console_handler = logging.StreamHandler(sys.stdout)
                 cls._console_handler.setFormatter(console_formatter)
                 cls._console_handler.setLevel(cls._root_level)
@@ -322,17 +306,9 @@ class LogManager:
             # Configure 3rd-party loggers with smart filters
             cls._configure_third_party_loggers()
 
-            # Apply subsystem overrides from config.ini
-            for sub, lvl in ini_subsystems.items():
+            # Apply subsystem overrides from settings
+            for sub, lvl in settings.logging.subsystems.items():
                 cls.set_level(lvl, sub)
-
-            # Parse granular subsystem overrides from env (e.g. SLC_LOG_CONFIG="cast:DEBUG,media:INFO")
-            cfg = os.environ.get("SLC_LOG_CONFIG", "").strip()
-            if cfg:
-                for part in cfg.split(","):
-                    if ":" in part:
-                        sub, lvl = part.split(":", 1)
-                        cls.set_level(lvl.strip(), sub.strip())
 
             cls._initialized = True
 
