@@ -1,0 +1,8 @@
+10:28:37 [42205] [INFO] [slc.cast] master: none for w2pA0mrrl8sd0hhn58p0388vc97fq48x20f27qxmfpbs9whyccpy [media playlist]
+10:28:37 [42205] [INFO] [slc.cast] stream: media ? vod vcodec=? enc=aes-128 src=6fpwjpc1vsdyqr3mfpb3kmyfg3Z8mzgkA7wrhx41yq2n -> cast
+10:28:37 [42205] [INFO] [slc.cast] probe: hls vod 1 rendition (source) auth=Cookie,origin,referer,user-agent enc=aes-128
+10:28:37 [42205] [INFO] [slc.cast] strategies: pinned hls-file
+10:28:37 [42205] [WARNING] [slc.cast] strategies: hls-file FORCED although it says: for DLNA renderers
+10:28:39 [42205] [INFO] [slc.cast] hls-file: 129 segments, 1133s, 141.6 MB, 129 AES-128; laid out in 1.7s
+10:28:39 [42205] [INFO] [slc.media] HLS as a seekable file at http://127.0.0.1:18101/video.ts (142 MB, 18.9 min)
+10:28:39 [42205] [INFO] [slc.cast] engine: session = generic / hls-file, timeline vod (popup offers seek)

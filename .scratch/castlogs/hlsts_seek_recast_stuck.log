@@ -1,0 +1,180 @@
+[cast] TV AVTransport: http://192.168.50.62:46741/upnp/dev/c3e2d02d-a296-35b3-ba69-2806859551f0/svc/upnp-org/AVTransport/action
+[cast] profile: Oculus Quest (4XVR / VR Player) (override 'Oculus Quest (4XVR / VR Player)') transport=dlna can_dash=False can_hls=True clean_url=True separate_audio=True hls_vod=True hls_fmp4=False vcodecs=['av1', 'avc', 'hevc'] acodecs=['aac'] max_height=any ll=True
+[cast] vpn: off: internet traffic goes out en0, not through the VPN; requests go out directly (require_vpn is off)
+[cast] engine: source from the control server: hls vod 4 renditions (1080p, 720p, 480p, 240p) [avc] ts auth=Origin,Referer,User-Agent; cast 1080p H.264 TS
+[cast] pacer: active limit 180s ahead of playback
+[media] casting the control layer's choice (1080p H.264 TS)
+[media] source video codecs ['avc']; device decodes ['av1', 'avc', 'hevc']
+[cast] strategies: pinned hls-ts
+[cast] fetch: media requests use the browser's TLS/HTTP2 fingerprint (curl_cffi)
+[media] HLS -> TS stream at http://192.168.50.211:8088/74ef0e72/girl-invites-boy-to-her-house-to-have-sex-by-telox-films-in.ts (ffmpeg copy from the local proxy on 127.0.0.1:64982, starting at 316s)
+[cast] engine: session = generic / hls-ts, timeline vod (popup offers seek), 1080p H.264 TS
+[cast] keeping the computer awake (active)
+[cast] SetAVTransportURI ...
+[dlna] SetAVTransportURI http://192.168.50.211:8088/74ef0e72/girl-invites-boy-to-her-house-to-have-sex-by-telox-films-in.ts title='Girl Invites Boy to Her House to Have Sex by Telox Films: In Hindi, 69, Petite, Desi, Eating Pussy Porn | Faphouse'
+[cast] hls-ts: renderer connected (192.168.50.62, range=None); starting ffmpeg copy at 316s
+[cast] proxy: GET /live.m3u8 range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] proxy: receiver fetched /live.m3u8 [media segs=307 target=6s type=VOD seg=.mp4 VOD] (client 127.0.0.1)
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] proxy: receiver fetched first segment/sub-playlist
+[cast] proxy: receiver closed /p (BrokenPipeError)
+[cast] Play ...
+[dlna] pushed (live). Ctrl+C stops playback.
+[cast] hls-ts: stream ended after 2s, 3277KB sent
+[cast] hls-ts: renderer connected (192.168.50.62, range=bytes=898629632-899330199); starting ffmpeg copy at 316s
+[cast] hls-ts: renderer connected (192.168.50.62, range=bytes=2097152-899330199); starting ffmpeg copy at 316s
+[cast] hls-ts: stream ended after 0s, 2120KB sent
+[dlna] renderer state - -> PLAYING
+[cast] segment_cache: evicted LRU segment seg-1-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-2-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-79-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-80-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-81-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-82-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-83-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-84-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-85-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-86-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-87-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-88-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-89-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-90-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-91-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-92-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-93-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-94-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-95-v1-a1.ts
+[dlna] position 00:00:01 / 00:00:01
+[cast] segment_cache: evicted LRU segment seg-96-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-97-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-98-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-99-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-100-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-101-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-102-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-103-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-104-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-105-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-106-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-107-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-108-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-109-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-110-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-111-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-112-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-113-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-114-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-115-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-116-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-117-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-118-v1-a1.ts
+[cast] segment_cache: evicted LRU segment seg-119-v1-a1.ts
+[cast] pacer: .../seg-128-v1-a1.ts at 508.0s is 183.7s ahead of playback (324.3s); waiting 3.7s
+[cast] segment_cache: evicted LRU segment seg-120-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-129-v1-a1.ts at 512.0s is 193.7s ahead of playback (318.3s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-121-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-130-v1-a1.ts at 516.0s is 189.4s ahead of playback (326.6s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-122-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-131-v1-a1.ts at 520.0s is 195.5s ahead of playback (324.5s); waiting 8.0s
+[dlna] position 00:00:01 / 00:00:01 (unchanged for 30s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-123-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-132-v1-a1.ts at 524.0s is 201.5s ahead of playback (322.5s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-124-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-133-v1-a1.ts at 528.0s is 207.7s ahead of playback (320.3s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-125-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-134-v1-a1.ts at 532.0s is 213.8s ahead of playback (318.2s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-126-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-135-v1-a1.ts at 536.0s is 209.4s ahead of playback (326.6s); waiting 8.0s
+[dlna] position 00:00:01 / 00:00:01 (unchanged for 60s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-127-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-136-v1-a1.ts at 540.0s is 215.2s ahead of playback (324.8s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-128-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-137-v1-a1.ts at 544.0s is 221.2s ahead of playback (322.8s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-129-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-138-v1-a1.ts at 548.0s is 227.4s ahead of playback (320.6s); waiting 8.0s
+[dlna] position 00:00:01 / 00:00:01 (unchanged for 90s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-130-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-139-v1-a1.ts at 552.0s is 233.1s ahead of playback (318.9s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-131-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-140-v1-a1.ts at 556.0s is 238.9s ahead of playback (317.1s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-132-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-141-v1-a1.ts at 560.0s is 234.4s ahead of playback (325.6s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-133-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-142-v1-a1.ts at 564.0s is 240.6s ahead of playback (323.4s); waiting 8.0s
+[dlna] position 00:00:01 / 00:00:01 (unchanged for 120s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-134-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-143-v1-a1.ts at 568.0s is 246.8s ahead of playback (321.2s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-135-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-144-v1-a1.ts at 572.0s is 252.5s ahead of playback (319.5s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-136-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-145-v1-a1.ts at 576.0s is 258.6s ahead of playback (317.4s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-137-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-146-v1-a1.ts at 580.0s is 253.9s ahead of playback (326.1s); waiting 8.0s
+[dlna] position 00:00:01 / 00:00:01 (unchanged for 150s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-138-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-147-v1-a1.ts at 584.0s is 260.1s ahead of playback (323.9s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-139-v1-a1.ts
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-148-v1-a1.ts at 588.0s is 266.2s ahead of playback (321.8s); waiting 8.0s
+324.8s); waiting 8.0s
+11:15:10 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-128-v1-a1.ts
+11:15:10 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:15:10 [60671] [DEBUG] [slc.cast] pacer: .../seg-137-v1-a1.ts at 544.0s is 221.2s ahead of playback (322.8s); waiting 8.0s
+11:15:18 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-129-v1-a1.ts
+11:15:18 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:15:18 [60671] [DEBUG] [slc.cast] pacer: .../seg-138-v1-a1.ts at 548.0s is 227.4s ahead of playback (320.6s); waiting 8.0s
+11:15:25 [60671] [WARNING] [slc.dlna] position 00:00:01 / 00:00:01 (unchanged for 90s while PLAYING)
+11:15:27 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-130-v1-a1.ts
+11:15:27 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:15:27 [60671] [DEBUG] [slc.cast] pacer: .../seg-139-v1-a1.ts at 552.0s is 233.1s ahead of playback (318.9s); waiting 8.0s
+11:15:36 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-131-v1-a1.ts
+11:15:36 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:15:36 [60671] [DEBUG] [slc.cast] pacer: .../seg-140-v1-a1.ts at 556.0s is 238.9s ahead of playback (317.1s); waiting 8.0s
+11:15:44 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-132-v1-a1.ts
+11:15:44 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:15:44 [60671] [DEBUG] [slc.cast] pacer: .../seg-141-v1-a1.ts at 560.0s is 234.4s ahead of playback (325.6s); waiting 8.0s
+11:15:53 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-133-v1-a1.ts
+11:15:53 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:15:53 [60671] [DEBUG] [slc.cast] pacer: .../seg-142-v1-a1.ts at 564.0s is 240.6s ahead of playback (323.4s); waiting 8.0s
+11:15:57 [60671] [WARNING] [slc.dlna] position 00:00:01 / 00:00:01 (unchanged for 120s while PLAYING)
+11:16:01 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-134-v1-a1.ts
+11:16:01 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:16:01 [60671] [DEBUG] [slc.cast] pacer: .../seg-143-v1-a1.ts at 568.0s is 246.8s ahead of playback (321.2s); waiting 8.0s
+11:16:10 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-135-v1-a1.ts
+11:16:10 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:16:10 [60671] [DEBUG] [slc.cast] pacer: .../seg-144-v1-a1.ts at 572.0s is 252.5s ahead of playback (319.5s); waiting 8.0s
+11:16:18 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-136-v1-a1.ts
+11:16:18 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:16:18 [60671] [DEBUG] [slc.cast] pacer: .../seg-145-v1-a1.ts at 576.0s is 258.6s ahead of playback (317.4s); waiting 8.0s
+11:16:27 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-137-v1-a1.ts
+11:16:27 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:16:27 [60671] [DEBUG] [slc.cast] pacer: .../seg-146-v1-a1.ts at 580.0s is 253.9s ahead of playback (326.1s); waiting 8.0s
+11:16:28 [60671] [WARNING] [slc.dlna] position 00:00:01 / 00:00:01 (unchanged for 150s while PLAYING)
+11:16:35 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-138-v1-a1.ts
+11:16:35 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:16:35 [60671] [DEBUG] [slc.cast] pacer: .../seg-147-v1-a1.ts at 584.0s is 260.1s ahead of playback (323.9s); waiting 8.0s
+11:16:43 [60671] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-139-v1-a1.ts
+11:16:43 [60671] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+11:16:43 [60671] [DEBUG] [slc.cast] pacer: .../seg-148-v1-a1.ts at 588.0s is 266.2s ahead of playback (321.8s); waiting 8.0s

@@ -12,6 +12,7 @@ from typing import List, Optional
 
 from ..config import (
     FROZEN,
+    NO_WINDOW,
     PIDFILE,
     _AWAKE,
 )
@@ -26,6 +27,35 @@ def _streamlink_cmd(*args):
     if FROZEN:
         return [sys.executable, "--__sl", *args]
     return [sys.executable, "-m", "streamlink", *args]
+
+
+_plugin_seen = {}
+
+
+def streamlink_has_plugin(url):
+    """Whether streamlink has a plugin for url (Twitch, Kick, YouTube, an .m3u8 ...), checked offline.
+
+    Without a plugin, streamlink still sends a request to the page to follow redirects, from a Python
+    client that isn't the browser: a second visitor the site can notice. Callers skip streamlink then.
+    `--can-handle-url-no-redirect` matches the URL against the plugins without any network access."""
+    import logging
+    import urllib.parse
+    sp = urllib.parse.urlsplit(url or "")
+    key = (sp.hostname or "", sp.path.rsplit(".", 1)[-1].lower() if "." in sp.path.rsplit("/", 1)[-1] else "")
+    if key in _plugin_seen:
+        return _plugin_seen[key]
+    try:
+        ok = subprocess.run(_streamlink_cmd("--can-handle-url-no-redirect", url), capture_output=True,
+                            timeout=20, creationflags=NO_WINDOW).returncode == 0
+    except Exception as e:
+        from . import log
+        log(f"streamlink: plugin check failed ({type(e).__name__}); not running it on {key[0]}", logging.DEBUG)
+        return False
+    _plugin_seen[key] = ok
+    if not ok:
+        from . import log
+        log(f"streamlink: no plugin for {key[0]}; not running it (it would visit the page itself)", logging.DEBUG)
+    return ok
 
 
 def _child_python():
@@ -135,11 +165,24 @@ def _ytdlp_cmd():
 
 
 def _ffmpeg_bin():
-    """Find ffmpeg binary path."""
+    """Path to ffmpeg, or None: SLC_FFMPEG, else the binary shipped next to the helper (beside the
+    executable, or in the install directory that holds this package; the installer links one there),
+    else PATH, else the usual Homebrew/system locations. The helper runs under launchd with
+    PATH=/usr/bin:/bin:/usr/sbin:/sbin, so PATH alone finds nothing on most Macs: the package split lost
+    the "next to the helper" lookup and with it every ffmpeg path (remux, transcode) went dark."""
     override = os.environ.get("SLC_FFMPEG")
     if override and os.path.exists(override):
         return override
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    for d in (os.path.dirname(sys.executable or ""), pkg_parent):
+        for name in ("ffmpeg", "ffmpeg.exe"):
+            p = os.path.join(d, name)
+            if d and os.path.exists(p):
+                return p
     which = shutil.which("ffmpeg")
     if which:
         return which
+    for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if os.path.exists(p):
+            return p
     return None

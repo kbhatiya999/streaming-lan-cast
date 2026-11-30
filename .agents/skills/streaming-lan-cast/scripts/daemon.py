@@ -6,7 +6,9 @@ Saves tokens by filtering out high-frequency polling noise from logs.
 import sys, os, time, subprocess, json, urllib.request, urllib.error, argparse
 
 TOKEN_FILE = os.path.expanduser("~/.streaming-lan-cast/token")
-LOG_FILE = os.path.join(os.environ.get("TMPDIR", "/tmp"), "streaming-lan-cast.log")
+LOG_DIR = os.path.expanduser("~/.streaming-lan-cast/logs")
+DAEMON_LOG = os.path.join(LOG_DIR, "daemon.log")
+CAST_LOG = os.path.join(LOG_DIR, "cast.log")
 RUNTIME_HELPER = os.path.expanduser("~/.local/share/streaming-lan-cast/streaming-lan-cast-helper.py")
 VENV_PYTHON = os.path.expanduser("~/.local/share/streaming-lan-cast/venv/bin/python")
 
@@ -57,6 +59,21 @@ def cmd_status(args):
         for d in devices:
             pref = "*" if d.get("preferred") else " "
             print(f" {pref} [{d.get('kind')}] {d.get('name')} ({d.get('host')}) - model: {d.get('model')}")
+
+    # Check last failed cast
+    failed_path = os.path.expanduser("~/.streaming-lan-cast/failed_cast.json")
+    if os.path.exists(failed_path):
+        try:
+            with open(failed_path, "r", encoding="utf-8") as f:
+                failed_info = json.load(f)
+            print(f"\nLast Failed Cast:")
+            print(f"  Time  : {failed_info.get('failed_at_iso') or 'unknown'}")
+            print(f"  Target: {failed_info.get('name') or failed_info.get('device')} ({failed_info.get('url') or failed_info.get('media')})")
+            print(f"  Error : {failed_info.get('error') or failed_info.get('reason')}")
+            print(f"  --> Run 'daemon.py retry' or 'test-cast.py --retry' to retry directly.")
+        except Exception:
+            pass
+
     return 0
 
 def find_repo_helper():
@@ -79,7 +96,7 @@ def cmd_restart(args):
         subprocess.run(["cp", repo_helper, RUNTIME_HELPER], check=True)
         repo_pkg = os.path.join(os.path.dirname(repo_helper), "streaming_lan_cast")
         runtime_pkg = os.path.join(os.path.dirname(RUNTIME_HELPER), "streaming_lan_cast")
-        if os.path.exists(repo_pkg):
+        if os.path.exists(repo_pkg) and not os.path.islink(runtime_pkg):
             subprocess.run(["cp", "-r", repo_pkg, os.path.dirname(RUNTIME_HELPER)], check=True)
     
     print("Restarting daemon...")
@@ -110,8 +127,9 @@ def cmd_restart(args):
         return 1
 
 def cmd_log(args):
-    if not os.path.exists(LOG_FILE):
-        print(f"Log file {LOG_FILE} does not exist.")
+    target_log = CAST_LOG if getattr(args, "cast", False) else DAEMON_LOG
+    if not os.path.exists(target_log):
+        print(f"Log file {target_log} does not exist.")
         return 1
     
     def is_spam(line):
@@ -119,7 +137,7 @@ def cmd_log(args):
         return "page reports live/behind/window" in line or "telemetry rx=" in line
 
     if args.follow:
-        proc = subprocess.Popen(["tail", "-f", LOG_FILE], stdout=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(["tail", "-f", target_log], stdout=subprocess.PIPE, text=True)
         try:
             for line in proc.stdout:
                 if not is_spam(line):
@@ -130,7 +148,7 @@ def cmd_log(args):
         return 0
     
     # Read last N lines filtering spam
-    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+    with open(target_log, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
     
     filtered = [l for l in lines if not is_spam(l)]
@@ -138,6 +156,18 @@ def cmd_log(args):
     for l in filtered[-count:]:
         sys.stdout.write(l)
     return 0
+
+def cmd_retry(args):
+    test_cast = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-cast.py")
+    if not os.path.exists(test_cast):
+        print(f"Error: test-cast.py not found at {test_cast}", file=sys.stderr)
+        return 1
+    cmd = [sys.executable, test_cast, "--retry"]
+    if getattr(args, "device", None):
+        cmd.extend(["--device", args.device])
+    if getattr(args, "timeout", None):
+        cmd.extend(["--timeout", str(args.timeout)])
+    return subprocess.call(cmd)
 
 def cmd_stop(args):
     res = api_call("/stop")
@@ -155,9 +185,14 @@ def main():
     sub.add_parser("restart", help="Update runtime helper from repo and restart daemon")
     sub.add_parser("stop", help="Stop current cast session")
     
+    rp = sub.add_parser("retry", help="Retry the last failed cast directly and monitor playback")
+    rp.add_argument("--device", "-d", help="Override target device IP")
+    rp.add_argument("--timeout", "-t", type=int, default=25, help="Playback startup timeout")
+
     lp = sub.add_parser("log", help="Display cleaned daemon logs without polling noise")
     lp.add_argument("-f", "--follow", action="store_true", help="Follow log output")
     lp.add_argument("-n", "--lines", type=int, default=30, help="Number of filtered lines to show")
+    lp.add_argument("-c", "--cast", action="store_true", help="Inspect cast.log instead of daemon.log")
     
     args = p.parse_args()
     if args.cmd == "status":
@@ -166,6 +201,8 @@ def main():
         sys.exit(cmd_restart(args))
     elif args.cmd == "log":
         sys.exit(cmd_log(args))
+    elif args.cmd == "retry":
+        sys.exit(cmd_retry(args))
     elif args.cmd == "stop":
         sys.exit(cmd_stop(args))
 

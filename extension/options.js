@@ -2,27 +2,91 @@
 // CONTROL / TOKEN_HEADER come from constants.js (loaded first in options.html).
 const $ = (id) => document.getElementById(id);
 
+const DEFAULT_PREF_ORDER_STR = "6K, 5K, 4K, 1440p, 1080p, 720p, 8K, 480p, 360p, 240p";
+const PRESET_VR = "6K, 5K, 4K, 1440p, 1080p, 720p, 8K, 480p, 360p, 240p";
+const PRESET_MAX = "8K, 6K, 5K, 4K, 1440p, 1080p, 720p, 480p, 360p, 240p";
+const PRESET_1080 = "1080p, 720p, 1440p, 4K, 480p, 6K, 5K, 8K, 360p, 240p";
+
+function renderSiteQualTable(sites) {
+  const table = $("siteQualTable");
+  if (!table) return;
+  table.replaceChildren();
+  const keys = Object.keys(sites || {});
+  if (!keys.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.fontSize = "11px";
+    empty.textContent = "No site-specific rules added yet. All sites follow the global priority.";
+    table.appendChild(empty);
+    return;
+  }
+  for (const domain of keys) {
+    const row = document.createElement("div");
+    row.className = "trow";
+    row.style.cssText = "padding:4px 6px; background:var(--card); border:1px solid var(--border); border-radius:6px; font-size:12px;";
+
+    const domEl = document.createElement("strong");
+    domEl.style.flex = "1";
+    domEl.textContent = domain;
+
+    const prefEl = document.createElement("span");
+    prefEl.className = "muted";
+    prefEl.style.flex = "2";
+    prefEl.style.overflow = "hidden";
+    prefEl.style.textOverflow = "ellipsis";
+    prefEl.style.whiteSpace = "nowrap";
+    prefEl.textContent = sites[domain];
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "ghost";
+    delBtn.style.cssText = "padding:2px 8px; font-size:11px; cursor:pointer;";
+    delBtn.textContent = "Remove";
+    delBtn.addEventListener("click", async () => {
+      const { qualityPrefSites } = await browser.storage.local.get("qualityPrefSites");
+      const updated = { ...(qualityPrefSites || {}) };
+      delete updated[domain];
+      await browser.storage.local.set({ qualityPrefSites: updated });
+      renderSiteQualTable(updated);
+    });
+
+    row.appendChild(domEl);
+    row.appendChild(prefEl);
+    row.appendChild(delBtn);
+    table.appendChild(row);
+  }
+}
+
 async function load() {
   const st = await browser.storage.local.get([
     "token", "castMeta", "castOthers", "castAwake",
-    "deviceProfile", "forceHls", "logLevel"
+    "deviceProfile", "forceHls", "defaultAppendMode", "deliveryStrategy", "logLevel", "libFilterDur",
+    "qualityPrefGlobal", "qualityPrefSites"
   ]);
   $("token").value = st.token || "";
   $("castMeta").checked = !!st.castMeta;
   $("castOthers").checked = !!st.castOthers;
   $("castAwake").checked = st.castAwake !== false;    // on until turned off here
+  loadAutoUpdate();
+  if ($("qualityPrefGlobal")) $("qualityPrefGlobal").value = st.qualityPrefGlobal || DEFAULT_PREF_ORDER_STR;
+  renderSiteQualTable(st.qualityPrefSites || {});
   $("deviceProfile").value = st.deviceProfile || "auto";
   $("forceHls").checked = !!st.forceHls;
+  $("defaultAppendMode").checked = !!st.defaultAppendMode;
+  if ($("libFilterDur")) $("libFilterDur").value = String(st.libFilterDur !== undefined ? st.libFilterDur : "0");
+  $("deliveryStrategy").value = st.deliveryStrategy || "auto";
   $("logLevel").value = (st.logLevel || "INFO").toUpperCase();
 
   // If token is known, sync live profile list and log level from helper
   const tok = $("token").value.trim();
   if (tok) {
     try {
-      const [cfgRes, profRes] = await Promise.all([
+      const [cfgRes, profRes, stratRes] = await Promise.all([
         fetch(CONTROL + "/logs/config", { cache: "no-store", headers: { [TOKEN_HEADER]: tok } })
           .then(r => r.ok ? r.json() : null).catch(() => null),
         fetch(CONTROL + "/profiles", { cache: "no-store", headers: { [TOKEN_HEADER]: tok } })
+          .then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch(CONTROL + "/strategies", { cache: "no-store", headers: { [TOKEN_HEADER]: tok } })
           .then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
       if (cfgRes && cfgRes.ok && cfgRes.level) {
@@ -41,8 +105,60 @@ async function load() {
         }
         if (st.deviceProfile) $("deviceProfile").value = st.deviceProfile;
       }
+      if (stratRes && stratRes.ok && Array.isArray(stratRes.strategies)) {
+        const currentVals = new Set(Array.from($("deliveryStrategy").options).map(o => o.value));
+        for (const s of stratRes.strategies) {
+          if (!currentVals.has(s.id)) {
+            const opt = document.createElement("option");
+            opt.value = s.id;
+            opt.textContent = s.name;
+            $("deliveryStrategy").appendChild(opt);
+          }
+        }
+        if (st.deliveryStrategy) $("deliveryStrategy").value = st.deliveryStrategy;
+      }
     } catch {}
   }
+}
+
+// The update setting lives in the helper, which acts on it without the extension: the box shows
+// what the helper reports, and a change is sent to it (and kept here, so the popup can resend it
+// to a helper that was not running when it changed). It starts off, and until it is answered the
+// token step asks about it.
+const AUTO_OFF_MSG = { env: "optAutoUpdOffEnv", source: "optAutoUpdOffSource",
+                       readonly: "optAutoUpdOffReadonly", platform: "optAutoUpdOffPlatform" };
+async function loadAutoUpdate() {
+  const st = await browser.storage.local.get(["token", "autoUpdate"]);
+  $("autoUpdate").checked = st.autoUpdate === true;
+  $("updAsk").hidden = typeof st.autoUpdate === "boolean";
+  try {
+    const r = await fetch(CONTROL + "/ping", { cache: "no-store", headers: { [TOKEN_HEADER]: st.token || "" } });
+    if (!r.ok) return;
+    const ping = await r.json();
+    if (typeof st.autoUpdate !== "boolean" && typeof ping.auto_update === "boolean") $("autoUpdate").checked = ping.auto_update;
+    const why = ping.auto_update_off && AUTO_OFF_MSG[ping.auto_update_off];
+    $("autoUpdOff").textContent = why ? (browser.i18n.getMessage(why) || "") : "";
+    $("autoUpdOff").hidden = !why;
+  } catch {}
+}
+async function saveAutoUpdate() {
+  const on = $("autoUpdate").checked;
+  await browser.storage.local.set({ autoUpdate: on });
+  const { token } = await browser.storage.local.get("token");
+  try {
+    await fetch(CONTROL + "/settings", {
+      method: "POST", cache: "no-store", body: "auto_update=" + (on ? "1" : "0"),
+      headers: { [TOKEN_HEADER]: token || "", "Content-Type": "application/x-www-form-urlencoded" },
+    });
+  } catch {}
+}
+$("autoUpdate").addEventListener("change", saveAutoUpdate);
+for (const [id, on] of [["updYes", true], ["updNo", false]]) {
+  $(id).addEventListener("click", () => {
+    $("autoUpdate").checked = on;
+    $("updAsk").hidden = true;
+    saveAutoUpdate();
+  });
 }
 // Both are off until turned on here: a cast shows nothing about itself to the other devices on
 // the network and takes no commands from them.
@@ -54,6 +170,41 @@ $("deviceProfile").addEventListener("change", () => {
 });
 $("forceHls").addEventListener("change", () => {
   browser.storage.local.set({ forceHls: $("forceHls").checked });
+});
+$("defaultAppendMode").addEventListener("change", () => {
+  browser.storage.local.set({ defaultAppendMode: $("defaultAppendMode").checked });
+});
+$("qualityPrefGlobal")?.addEventListener("change", () => {
+  browser.storage.local.set({ qualityPrefGlobal: $("qualityPrefGlobal").value.trim() });
+});
+$("qualPresetVr")?.addEventListener("click", () => {
+  $("qualityPrefGlobal").value = PRESET_VR;
+  browser.storage.local.set({ qualityPrefGlobal: PRESET_VR });
+});
+$("qualPresetMax")?.addEventListener("click", () => {
+  $("qualityPrefGlobal").value = PRESET_MAX;
+  browser.storage.local.set({ qualityPrefGlobal: PRESET_MAX });
+});
+$("qualPreset1080")?.addEventListener("click", () => {
+  $("qualityPrefGlobal").value = PRESET_1080;
+  browser.storage.local.set({ qualityPrefGlobal: PRESET_1080 });
+});
+$("addSiteQualBtn")?.addEventListener("click", async () => {
+  const dom = ($("newSiteDomain").value || "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
+  const pref = ($("newSitePref").value || "").trim();
+  if (!dom) return;
+  const { qualityPrefSites } = await browser.storage.local.get("qualityPrefSites");
+  const updated = { ...(qualityPrefSites || {}), [dom]: pref || DEFAULT_PREF_ORDER_STR };
+  await browser.storage.local.set({ qualityPrefSites: updated });
+  $("newSiteDomain").value = "";
+  $("newSitePref").value = "";
+  renderSiteQualTable(updated);
+});
+$("libFilterDur")?.addEventListener("change", () => {
+  browser.storage.local.set({ libFilterDur: parseInt($("libFilterDur").value, 10) || 0 });
+});
+$("deliveryStrategy").addEventListener("change", () => {
+  browser.storage.local.set({ deliveryStrategy: $("deliveryStrategy").value });
 });
 $("logLevel").addEventListener("change", async () => {
   const lvl = $("logLevel").value;

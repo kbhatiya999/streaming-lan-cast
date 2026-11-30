@@ -1,0 +1,32 @@
+20:58:07 [47873] [INFO] [slc.cast] master: https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8 -> 5 (1080p, 720p, 480p, 288p, 184p)
+20:58:07 [47873] [INFO] [slc.cast] stream: master ts vod vcodec=avc src=x36xhzz.m3u8 -> cast
+20:58:07 [47873] [INFO] [slc.cast] probe: hls vod 5 renditions (1080p, 720p, 480p, 288p, 184p) [avc] ts
+20:58:07 [47873] [INFO] [slc.media] source video codecs ['avc']; device decodes ['avc', 'vp9']
+20:58:07 [47873] [INFO] [slc.cast] strategies: candidates proxied-hls
+20:58:07 [47873] [INFO] [slc.cast] strategies: declined transcode-h264 (the device decodes this source as is); stitched-mp4 (Cast receivers play fMP4 HLS directly); dash-mpd (needs separate video and audio files (a DASH source)); remux-hls (needs separate video and audio files (a DASH source)); file-remux (needs a progressive file); file-proxy (needs a progressive file); live-pipe (for a stream only streamlink can produce); spool (for a stream only streamlink can produce)
+20:58:07 [47873] [INFO] [slc.media] HLS reverse proxy at http://192.168.50.211:18101/live.m3u8?vod=1 (VOD)
+20:58:07 [47873] [INFO] [slc.cast] engine: session = generic / proxied-hls, timeline vod (popup offers seek)
+20:58:22 [47873] [WARNING] [pychromecast.dial] Failed to determine cast type for host 192.168.50.52 (timed out) (services:{HostServiceInfo(host='192.168.50.52', port=8009)})
+20:58:22 [47873] [INFO] [slc.cast] launching receiver app (attempt 1; running now: E8C28D3C, standby=True)
+20:58:22 [47873] [INFO] [pychromecast] Starting app C4B6F8FF
+20:58:22 [47873] [INFO] [pychromecast.controllers] Receiver:Launching app C4B6F8FF
+20:58:25 [47873] [INFO] [slc.cast] LOAD -> http://192.168.50.211:18101/live.m3u8?vod=1&guard=1 (application/x-mpegurl, BUFFERED) to TestDevice[Cast]
+20:58:25 [47873] [INFO] [slc.cast] LOAD sent (native Shaka player, tolerant config)
+20:58:26 [47873] [INFO] [slc.cast] proxy: receiver fetched /live.m3u8 [master variants=5 heights=1080/720/480/288/184 codecs=avc1.42000d,avc1.420016,avc1.64001f,avc1.640028,mp4a.40.2,mp4a.40.5] (client 192.168.50.52)
+20:58:26 [47873] [INFO] [slc.cast] proxy: master served without 1080p H.264 (this device can't play them)
+20:58:26 [47873] [INFO] [slc.cast] proxy: receiver fetched first segment/sub-playlist
+20:58:26 [47873] [INFO] [slc.cast] proxy: receiver fetched sub-playlist 193039199_mp4_h264_aac_hd_7.m3u8 [media segs=64 target=11s type=VOD seg=.ts VOD]
+20:58:28 [47873] [INFO] [slc.cast] receiver err -> loading:http://192.168.50.211:18101/live.m3u8?vo
+20:58:28 [47873] [INFO] [slc.cast] receiver stream_type=BUFFERED duration=None
+20:58:29 [47873] [INFO] [slc.cast] proxy: segment 1 (193039199_mp4_h264_aac_hd_7.ts) served 1870KB in 2.3s type=video/mp2t starts=ts
+20:58:37 [47873] [INFO] [slc.cast] telemetry rx=1.47 state=buffering buf=0s t=0 stalls=0 err=loading:http://192.168.50.211:18101/live.m3u8?vo
+20:58:45 [47873] [INFO] [slc.cast] proxy: segment 2 (193039199_mp4_h264_aac_hd_7.ts) served 1870KB in 0.5s type=video/mp2t starts=ts
+20:58:47 [47873] [INFO] [slc.cast] proxy: segment 3 (193039199_mp4_h264_aac_hd_7.ts) served 4085KB in 1.1s type=video/mp2t starts=ts
+20:58:48 [47873] [INFO] [slc.cast] playing (receiver rx=1.47)
+20:58:48 [47873] [INFO] [slc.cast] receiver stall (#2, state playing)
+20:58:48 [47873] [WARNING] [slc.cast] receiver report at first stall: {'state': 'playing', 't': 0.8, 'buf': 19.2, 'cov': True, 'b0': 0, 'pa': False, 'rs': 4, 'nl': 3, 'ip': False, 'want': 0, 'lsr': None, 'fs': None, 'ae': None, 'keys': None, 'stalls': 2, 'ver': '1.47', 'err': 'loading:http://192.168.50.211:18101/live.m3u8?vo', 'gd': 1, 'rej': None, 'sh': 1, 'pr': None}
+20:58:48 [47873] [INFO] [slc.cast] telemetry rx=1.47 state=playing buf=19.2s t=0.8 stalls=2 err=loading:http://192.168.50.211:18101/live.m3u8?vo
+20:58:58 [47873] [INFO] [slc.cast] telemetry rx=1.47 state=playing buf=39.2s t=10.8 stalls=2 err=loading:http://192.168.50.211:18101/live.m3u8?vo
+20:59:09 [47873] [INFO] [slc.cast] telemetry rx=1.47 state=playing buf=37.2s t=22.8 stalls=2 err=loading:http://192.168.50.211:18101/live.m3u8?vo
+20:59:15 [47873] [INFO] [pychromecast] Quitting current app
+20:59:15 [47873] [INFO] [pychromecast.controllers] Receiver:Stopping current app 'C4B6F8FF'

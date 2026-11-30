@@ -28,14 +28,15 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         host, start_port = server_address
         last_err = None
         for attempt in range(max_attempts):
-            port = start_port + attempt
+            port = (start_port + attempt) if start_port > 0 else 0
             try:
                 server = cls((host, port), RequestHandlerClass)
+                actual_port = server.server_address[1]
                 if attempt > 0:
                     logger.info(
-                        f"Port {start_port} in use/TIME_WAIT; dynamic fallback bound to port {port}"
+                        f"Port {start_port} in use/TIME_WAIT; dynamic fallback bound to port {actual_port}"
                     )
-                return server, port
+                return server, actual_port
             except OSError as e:
                 last_err = e
                 continue

@@ -84,6 +84,19 @@ class ManifestAST:
         self.media_sequence = media_sequence
         self.is_valid = is_valid
 
+    @property
+    def is_fmp4(self) -> bool:
+        """True if the manifest declares fragmented MP4 initialization fragment (#EXT-X-MAP)."""
+        return any(t.name == "EXT-X-MAP" for t in self.tags)
+
+    @property
+    def init_map_uri(self) -> Optional[str]:
+        """Returns the initialization segment URI from #EXT-X-MAP, or None."""
+        for t in self.tags:
+            if t.name == "EXT-X-MAP":
+                return t.attrs.get("URI")
+        return None
+
     @classmethod
     def from_string(cls, text: str) -> "ManifestAST":
         """Parse raw M3U8 text into a ManifestAST."""

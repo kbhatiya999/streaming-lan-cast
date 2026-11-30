@@ -20,6 +20,76 @@
   "stopButton": {
     "message": "Stop"
   },
+  "appendButton": {
+    "message": "+ Add this video to playlist"
+  },
+  "playlistItems": {
+    "message": "Playlist: $COUNT$ videos",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "appendedSuccess": {
+    "message": "Video appended to cast timeline!"
+  },
+  "queueTitle": {
+    "message": "Video Queue"
+  },
+  "queueAdd": {
+    "message": "+ Add tab to Queue"
+  },
+  "queueCast": {
+    "message": "Cast Playlist"
+  },
+  "queueCastAppend": {
+    "message": "Cast as Combined Video"
+  },
+  "queueModeLabel": {
+    "message": "Playback Mode:"
+  },
+  "queueModeAppend": {
+    "message": "Append Mode (1 video)"
+  },
+  "queueModePlaylist": {
+    "message": "Playlist Mode (separate tracks)"
+  },
+  "optDefaultAppendMode": {
+    "message": "Append Mode by default for Video Queue (combines into a single timeline)"
+  },
+  "optDefaultAppendModeHelp": {
+    "message": "When enabled, queued videos are merged into one continuous video. Recommended for Oculus Quest (4XVR) so the whole queue plays seamlessly without needing in-headset track switching."
+  },
+  "optTrailerFilterLabel": {
+    "message": "Detected videos filter"
+  },
+  "optTrailerFilterHelp": {
+    "message": "Automatically filters out short trailers, samples, and promotional clips from the detected videos list."
+  },
+  "combinedTimeline": {
+    "message": "Combined Timeline: {0} videos"
+  },
+  "queueVrHint": {
+    "message": "🥽 4XVR: Cast as combined video (with Chapters), or open Network ➔ Streaming LAN Cast in 4XVR to play with headset < > buttons."
+  },
+  "queueClear": {
+    "message": "Clear"
+  },
+  "queueEmpty": {
+    "message": "No videos in playlist. Open tabs with videos and click + to add them to your playlist."
+  },
+  "queueAdded": {
+    "message": "Added to queue ($COUNT$ videos)",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "queueCleared": {
+    "message": "Queue cleared"
+  },
   "rewindStart": {
     "message": "Start"
   },
@@ -137,8 +207,11 @@
   "sourceDetected": {
     "message": "Source detected"
   },
+  "detectedMedia": {
+    "message": "Detected Media"
+  },
   "sourceNone": {
-    "message": "No video source detected yet"
+    "message": "No video source detected yet (start playing the video if needed)"
   },
   "optCastHead": {
     "message": "Cast controls on other devices"
@@ -176,6 +249,15 @@
   "optForceHlsHelp": {
     "message": "Recommended for VR players (e.g. 4XVR) and modern smart TVs that support HLS playlists natively."
   },
+  "optStrategyLabel": {
+    "message": "Delivery strategy override"
+  },
+  "optStrategyAuto": {
+    "message": "Auto-negotiate (recommended)"
+  },
+  "optStrategyHelp": {
+    "message": "Overrides the delivery engine to pin a single strategy for testing, or leaves on auto-negotiate."
+  },
   "optLogsHead": {
     "message": "Logging & Diagnostics"
   },
@@ -208,5 +290,218 @@
   },
   "logsFailed": {
     "message": "Failed to fetch logs from helper."
+  },
+  "tryAnotherWay": {
+    "message": "Try another way (Tune)"
+  },
+  "tuningStrategy": {
+    "message": "Strategy"
+  },
+  "tuningResume": {
+    "message": "Resume"
+  },
+  "recastButton": {
+    "message": "Re-cast"
+  },
+  "savePreset": {
+    "message": "Save preset for site"
+  },
+  "clearPreset": {
+    "message": "Clear preset"
+  },
+  "presetSaved": {
+    "message": "Preset saved for this site and device"
+  },
+  "presetCleared": {
+    "message": "Preset cleared"
+  },
+  "recasting": {
+    "message": "Re-casting..."
+  },
+  "attempts": {
+    "message": "Attempts"
+  },
+  "tuneSource": {
+    "message": "Source"
+  },
+  "savedComboFailed": {
+    "message": "Saved combo failed: "
+  },
+  "tryAuto": {
+    "message": "Try Auto"
+  },
+  "deletePreset": {
+    "message": "Delete preset"
+  },
+  "recastingAt": {
+    "message": "Re-casting at $TIME$...",
+    "placeholders": {
+      "time": {
+        "content": "$1"
+      }
+    }
+  },
+  "recastSuccess": {
+    "message": "Re-cast sent successfully!"
+  },
+  "castWithChoice": {
+    "message": "Cast with this"
+  },
+  "pickDeviceFirst": {
+    "message": "Choose a device first"
+  },
+  "savedPresetLine": {
+    "message": "Saved for this site: "
+  },
+  "savedPresetStale": {
+    "message": "Saved preset "
+  },
+  "deviceNotResponding": {
+    "message": "Not responding: restart its app"
+  },
+  "deviceNotRespondingHint": {
+    "message": "It announces itself on the network but doesn't answer. Restart its player app (or the device)."
+  },
+  "switchCast": {
+    "message": "Cast this tab instead"
+  },
+  "switchBack": {
+    "message": "Go to playing tab"
+  },
+  "switchHasMedia": {
+    "message": "This tab has a video."
+  },
+  "switchElsewhere": {
+    "message": "Casting from another tab."
+  },
+  "switchNoDevice": {
+    "message": "The casting device isn't listed yet. Choose it and press Cast."
+  },
+  "switchTabGone": {
+    "message": "The playing tab is closed."
+  },
+  "panelOpen": {
+    "message": "Keep open in the side panel"
+  },
+  "panelFailed": {
+    "message": "Couldn't open the side panel: "
+  },
+  "libTitle": {
+    "message": "Detected videos"
+  },
+  "libClear": {
+    "message": "Clear"
+  },
+  "libTrailer": {
+    "message": "TRAILER"
+  },
+  "libFilterAll": {
+    "message": "All"
+  },
+  "libFilter1m": {
+    "message": "Hide < 1 min"
+  },
+  "libFilter3m": {
+    "message": "Hide < 3 min (Trailers)"
+  },
+  "libFilter5m": {
+    "message": "Hide < 5 min"
+  },
+  "libAllTrailersHidden": {
+    "message": "All detected clips hidden by duration filter"
+  },
+  "libNow": {
+    "message": "just now"
+  },
+  "libCast": {
+    "message": "Cast"
+  },
+  "libCastInstead": {
+    "message": "Cast instead"
+  },
+  "libForget": {
+    "message": "Forget"
+  },
+  "libExpired": {
+    "message": "(an older entry's address may have expired: open its page again)"
+  },
+  "lockUnlock": {
+    "message": "Unlock"
+  },
+  "lockSelected": {
+    "message": "🔒 Lock casting to the selected device"
+  },
+  "lockedTo": {
+    "message": "Casting locked to"
+  },
+  "lockThis": {
+    "message": "Lock casting to this device"
+  },
+  "libLive": {
+    "message": "live"
+  },
+  "libShort": {
+    "message": "short clip?"
+  },
+  "updatingHelper": {
+    "message": "Updating…"
+  },
+  "updateBusyMsg": {
+    "message": "Stop the cast first, then update the helper."
+  },
+  "updateFailedMsg": {
+    "message": "The helper could not update itself. Click the notice again to get the new version from the project's page."
+  },
+  "autoDownMsg": {
+    "message": "Lowered to $1: the TV takes $2 Mb/s and $3 needs $4.",
+    "description": "$1 new quality, $2 measured Mb/s, $3 previous quality, $4 Mb/s it needs"
+  },
+  "autoNoLowerMsg": {
+    "message": "The TV takes $1 Mb/s and $2 needs $3; there is no lower quality to switch to.",
+    "description": "$1 measured Mb/s, $2 quality, $3 Mb/s it needs"
+  },
+  "autoBackBtn": {
+    "message": "Back to $1",
+    "description": "$1 the quality the helper stepped down from"
+  },
+  "optUpdAsk": {
+    "message": "Should the helper update itself?"
+  },
+  "optUpdAskHelp": {
+    "message": "It installs only versions signed by the project, never during a cast. You can change this later under Helper updates."
+  },
+  "optUpdYes": {
+    "message": "Yes, update it automatically"
+  },
+  "optUpdNo": {
+    "message": "No, I'll update it myself"
+  },
+  "optUpdHead": {
+    "message": "Helper updates"
+  },
+  "optAutoUpdate": {
+    "message": "Install new helper versions automatically"
+  },
+  "optAutoUpdateHelp": {
+    "message": "Signed versions only, never during a cast."
+  },
+  "optAutoUpdOffEnv": {
+    "message": "Turned off on this computer by SLC_AUTO_UPDATE=0, whatever this box says."
+  },
+  "optAutoUpdOffSource": {
+    "message": "This helper runs from a copy of the source code, so it updates through git rather than by itself."
+  },
+  "optAutoUpdOffReadonly": {
+    "message": "The helper cannot write to the folder it is installed in, so it cannot update itself. Run the installer again to update it."
+  },
+  "optAutoUpdOffPlatform": {
+    "message": "This helper build does not update itself. Run the installer again to update it."
+  },
+  "helperUpdatedMsg": {
+    "message": "The helper now runs version $1.",
+    "description": "$1 the helper version now running"
+  },
+  "reloadingExt": {
+    "message": "Reloading extension..."
   }
 }

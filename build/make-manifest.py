@@ -23,7 +23,13 @@ if target == "firefox":
 elif target == "chrome":
     manifest["background"] = {"service_worker": "background.js"}
     manifest.pop("browser_specific_settings", None)
-    manifest["minimum_chrome_version"] = "102"
+    # the docked panel: Firefox's sidebar_action is Chrome's side_panel (+ the sidePanel permission)
+    manifest.pop("sidebar_action", None)
+    manifest["side_panel"] = {"default_path": "popup.html"}
+    perms = manifest.setdefault("permissions", [])
+    if "sidePanel" not in perms:
+        perms.append("sidePanel")
+    manifest["minimum_chrome_version"] = "116"   # sidePanel.open() from a click
 else:
     sys.exit(f"unknown target: {target!r} (expected 'firefox' or 'chrome')")
 

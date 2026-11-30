@@ -2,14 +2,17 @@
 
 import http.server
 import json
+import re
 import subprocess
 import threading
 import time
 import urllib.parse
 import urllib.request
 
-from ..config import NO_WINDOW
+from ..config import NO_WINDOW, _PROXY_STATS
+from ..core.pacer import NullPacer, PacerBase
 from ..utils import _ytdlp_cmd, log
+from .fetch import FetchClient, FetchError
 
 
 def _youtube_format_urls(page_url, format_ids):
@@ -61,10 +64,9 @@ def _dash_url_refresher(page_url, format_ids, upstreams, min_gap=10.0):
 
 def _probe_dash_ranges(url, ua):
     """Probe byte offsets for DASH MP4 header (init) and index (sidx)."""
-    req = urllib.request.Request(url, headers={"Range": "bytes=0-262143", "User-Agent": ua})
+    client = FetchClient(NullPacer(), default_headers={"User-Agent": ua})
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            head = r.read()
+        head = client.fetch_bytes(url, headers={"Range": "bytes=0-262143"}, timeout=15)
     except Exception as e:
         log(f"cast: DASH probe fetch failed: {type(e).__name__}: {str(e)[:60]}")
         return None
@@ -120,8 +122,10 @@ def _build_mpd(duration, vlist, a):
     return "\n".join(out)
 
 
-def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
+def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None, pacer=None):
     """Serve manifest.mpd and forward byte-range fragment requests to upstream origin CDN."""
+    client = FetchClient(pacer=pacer or NullPacer(), default_headers={"User-Agent": ua})
+
     class _DashHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -147,7 +151,10 @@ def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
                 self.send_error(403)
                 return
             path = self.path.split("?")[0]
-            if path == "/manifest.mpd":
+            m_id = re.match(r"^/[0-9a-f]{8}(/.*)$", path)
+            if m_id:
+                path = m_id.group(1)
+            if path == "/manifest.mpd" or path.endswith(".mpd"):
                 body = mpd_text.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/dash+xml")
@@ -155,14 +162,13 @@ def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
                 self._cors()
                 self.end_headers()
                 self.wfile.write(body)
+                _PROXY_STATS["bytes_served"] += len(body)
                 return
             up = upstreams.get(path)
             if not up:
                 self.send_error(404)
                 return
-            hdrs = {"User-Agent": ua}
-            if self.headers.get("Range"):
-                hdrs["Range"] = self.headers["Range"]
+            range_hdr = self.headers.get("Range")
 
             def _refuse(code):
                 try:
@@ -174,17 +180,22 @@ def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
                     pass
 
             try:
-                try:
-                    r = urllib.request.urlopen(urllib.request.Request(up, headers=hdrs), timeout=20)
-                except urllib.error.HTTPError as e:
-                    fresh = refresh(path, up) if refresh and e.code in (403, 410) else None
-                    if not fresh:
-                        raise
-                    log(f"cast: DASH {path} refused by the source: {e.code}; retrying on fresh URL")
-                    r = urllib.request.urlopen(urllib.request.Request(fresh, headers=hdrs), timeout=20)
-            except urllib.error.HTTPError as e:
-                log(f"cast: DASH {path} refused by source: {e.code}")
-                _refuse(e.code)
+                r = client.fetch(up, range_header=range_hdr, timeout=20)
+                if r.status_code in (403, 410) and refresh:
+                    fresh = refresh(path, up)
+                    if fresh:
+                        log(f"cast: DASH {path} refused by the source: {r.status_code}; retrying on fresh URL")
+                        r.close()
+                        r = client.fetch(fresh, range_header=range_hdr, timeout=20)
+                if r.status_code >= 400:
+                    code = r.status_code
+                    r.close()
+                    log(f"cast: DASH {path} refused by source: {code}")
+                    _refuse(code)
+                    return
+            except FetchError as e:
+                log(f"cast: DASH {path} unreachable: {e.reason}")
+                _refuse(e.code if e.code >= 400 else 502)
                 return
             except OSError as e:
                 log(f"cast: DASH {path} unreachable: {type(e).__name__}: {str(e)[:60]}")
@@ -192,21 +203,21 @@ def _make_dash_server(mpd_text, upstreams, ua, tv="", refresh=None):
                 return
 
             try:
-                with r:
-                    self.send_response(r.status)
-                    for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                        if r.headers.get(h):
-                            self.send_header(h, r.headers[h])
-                    self._cors()
-                    self.end_headers()
-                    while True:
-                        chunk = r.read(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
+                self.send_response(r.status_code)
+                for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+                    val = r.headers.get(h) or r.headers.get(h.lower())
+                    if val:
+                        self.send_header(h, val)
+                self._cors()
+                self.end_headers()
+                for chunk in r.iter_content(65536):
+                    self.wfile.write(chunk)
+                    _PROXY_STATS["bytes_served"] += len(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except OSError as e:
                 log(f"cast: DASH {path} broke mid-body: {type(e).__name__}: {str(e)[:60]}")
+            finally:
+                r.close()
 
     return _DashHandler

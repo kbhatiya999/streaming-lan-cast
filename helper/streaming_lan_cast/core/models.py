@@ -70,6 +70,17 @@ class CastSessionState:
     start_time: float = 0.0
     dvr_back: float = 0.0
     dvr_window: float = 0.0
+    strategy: str = ""
+    profile: str = ""         # the device profile the cast was started with (re-casts keep it)
+    hold: bool = False
+    auto_note: Dict[str, Any] = field(default_factory=dict)
+    ladder: Dict[str, str] = field(default_factory=dict)
+    duration: float = 0.0
+    playlist_count: int = 1
+    current_track: int = 0
+    current_track_title: str = ""
+    queue_mode: str = "playlist"
+    playlist: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -80,6 +91,16 @@ class CastSessionState:
             "quality": self.quality,
             "kind": self.kind.value if isinstance(self.kind, TransportProtocol) else str(self.kind),
             "media_url": self.media_url,
+            "strategy": self.strategy,
+            "auto": self.auto_note,
+            "hold": self.hold,
+            "ladder": self.ladder,
+            "duration": self.duration,
+            "playlist_count": self.playlist_count,
+            "current_track": self.current_track,
+            "current_track_title": self.current_track_title,
+            "queue_mode": self.queue_mode,
+            "playlist": self.playlist,
             "cast": {
                 "uuid": self.cast_uuid,
                 "port": self.cast_port,
@@ -92,13 +113,24 @@ class CastSessionState:
 
     def to_snap(self) -> Dict[str, Any]:
         """Returns the subset matching _CAST_SNAP_FIELDS for Chrome Extension status."""
-        return {
+        snap = {
             "url": self.url,
             "device": self.device,
             "name": self.name,
             "title": self.title,
             "quality": self.quality,
+            "strategy": self.strategy,
+            "queue_mode": self.queue_mode,
         }
+        if self.auto_note:
+            snap["auto"] = self.auto_note
+        if self.duration > 0.0 or self.playlist_count > 1 or self.playlist:
+            snap["duration"] = self.duration
+            snap["playlist_count"] = self.playlist_count
+            snap["current_track"] = self.current_track
+            snap["current_track_title"] = self.current_track_title
+            snap["playlist"] = self.playlist
+        return snap
 
     def reset(self) -> None:
         """Reset state back to empty idle state."""
@@ -118,3 +150,13 @@ class CastSessionState:
         self.start_time = 0.0
         self.dvr_back = 0.0
         self.dvr_window = 0.0
+        self.strategy = ""
+        self.hold = False
+        self.auto_note = {}
+        self.ladder = {}
+        self.duration = 0.0
+        self.playlist_count = 1
+        self.current_track = 0
+        self.current_track_title = ""
+        self.queue_mode = "playlist"
+        self.playlist = []

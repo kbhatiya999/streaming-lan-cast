@@ -4,7 +4,7 @@ import configparser
 import os
 import sys
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .models import (
     AppSettings,
@@ -13,6 +13,7 @@ from .models import (
     NetworkSettings,
     PlaybackSettings,
 )
+from .paths import slc_home
 
 _LOCK = threading.RLock()
 _CACHED_SETTINGS: Optional[AppSettings] = None
@@ -42,6 +43,16 @@ def coerce_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def coerce_float(val: Any, default: float = 0.0) -> float:
+    """Coerce string/numeric inputs into a float safely."""
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return default
+
+
 def load_settings(
     ini_path: Optional[str] = None,
     overrides: Optional[Dict[str, Any]] = None,
@@ -51,7 +62,7 @@ def load_settings(
     overrides = overrides or {}
 
     # Default paths
-    token_dir = os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
+    token_dir = slc_home()
     default_ini_path = os.path.join(token_dir, "config.ini")
     resolved_ini = ini_path or default_ini_path
 
@@ -83,12 +94,17 @@ def load_settings(
     low_latency = False
     vod_pull_wait = 60
     insecure = False
+    max_ahead_s = 180.0
+    vpn_only = True
+    require_vpn = False
+    guess_master_urls = False
 
     default_tv = ""
     profile = ""
     force_hls = False
     h264_max_height = 1088
     cast_app_id = "C4B6F8FF"
+    site_allow: Dict[str, List[str]] = {}
 
     # 2. Parse config.ini if it exists
     if resolved_ini and os.path.exists(resolved_ini):
@@ -126,6 +142,9 @@ def load_settings(
                 proxy_port = coerce_int(cp.get("network", "proxy_port", fallback=proxy_port), proxy_port)
                 dmr_port = coerce_int(cp.get("network", "dmr_port", fallback=dmr_port), dmr_port)
                 bind_host = cp.get("network", "bind_host", fallback=bind_host).strip()
+                vpn_only = coerce_bool(cp.get("network", "vpn_only", fallback=vpn_only), vpn_only)
+                require_vpn = coerce_bool(cp.get("network", "require_vpn", fallback=require_vpn), require_vpn)
+                guess_master_urls = coerce_bool(cp.get("network", "guess_master_urls", fallback=guess_master_urls), guess_master_urls)
 
             # [playback]
             if cp.has_section("playback"):
@@ -136,6 +155,7 @@ def load_settings(
                 low_latency = coerce_bool(cp.get("playback", "low_latency", fallback=low_latency), low_latency)
                 vod_pull_wait = coerce_int(cp.get("playback", "vod_pull_wait", fallback=vod_pull_wait), vod_pull_wait)
                 insecure = coerce_bool(cp.get("playback", "insecure", fallback=insecure), insecure)
+                max_ahead_s = coerce_float(cp.get("playback", "max_ahead_s", fallback=max_ahead_s), max_ahead_s)
 
             # [device]
             if cp.has_section("device"):
@@ -144,6 +164,30 @@ def load_settings(
                 force_hls = coerce_bool(cp.get("device", "force_hls", fallback=force_hls), force_hls)
                 h264_max_height = coerce_int(cp.get("device", "h264_max_height", fallback=h264_max_height), h264_max_height)
                 cast_app_id = cp.get("device", "cast_app_id", fallback=cast_app_id).strip()
+
+            # [site_allow]
+            if cp.has_section("site_allow"):
+                for site_key, val in cp.items("site_allow"):
+                    site = site_key.strip().lower()
+                    if site.startswith("www."):
+                        site = site[4:]
+                    tags = [t.strip().lower() for t in val.split(",") if t.strip()]
+                    valid_tags = []
+                    for t in tags:
+                        if t == "player":
+                            continue
+                        if t == "outside-vpn":
+                            import logging
+                            from ..utils import log
+                            log(f"site_allow: outside-vpn cannot be enabled in [site_allow] for {site}; direct-url is governed by vpn_only", logging.WARNING)
+                            continue
+                        if t not in ("reads-ahead", "measures", "downloads"):
+                            import logging
+                            from ..utils import log
+                            log(f"site_allow: unknown tag '{t}' for {site} ignored", logging.WARNING)
+                            continue
+                        valid_tags.append(t)
+                    site_allow[site] = valid_tags
         except Exception:
             pass
 
@@ -214,6 +258,9 @@ def load_settings(
     if "device.default_tv" in overrides:
         default_tv = str(overrides["device.default_tv"]).strip()
 
+    if "site_allow" in overrides:
+        site_allow = dict(overrides["site_allow"])
+
     logging_settings = LoggingSettings(
         level=log_level,
         subsystems=log_subs,
@@ -227,6 +274,9 @@ def load_settings(
         proxy_port=proxy_port,
         dmr_port=dmr_port,
         bind_host=bind_host,
+        vpn_only=vpn_only,
+        require_vpn=require_vpn,
+        guess_master_urls=guess_master_urls,
     )
     playback_settings = PlaybackSettings(
         default_quality=quality,
@@ -236,6 +286,7 @@ def load_settings(
         low_latency=low_latency,
         vod_pull_wait=vod_pull_wait,
         insecure=insecure,
+        max_ahead_s=max_ahead_s,
     )
     device_settings = DeviceSettings(
         default_tv=default_tv,
@@ -250,6 +301,7 @@ def load_settings(
         network=network_settings,
         playback=playback_settings,
         device=device_settings,
+        site_allow=site_allow,
         token_dir=token_dir,
         config_file=resolved_ini,
         token_file=os.path.join(token_dir, "token"),
@@ -275,3 +327,83 @@ def reload_settings(
     with _LOCK:
         _CACHED_SETTINGS = load_settings(ini_path=ini_path, overrides=overrides)
         return _CACHED_SETTINGS
+
+
+def update_site_allow_config(config_path: str, site: str, tag: str, remove: bool = False) -> None:
+    """Update [site_allow] in config.ini while preserving comments and formatting byte-identically."""
+    site = site.strip().lower()
+    if site.startswith("www."):
+        site = site[4:]
+    tag = tag.strip().lower()
+    if not remove and tag == "outside-vpn":
+        raise ValueError("outside-vpn cannot be added to site_allow")
+
+    if not os.path.exists(config_path):
+        from ..core.lifecycle import generate_default_config_file
+        generate_default_config_file(config_path)
+
+    with open(config_path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    section_idx = -1
+    for i, line in enumerate(lines):
+        if line.strip().lower() == "[site_allow]":
+            section_idx = i
+            break
+
+    if section_idx == -1:
+        if remove:
+            return
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append("\n[site_allow]\n")
+        section_idx = len(lines) - 1
+
+    end_idx = len(lines)
+    for i in range(section_idx + 1, len(lines)):
+        stripped = lines[i].strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            end_idx = i
+            break
+
+    site_line_idx = -1
+    existing_tags = []
+    for i in range(section_idx + 1, end_idx):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            k_clean = k.strip().lower()
+            if k_clean.startswith("www."):
+                k_clean = k_clean[4:]
+            if k_clean == site:
+                site_line_idx = i
+                existing_tags = [t.strip().lower() for t in v.split(",") if t.strip()]
+                break
+
+    if remove:
+        if site_line_idx != -1:
+            if tag:
+                existing_tags = [t for t in existing_tags if t != tag]
+            else:
+                existing_tags = []
+            if existing_tags:
+                lines[site_line_idx] = f"{site} = {', '.join(existing_tags)}\n"
+            else:
+                del lines[site_line_idx]
+    else:
+        if site_line_idx != -1:
+            if tag and tag not in existing_tags:
+                existing_tags.append(tag)
+            lines[site_line_idx] = f"{site} = {', '.join(existing_tags)}\n"
+        else:
+            lines.insert(end_idx, f"{site} = {tag}\n")
+
+    tmp_path = config_path + f".tmp.{os.getpid()}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    os.replace(tmp_path, config_path)
+

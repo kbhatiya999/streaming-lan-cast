@@ -35,6 +35,10 @@
                     accent-color:var(--accent); }
   label.opt span { flex:1; }
   #saved.on { opacity:1; }
+  .ask { background:var(--card); border:1px solid var(--border); border-radius:8px;
+         padding:10px 12px; margin-top:16px; }
+  .ask b { display:block; margin-bottom:2px; }
+  .ask p.muted { margin:4px 0 10px; }
   select { width:100%; box-sizing:border-box; padding:9px 10px; border-radius:8px;
            border:1px solid var(--border); background:var(--card); color:var(--fg);
            font:13px system-ui, sans-serif; cursor:pointer; }
@@ -64,12 +68,40 @@
     <button id="save" data-i18n="save">Save</button>
     <span id="saved"></span>
   </div>
+  <div id="updAsk" class="ask" hidden>
+    <b data-i18n="optUpdAsk">Should the helper update itself?</b>
+    <p class="muted" data-i18n="optUpdAskHelp">It installs only versions signed by the project, never during a cast. You can change this later under Helper updates.</p>
+    <div class="trow">
+      <button id="updYes" type="button" data-i18n="optUpdYes">Yes, update it automatically</button>
+      <button id="updNo" type="button" class="ghost" data-i18n="optUpdNo">No, I'll update it myself</button>
+    </div>
+  </div>
   <h2 data-i18n="optCastHead">Cast controls on other devices</h2>
   <p class="muted" data-i18n="optCastHelp">Phones on your network can show a card with controls for a cast running on a TV. These settings decide what that card shows and whether it can act on the cast. A cast to a DLNA device shows no card.</p>
   <label class="opt"><input id="castMeta" type="checkbox"> <span data-i18n="optCastMeta">Show the stream's title and image on those controls</span></label>
   <label class="opt"><input id="castOthers" type="checkbox"> <span data-i18n="optCastOthers">Let other devices on the network control the cast (play, pause, seek, stop)</span></label>
   <h2 data-i18n="optAwakeHead">This computer</h2>
   <label class="opt"><input id="castAwake" type="checkbox"> <span data-i18n="optCastAwake">Keep this computer awake while casting</span></label>
+  <h2 data-i18n="optUpdHead">Helper updates</h2>
+  <label class="opt"><input id="autoUpdate" type="checkbox"> <span data-i18n="optAutoUpdate">Install new helper versions automatically</span></label>
+  <p class="muted" data-i18n="optAutoUpdateHelp">Signed versions only, never during a cast.</p>
+  <p class="muted" id="autoUpdOff" hidden></p>
+  <h2 data-i18n="optQualityHead">Quality Preference Order</h2>
+  <p class="muted" data-i18n="optQualityHelp">When "Best available" is selected, choose streams using this priority order instead of blindly picking the highest pixel count (avoids 8K stutters on Quest 2/VR headsets).</p>
+  <label class="field-label" for="qualityPrefGlobal" data-i18n="optQualityGlobalLabel">Global quality priority</label>
+  <input id="qualityPrefGlobal" type="text" spellcheck="false" placeholder="6K, 5K, 4K, 1440p, 1080p, 720p, 8K, 480p, 360p, 240p">
+  <div class="btn-row" style="margin-top:6px; flex-wrap:wrap;">
+    <button id="qualPresetVr" type="button" class="ghost" style="font-size:11px; padding:5px 8px;">6K VR First (6K &gt; 5K &gt; 4K &gt; 1440p &gt; 1080p &gt; 720p)</button>
+    <button id="qualPresetMax" type="button" class="ghost" style="font-size:11px; padding:5px 8px;">Max Available</button>
+    <button id="qualPreset1080" type="button" class="ghost" style="font-size:11px; padding:5px 8px;">Full HD (1080p First)</button>
+  </div>
+  <label class="field-label" style="margin-top:14px;" data-i18n="optQualitySitesLabel">Site-Specific Quality Priorities</label>
+  <div id="siteQualTable" style="margin-bottom:8px; display:flex; flex-direction:column; gap:6px;"></div>
+  <div class="trow" style="gap:6px; margin-top:6px;">
+    <input id="newSiteDomain" type="text" placeholder="vrporn.com" style="flex:1;">
+    <input id="newSitePref" type="text" placeholder="6K, 5K, 4K, 1440p, 1080p, 720p" style="flex:2;">
+    <button id="addSiteQualBtn" type="button" class="ghost" style="padding:7px 12px; font-size:12px;">+ Add Site</button>
+  </div>
   <h2 data-i18n="optDeviceHead">Device & Streaming Preferences</h2>
   <p class="muted" data-i18n="optDeviceHelp">Fine-tune stream delivery format and device profile compatibility.</p>
   <label class="field-label" for="deviceProfile" data-i18n="optProfileLabel">Target device profile</label>
@@ -86,6 +118,27 @@
   </select>
   <label class="opt"><input id="forceHls" type="checkbox"> <span data-i18n="optForceHls">Force direct HLS streaming on DLNA devices (avoids MP4 disk spooling)</span></label>
   <p class="muted" data-i18n="optForceHlsHelp">Recommended for VR players (e.g. 4XVR) and modern smart TVs that support HLS playlists natively.</p>
+  <label class="opt"><input id="defaultAppendMode" type="checkbox"> <span data-i18n="optDefaultAppendMode">Append Mode by default for Video Queue (combines into a single timeline)</span></label>
+  <p class="muted" data-i18n="optDefaultAppendModeHelp">When enabled, queued videos are merged into one continuous video. Recommended for Oculus Quest (4XVR) so the whole queue plays seamlessly without needing in-headset track switching.</p>
+  <label class="field-label" for="libFilterDur" data-i18n="optTrailerFilterLabel">Detected videos filter</label>
+  <select id="libFilterDur">
+    <option value="0" data-i18n="libFilterAll">All videos</option>
+    <option value="60" data-i18n="libFilter1m">Hide &lt; 1 min</option>
+    <option value="180" data-i18n="libFilter3m">Hide &lt; 3 min (Trailers)</option>
+    <option value="300" data-i18n="libFilter5m">Hide &lt; 5 min</option>
+  </select>
+  <p class="muted" data-i18n="optTrailerFilterHelp">Automatically filters out short trailers, samples, and promotional clips from the detected media list.</p>
+  <label class="field-label" for="deliveryStrategy" data-i18n="optStrategyLabel">Delivery strategy override</label>
+  <select id="deliveryStrategy">
+    <option value="auto" data-i18n="optStrategyAuto">Auto-negotiate (recommended)</option>
+    <option value="direct-url">Direct CDN handoff (0% CPU/RAM)</option>
+    <option value="proxied-hls">Proxied HLS + Read-Ahead SegmentCache</option>
+    <option value="stitched-mp4">Virtual Stitched MP4 (fMP4 on 4XVR)</option>
+    <option value="dash-mpd">Dynamic DASH Manifest (Google Cast)</option>
+    <option value="remux-hls">Real-time MPEG-TS Remux</option>
+    <option value="live-pipe">Live MPEG-TS Pipe</option>
+  </select>
+  <p class="muted" data-i18n="optStrategyHelp">Overrides the delivery engine to pin a single strategy for testing, or leaves on auto-negotiate.</p>
   <h2 data-i18n="optLogsHead">Logging & Diagnostics</h2>
   <p class="muted" data-i18n="optLogsHelp">Configure helper log level or inspect real-time background diagnostics.</p>
   <label class="field-label" for="logLevel" data-i18n="optLogLevelLabel">Helper log level</label>

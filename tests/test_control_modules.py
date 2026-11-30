@@ -116,21 +116,18 @@ class TestControlModules(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["qualities"], ["1080p", "720p"])
 
-    def test_build_cast_args_with_src_flags(self):
+    def test_build_cast_args_hands_over_the_source(self):
         args = build_cast_args(
             url="https://example.com/stream.m3u8",
             device="192.168.1.50",
-            src_kind="hls",
-            src_vod=True,
-            src_ll=False,
+            source_file="/tmp/slc-source.json",
         )
-        self.assertIn("--src-kind", args)
-        self.assertIn("hls", args)
-        self.assertIn("--src-vod", args)
-        self.assertNotIn("--src-ll", args)
+        self.assertEqual(args[args.index("--source") + 1], "/tmp/slc-source.json")
+        self.assertNotIn("--media-url", args)
+        self.assertNotIn("--src-kind", args)
 
     def test_classify_stream_model_attributes(self):
-        from helper.streaming_lan_cast.servers.hls_proxy import _classify_stream
+        from helper.streaming_lan_cast.media.probe import classify_stream as _classify_stream
         # Pass empty list or non-resolving url
         model = _classify_stream(["https://example.com/test.m3u8"], {}, probe_media=False)
         self.assertIn("kind", model)
@@ -148,12 +145,12 @@ class TestControlModules(unittest.TestCase):
         self.assertIn("Generic Media Receiver", profiles)
 
         p_quest = DeviceProfileRegistry.get("Oculus Quest (4XVR / VR Player)")
-        self.assertTrue(p_quest.can_dlna_hls_vod)
+        self.assertTrue(p_quest.hls_vod)
         self.assertTrue(p_quest.needs_clean_url)
 
         p_sony = DeviceProfileRegistry.get("sony bravia tv")
         self.assertEqual(p_sony.name, "Sony Bravia TV")
-        self.assertTrue(p_sony.can_dlna_hls_vod)
+        self.assertTrue(p_sony.hls_vod)
 
         p_default = DeviceProfileRegistry.get("Unknown Device XYZ")
         self.assertEqual(p_default.name, "Generic Media Receiver")

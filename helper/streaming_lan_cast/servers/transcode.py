@@ -10,8 +10,10 @@ import time
 import urllib.parse
 import urllib.request
 
-from ..config import NO_WINDOW
+from ..config import NO_WINDOW, _PROXY_STATS
+from ..core.pacer import NullPacer, PacerBase
 from ..utils import _ffmpeg_bin, _PDEATHSIG, log
+from .fetch import FetchClient
 
 
 def _hls_video_codec(url, hdr_map):
@@ -27,9 +29,9 @@ def _hls_video_codec(url, hdr_map):
         if "avc1" in s or "avc3" in s or "avcc" in s:
             return "h264"
         return ""
+    client = FetchClient(NullPacer(), default_headers=dict(hdr_map or {}))
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=hdr_map), timeout=10) as r:
-            txt = r.read(1000000).decode("utf-8", "replace")
+        txt = client.fetch_bytes(url, timeout=10, max_bytes=1000000).decode("utf-8", "replace")
     except Exception:
         return ""
     if "#EXT-X-STREAM-INF" in txt:                       # master: the CODECS attribute names the codec
@@ -40,10 +42,7 @@ def _hls_video_codec(url, hdr_map):
         return ""
     try:
         init = urllib.parse.urljoin(url, m.group(1))
-        hd = dict(hdr_map)
-        hd["Range"] = "bytes=0-8191"
-        with urllib.request.urlopen(urllib.request.Request(init, headers=hd), timeout=10) as r:
-            head = r.read(8192)
+        head = client.fetch_bytes(init, headers={"Range": "bytes=0-8191"}, timeout=10, max_bytes=8192)
         return _name(head.decode("latin1", "replace"))
     except Exception:
         return ""
@@ -53,9 +52,9 @@ def _hls_media_parts(url, hdr_map):
     """Resolve an HLS url to its media playlist and return (init_url, [(start_s, seg_url), ...]) with
     URIs absolute and each segment's cumulative start time (following one master -> variant hop). The
     raw byte fetch works for any segment naming."""
+    client = FetchClient(NullPacer(max_bytes=5 * 1024 * 1024), default_headers=dict(hdr_map or {}))
     def _get(u):
-        with urllib.request.urlopen(urllib.request.Request(u, headers=hdr_map), timeout=15) as r:
-            return r.read(4000000).decode("utf-8", "replace")
+        return client.fetch_bytes(u, timeout=15, max_bytes=4000000).decode("utf-8", "replace")
     txt = _get(url)
     if "#EXT-X-STREAM-INF" in txt and "#EXTINF" not in txt:
         for ln in txt.splitlines():
@@ -81,7 +80,7 @@ def _hls_media_parts(url, hdr_map):
     return init, segs
 
 
-def _start_transcode_h264(url, hdr_map, tmpdir, begin=0):
+def _start_transcode_h264(url, hdr_map, tmpdir, begin=0, max_height=0, pacer=None):
     """Transcode an HLS source a Cast target can't decode (e.g. AV1) into growing H.264+AAC fMP4 HLS in
     tmpdir, as SEPARATE audio and video renditions (init_v/seg_v_* and init_a/seg_a_*), cut on a 4s
     forced-keyframe cadence so segment numbers map to absolute time. The renditions have to stay
@@ -115,6 +114,7 @@ def _start_transcode_h264(url, hdr_map, tmpdir, begin=0):
     cmd = [ff, "-nostdin", "-loglevel", "error", "-y",
            "-i", "pipe:0",
            "-map", "0:v:0?", "-map", "0:a:0?",
+           *(["-vf", f"scale=-2:'min(ih,{int(max_height)})'"] if max_height else []),   # the receiver's height limit
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
            "-profile:v", "high", "-level:v", "4.0",         # pin the codec so the master's CODECS matches (avc1.640028)
            "-force_key_frames", "expr:gte(t,n_forced*4)",   # a keyframe every 4s -> uniform 4s segments
@@ -134,14 +134,18 @@ def _start_transcode_h264(url, hdr_map, tmpdir, begin=0):
     fflog.close()
 
     def _feed():
+        client = FetchClient(pacer=pacer or NullPacer(), default_headers=dict(hdr_map or {}))
         try:
-            for u in ([init_url] if init_url else []) + seg_urls:
+            items = []
+            if init_url:
+                items.append((None, init_url))
+            for st, su in segs[k0:]:
+                items.append((st, su))
+            for start_s, u in items:
                 data = None
                 for _ in range(3):
                     try:
-                        with urllib.request.urlopen(urllib.request.Request(u, headers=hdr_map),
-                                                    timeout=30) as r:
-                            data = r.read()
+                        data = client.fetch_bytes(u, timeout=30, media_t=start_s)
                         break
                     except Exception:
                         time.sleep(1)
@@ -162,9 +166,9 @@ def _hls_duration(url, hdr_map):
     """Total duration (seconds) of an HLS VOD, summing the media playlist's #EXTINF (following one
     master -> variant hop). 0 if unknown. Used to declare a transcode's full timeline up front so the
     receiver shows the duration and a seek bar immediately, before the transcode has finished."""
+    client = FetchClient(NullPacer(max_bytes=5 * 1024 * 1024), default_headers=dict(hdr_map or {}))
     def _get(u):
-        with urllib.request.urlopen(urllib.request.Request(u, headers=hdr_map), timeout=10) as r:
-            return r.read(4000000).decode("utf-8", "replace")
+        return client.fetch_bytes(u, timeout=10, max_bytes=4000000).decode("utf-8", "replace")
     try:
         txt = _get(url)
         if "#EXT-X-STREAM-INF" in txt and "#EXTINF" not in txt:   # master -> follow the first variant
@@ -178,7 +182,7 @@ def _hls_duration(url, hdr_map):
         return 0
 
 
-def _make_transcode_server(root, duration, source_url, hdr_map, seg_dur=4, tv="", state=None):
+def _make_transcode_server(root, duration, source_url, hdr_map, seg_dur=4, tv="", state=None, pacer=None):
     """Serve an on-the-fly transcode as seekable VOD. The receiver loads /manifest.mpd, a static DASH
     MPD declaring the full duration up front (instant total time + seek bar) with SegmentTemplate
     mapping segment N of each track to [N*seg_dur, (N+1)*seg_dur); DASH is the delivery the receiver's
@@ -274,7 +278,9 @@ def _make_transcode_server(root, duration, source_url, hdr_map, seg_dur=4, tv=""
                 return
             nd = os.path.join(root, f"e{int(t_abs)}")
             os.makedirs(nd, exist_ok=True)
-            tc = _start_transcode_h264(source_url, hdr_map, nd, begin=t_abs)
+            tc = _start_transcode_h264(source_url, hdr_map, nd, begin=t_abs,
+                                       max_height=(state or {}).get("max_height", 0),
+                                       pacer=pacer)
             if tc:
                 try:
                     if alive:
@@ -365,13 +371,17 @@ def _make_transcode_server(root, duration, source_url, hdr_map, seg_dur=4, tv=""
             self._cors([("Content-Length", str(len(body)))])
             self.end_headers()
             self.wfile.write(body)
+            _PROXY_STATS["bytes_served"] += len(body)
 
         def do_GET(self):
             if self.client_address[0] not in (tv, "127.0.0.1"):
                 self.send_error(403)
                 return
             p = self.path.split("?", 1)[0]
-            if p.endswith("manifest.mpd"):
+            m_id = re.match(r"^/[0-9a-f]{8}(/.*)$", p)
+            if m_id:
+                p = m_id.group(1)
+            if p.endswith("manifest.mpd") or p.endswith(".mpd"):
                 if not _dbg["pl"]:
                     _dbg["pl"] = True
                     log(f"transcode: receiver fetched the manifest ({nseg} segs, {int(duration)}s) "

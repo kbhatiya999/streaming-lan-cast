@@ -76,6 +76,8 @@ class TestCoreEnumsAndModels(unittest.TestCase):
             "name": "AirScreen",
             "title": "Cool Stream",
             "quality": "1080p",
+            "strategy": "",
+            "queue_mode": "playlist",
         })
 
         full_d = st.to_dict()

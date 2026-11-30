@@ -1,0 +1,402 @@
+[cast] TV AVTransport: http://192.168.50.62:45625/upnp/dev/c3e2d02d-a296-35b3-ba69-2806859551f0/svc/upnp-org/AVTransport/action
+[cast] profile: Oculus Quest (4XVR / VR Player) (override 'Oculus Quest (4XVR / VR Player)') transport=dlna can_dash=False can_hls=True clean_url=True separate_audio=True hls_vod=True hls_fmp4=False vcodecs=['av1', 'avc', 'hevc'] acodecs=['aac'] max_height=any ll=True
+[cast] vpn: up: through utun5, no IPv6 route
+[cast] engine: source from the control server: hls vod 4 renditions (1080p, 720p, 480p, 240p) [av1] fmp4 auth=Origin,Referer,User-Agent; cast 1080p AV1 fMP4
+[cast] pacer: active limit 180s ahead of playback
+[media] casting the control layer's choice (1080p AV1 fMP4)
+[media] source video codecs ['av1']; device decodes ['av1', 'avc', 'hevc']
+[cast] strategies: candidates seekable-file
+[cast] strategies: declined transcode-h264 (serves DASH to a Cast receiver); dash-mpd (receiver doesn't play DASH); remux-hls (reads-ahead not allowed on faphouse.com (config.ini [site_allow])); hls-ts (AV1 doesn't travel in MPEG-TS); proxied-hls (receiver rejects fMP4 playlists (hls_fmp4=False)); file-remux (reads-ahead not allowed on faphouse.com (config.ini [site_allow])); file-proxy (needs a progressive file); live-pipe (for a stream only streamlink can produce)
+[cast] fetch: media requests use the browser's TLS/HTTP2 fingerprint (curl_cffi)
+[media] synthesizing a stitched MP4 from 526 fMP4 segments
+[cast] stitch: sizes reserved from the declared peak (1.4 Mbit/s x1.25): 526 segments, 449 MB with padding; no measuring
+[cast] stitch: StitchedMp4Server active at http://192.168.50.211:8088/a2a932cd/indian-girl-having-threesome-sex-in-hotel-room-ft-rahul-by-m.mp4 (size 428.3 MB)
+[cast] engine: session = generic / seekable-file, timeline vod (popup offers seek), 1080p AV1 fMP4
+[cast] keeping the computer awake (active)
+[cast] SetAVTransportURI ...
+[dlna] SetAVTransportURI http://192.168.50.211:8088/a2a932cd/indian-girl-having-threesome-sex-in-hotel-room-ft-rahul-by-m.mp4 title='Indian Girl Having Threesome Sex in Hotel Room ft. Rahul by Mood X VIP: In Hindi, Desi, Missionary, Teen (18+), Couple Porn | Faphouse'
+[cast] stitch: GET range=none from 192.168.50.62
+[cast] Play ...
+[dlna] pushed (on-demand). Ctrl+C stops playback.
+[dlna] renderer state - -> PLAYING
+[dlna] position 00:00:05 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-1-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-2-v1-a1.m4s
+[cast] stitch: GET range=bytes=250609664-449100528 from 192.168.50.62
+[cast] pacer: .../seg-294-v1-a1.m4s at 1172.0s is 1157.2s ahead of playback (14.8s); waiting 8.0s
+[dlna] position 00:19:38 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-3-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-4-v1-a1.m4s
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] segment_cache: evicted LRU segment seg-5-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-6-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-7-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-8-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-9-v1-a1.m4s
+[dlna] position 00:19:42 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-10-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-11-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-12-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-294-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-295-v1-a1.m4s
+[dlna] position 00:19:53 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-296-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-297-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-298-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-299-v1-a1.m4s
+[cast] stitch: GET range=bytes=278921216-449100528 from 192.168.50.62
+[cast] segment_cache: evicted LRU segment seg-300-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-301-v1-a1.m4s
+[dlna] position 00:21:48 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-302-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-303-v1-a1.m4s
+[cast] stitch: last 66s: 2 requests, segments 0-308 (28 distinct), 21.0 MB served, cache 27 hits / 31 misses
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] segment_cache: evicted LRU segment seg-304-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-305-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-306-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-307-v1-a1.m4s
+[dlna] position 00:21:55 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-308-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-327-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-328-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-309-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-329-v1-a1.m4s
+[dlna] position 00:22:05 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-330-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-331-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-332-v1-a1.m4s
+[cast] stitch: GET range=bytes=335544320-449100528 from 192.168.50.62
+[cast] pacer: .../seg-393-v1-a1.m4s at 1568.0s is 236.3s ahead of playback (1331.7s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-333-v1-a1.m4s
+[dlna] position 00:26:13 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-334-v1-a1.m4s
+[cast] stitch: last 31s: 1 requests, segments 326-341 (16 distinct), 11.9 MB served, cache 41 hits / 45 misses
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] stitch: GET range=bytes=335544320-449100528 from 192.168.50.62
+[cast] segment_cache: evicted LRU segment seg-335-v1-a1.m4s
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] segment_cache: evicted LRU segment seg-336-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-337-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-338-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-339-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-340-v1-a1.m4s
+[dlna] position 00:26:16 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-341-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-342-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-393-v1-a1.m4s
+[dlna] position 00:26:27 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-394-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-395-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-396-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-397-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-398-v1-a1.m4s
+[dlna] position 00:01:00 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-399-v1-a1.m4s
+[cast] pacer: media at 1628.0s is 1566.3s ahead of playback (61.7s); waiting 8.0s
+[cast] pacer: .../seg-408-v1-a1.m4s at 1628.0s is 1566.3s ahead of playback (61.7s); waiting 8.0s
+[cast] stitch: GET range=bytes=12582912-449100528 from 192.168.50.62
+[cast] segment_cache: evicted LRU segment seg-400-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-401-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-402-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-403-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-404-v1-a1.m4s
+[cast] pacer: media at 1632.0s is 1570.6s ahead of playback (61.4s); waiting 8.0s
+[cast] pacer: .../seg-409-v1-a1.m4s at 1632.0s is 1570.6s ahead of playback (61.4s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-405-v1-a1.m4s
+[cast] stitch: GET range=bytes=8388608-449100528 from 192.168.50.62
+[cast] segment_cache: evicted LRU segment seg-406-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-407-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-15-v1-a1.m4s
+[cast] stitch: last 60s: 2 requests, segments 14-392 (8 distinct), 4.3 MB served, cache 62 hits / 70 misses
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] segment_cache: evicted LRU segment seg-16-v1-a1.m4s
+[dlna] position 00:03:30 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-17-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-18-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-408-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-19-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-20-v1-a1.m4s
+[cast] stitch: GET range=bytes=15728640-449100528 from 192.168.50.62
+[cast] segment_cache: evicted LRU segment seg-10-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-21-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-11-v1-a1.m4s
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] segment_cache: evicted LRU segment seg-12-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-409-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-13-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-14-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-15-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-16-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-19-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-17-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-20-v1-a1.m4s
+[dlna] position 00:03:30 / 00:35:02 (unchanged for 30s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-21-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-22-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-23-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-24-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-25-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-26-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-27-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-28-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-29-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-30-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-31-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-32-v1-a1.m4s
+[dlna] position 00:03:30 / 00:35:02 (unchanged for 60s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-33-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-34-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-35-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-36-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-37-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-38-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-39-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-40-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-41-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-42-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-43-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-44-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-45-v1-a1.m4s
+[dlna] position 00:03:30 / 00:35:02 (unchanged for 90s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-46-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-47-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-48-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-49-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-50-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-51-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-52-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-53-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-54-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-55-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-56-v1-a1.m4s
+[dlna] position 00:03:30 / 00:35:02 (unchanged for 120s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-57-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-58-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-59-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-60-v1-a1.m4s
+[cast] stitch: GET range=bytes=57671680-449100528 from 192.168.50.62
+[cast] segment_cache: prefetch error for seg-69-v1-a1.m4s: Failed to perform, curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 15 seconds. See https://curl.se/libcurl/c/libcurl-errors.html first for more details.
+[dlna] position 00:03:30 / 00:35:02 (unchanged for 150s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-61-v1-a1.m4s
+[cast] stitch: last 162s: 3 requests, segments 9-408 (27 distinct), 18.0 MB served, cache 119 hits / 129 misses
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] segment_cache: evicted LRU segment seg-62-v1-a1.m4s
+[dlna] position 00:03:37 / 00:35:02
+[dlna] position 00:03:40 / 00:35:02
+[dlna] position 00:03:44 / 00:35:02
+[dlna] position 00:03:40 / 00:35:02
+[dlna] position 00:03:48 / 00:35:02
+[dlna] position 00:03:52 / 00:35:02
+[dlna] position 00:03:51 / 00:35:02
+[dlna] position 00:03:52 / 00:35:02
+[dlna] position 00:04:01 / 00:35:02
+[dlna] position 00:04:04 / 00:35:02
+[dlna] position 00:04:02 / 00:35:02
+[dlna] position 00:04:09 / 00:35:02
+[cast] stitch: GET range=bytes=408944640-449100528 from 192.168.50.62
+[cast] pacer: .../seg-479-v1-a1.m4s at 1912.0s is 1654.7s ahead of playback (257.3s); waiting 8.0s
+[dlna] position 00:31:59 / 00:35:02
+[cast] stitch: GET range=bytes=347078656-449100528 from 192.168.50.62
+[cast] segment_cache: evicted LRU segment seg-63-v1-a1.m4s
+[cast] stitch: last 155s: 2 requests, segments 18-478 (53 distinct), 41.2 MB served, cache 120 hits / 131 misses
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[dlna] position 00:26:52 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-64-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-65-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-66-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-67-v1-a1.m4s
+[dlna] position 00:26:59 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-68-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-69-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-70-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-479-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-407-v1-a1.m4s
+[cast] stitch: GET range=bytes=57671680-449100528 from 192.168.50.62
+[dlna] position 00:01:30 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-408-v1-a1.m4s
+[cast] pacer: media at 1664.0s is 1573.6s ahead of playback (90.4s); waiting 8.0s
+[cast] pacer: .../seg-417-v1-a1.m4s at 1664.0s is 1573.6s ahead of playback (90.4s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-409-v1-a1.m4s
+[cast] pacer: media at 272.0s is 181.4s ahead of playback (90.6s); waiting 1.4s
+[cast] pacer: .../seg-69-v1-a1.m4s at 272.0s is 181.4s ahead of playback (90.6s); waiting 1.4s
+[cast] segment_cache: evicted LRU segment seg-410-v1-a1.m4s
+[cast] pacer: media at 276.0s is 181.7s ahead of playback (94.3s); waiting 1.7s
+[cast] pacer: .../seg-70-v1-a1.m4s at 276.0s is 181.7s ahead of playback (94.3s); waiting 1.7s
+[cast] segment_cache: evicted LRU segment seg-411-v1-a1.m4s
+[cast] pacer: media at 280.0s is 181.7s ahead of playback (98.3s); waiting 1.7s
+[cast] pacer: .../seg-71-v1-a1.m4s at 280.0s is 181.7s ahead of playback (98.3s); waiting 1.7s
+[cast] stitch: GET range=bytes=66060288-449100528 from 192.168.50.62
+[cast] pacer: .../seg-78-v1-a1.m4s at 308.0s is 209.6s ahead of playback (98.4s); waiting 8.0s
+[dlna] position 00:05:15 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-412-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-413-v1-a1.m4s
+[cast] stitch: last 35s: 1 requests, segments 406-416 (11 distinct), 8.0 MB served, cache 129 hits / 147 misses
+[cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+[cast] segment_cache: evicted LRU segment seg-414-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-415-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-416-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-68-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-69-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-70-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-71-v1-a1.m4s
+[dlna] position 00:05:19 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-417-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-72-v1-a1.m4s
+[dlna] position 00:05:30 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-78-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-79-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-80-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-81-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-82-v1-a1.m4s
+[dlna] position 00:05:40 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-83-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-84-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-85-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-86-v1-a1.m4s
+[dlna] position 00:05:51 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-87-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-88-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-89-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-90-v1-a1.m4s
+[dlna] position 00:06:01 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-91-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-92-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-93-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-94-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-95-v1-a1.m4s
+[dlna] position 00:06:12 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-96-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-97-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-98-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-99-v1-a1.m4s
+[dlna] position 00:06:22 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-100-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-101-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-102-v1-a1.m4s
+[dlna] position 00:06:33 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-103-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-104-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-105-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-106-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-107-v1-a1.m4s
+[dlna] position 00:06:43 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-108-v1-a1.m4s
+[cast] stitch: a segment (899184 bytes) is bigger than its reserved slot (854591); the site exceeds its declared peak bitrate, so this part of the video will be damaged. Measure this site instead ([site_allow] measures).
+[cast] segment_cache: evicted LRU segment seg-109-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-110-v1-a1.m4s
+[dlna] position 00:06:54 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-111-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-112-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-113-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-114-v1-a1.m4s
+[dlna] position 00:07:04 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-115-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-116-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-117-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-118-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-119-v1-a1.m4s
+[dlna] position 00:07:15 / 00:35:02
+[cast] segment_cache: evicted LRU segment seg-120-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-121-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-122-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-123-v1-a1.m4s
+[cast] pacer: held back 16 times, longest 8.0s, peak 1654.7s ahead
+gment seg-66-v1-a1.m4s
+09:34:33 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-67-v1-a1.m4s
+09:34:35 [45339] [INFO] [slc.dlna] position 00:26:59 / 00:35:02
+09:34:35 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-68-v1-a1.m4s
+09:34:37 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-69-v1-a1.m4s
+09:34:39 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-70-v1-a1.m4s
+09:34:41 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-479-v1-a1.m4s
+09:34:44 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-407-v1-a1.m4s
+09:34:44 [45339] [DEBUG] [slc.cast] stitch: GET range=bytes=57671680-449100528 from 192.168.50.62
+09:34:46 [45339] [INFO] [slc.dlna] position 00:01:30 / 00:35:02
+09:34:46 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-408-v1-a1.m4s
+09:34:46 [45339] [DEBUG] [slc.cast] pacer: media at 1664.0s is 1573.6s ahead of playback (90.4s); waiting 8.0s
+09:34:46 [45339] [DEBUG] [slc.cast] pacer: .../seg-417-v1-a1.m4s at 1664.0s is 1573.6s ahead of playback (90.4s); waiting 8.0s
+09:34:46 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-409-v1-a1.m4s
+09:34:46 [45339] [DEBUG] [slc.cast] pacer: media at 272.0s is 181.4s ahead of playback (90.6s); waiting 1.4s
+09:34:46 [45339] [DEBUG] [slc.cast] pacer: .../seg-69-v1-a1.m4s at 272.0s is 181.4s ahead of playback (90.6s); waiting 1.4s
+09:34:50 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-410-v1-a1.m4s
+09:34:50 [45339] [DEBUG] [slc.cast] pacer: media at 276.0s is 181.7s ahead of playback (94.3s); waiting 1.7s
+09:34:50 [45339] [DEBUG] [slc.cast] pacer: .../seg-70-v1-a1.m4s at 276.0s is 181.7s ahead of playback (94.3s); waiting 1.7s
+09:34:54 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-411-v1-a1.m4s
+09:34:54 [45339] [DEBUG] [slc.cast] pacer: media at 280.0s is 181.7s ahead of playback (98.3s); waiting 1.7s
+09:34:54 [45339] [DEBUG] [slc.cast] pacer: .../seg-71-v1-a1.m4s at 280.0s is 181.7s ahead of playback (98.3s); waiting 1.7s
+09:34:54 [45339] [DEBUG] [slc.cast] stitch: GET range=bytes=66060288-449100528 from 192.168.50.62
+09:34:54 [45339] [DEBUG] [slc.cast] pacer: .../seg-78-v1-a1.m4s at 308.0s is 209.6s ahead of playback (98.4s); waiting 8.0s
+09:34:56 [45339] [INFO] [slc.dlna] position 00:05:15 / 00:35:02
+09:35:00 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-412-v1-a1.m4s
+09:35:00 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-413-v1-a1.m4s
+09:35:00 [45339] [INFO] [slc.cast] stitch: last 35s: 1 requests, segments 406-416 (11 distinct), 8.0 MB served, cache 129 hits / 147 misses
+09:35:00 [45339] [DEBUG] [slc.cast] stitch: 192.168.50.62 closed the connection (ConnectionResetError)
+09:35:02 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-414-v1-a1.m4s
+09:35:04 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-415-v1-a1.m4s
+09:35:07 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-416-v1-a1.m4s
+09:35:09 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-68-v1-a1.m4s
+09:35:12 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-69-v1-a1.m4s
+09:35:14 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-70-v1-a1.m4s
+09:35:16 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-71-v1-a1.m4s
+09:35:17 [45339] [INFO] [slc.dlna] position 00:05:19 / 00:35:02
+09:35:18 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-417-v1-a1.m4s
+09:35:21 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-72-v1-a1.m4s
+09:35:27 [45339] [INFO] [slc.dlna] position 00:05:30 / 00:35:02
+09:35:28 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-78-v1-a1.m4s
+09:35:30 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-79-v1-a1.m4s
+09:35:33 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-80-v1-a1.m4s
+09:35:35 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-81-v1-a1.m4s
+09:35:37 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-82-v1-a1.m4s
+09:35:38 [45339] [INFO] [slc.dlna] position 00:05:40 / 00:35:02
+09:35:42 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-83-v1-a1.m4s
+09:35:44 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-84-v1-a1.m4s
+09:35:46 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-85-v1-a1.m4s
+09:35:48 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-86-v1-a1.m4s
+09:35:48 [45339] [INFO] [slc.dlna] position 00:05:51 / 00:35:02
+09:35:51 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-87-v1-a1.m4s
+09:35:53 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-88-v1-a1.m4s
+09:35:55 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-89-v1-a1.m4s
+09:35:58 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-90-v1-a1.m4s
+09:35:59 [45339] [INFO] [slc.dlna] position 00:06:01 / 00:35:02
+09:36:00 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-91-v1-a1.m4s
+09:36:02 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-92-v1-a1.m4s
+09:36:05 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-93-v1-a1.m4s
+09:36:07 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-94-v1-a1.m4s
+09:36:09 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-95-v1-a1.m4s
+09:36:09 [45339] [INFO] [slc.dlna] position 00:06:12 / 00:35:02
+09:36:11 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-96-v1-a1.m4s
+09:36:14 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-97-v1-a1.m4s
+09:36:16 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-98-v1-a1.m4s
+09:36:18 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-99-v1-a1.m4s
+09:36:20 [45339] [INFO] [slc.dlna] position 00:06:22 / 00:35:02
+09:36:25 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-100-v1-a1.m4s
+09:36:27 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-101-v1-a1.m4s
+09:36:29 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-102-v1-a1.m4s
+09:36:30 [45339] [INFO] [slc.dlna] position 00:06:33 / 00:35:02
+09:36:32 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-103-v1-a1.m4s
+09:36:34 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-104-v1-a1.m4s
+09:36:36 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-105-v1-a1.m4s
+09:36:38 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-106-v1-a1.m4s
+09:36:41 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-107-v1-a1.m4s
+09:36:41 [45339] [INFO] [slc.dlna] position 00:06:43 / 00:35:02
+09:36:45 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-108-v1-a1.m4s
+09:36:47 [45339] [ERROR] [slc.cast] stitch: a segment (899184 bytes) is bigger than its reserved slot (854591); the site exceeds its declared peak bitrate, so this part of the video will be damaged. Measure this site instead ([site_allow] measures).
+09:36:47 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-109-v1-a1.m4s
+09:36:50 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-110-v1-a1.m4s
+09:36:51 [45339] [INFO] [slc.dlna] position 00:06:54 / 00:35:02
+09:36:52 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-111-v1-a1.m4s
+09:36:55 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-112-v1-a1.m4s
+09:36:57 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-113-v1-a1.m4s
+09:37:00 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-114-v1-a1.m4s
+09:37:02 [45339] [INFO] [slc.dlna] position 00:07:04 / 00:35:02
+09:37:02 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-115-v1-a1.m4s
+09:37:04 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-116-v1-a1.m4s
+09:37:06 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-117-v1-a1.m4s
+09:37:09 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-118-v1-a1.m4s
+09:37:11 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-119-v1-a1.m4s
+09:37:12 [45339] [INFO] [slc.dlna] position 00:07:15 / 00:35:02
+09:37:13 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-120-v1-a1.m4s
+09:37:16 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-121-v1-a1.m4s
+09:37:18 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-122-v1-a1.m4s
+09:37:20 [45339] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-123-v1-a1.m4s
+09:37:21 [45339] [INFO] [slc.cast] pacer: held back 16 times, longest 8.0s, peak 1654.7s ahead

@@ -40,7 +40,7 @@ class TestSettings(unittest.TestCase):
         self.assertFalse(settings.playback.low_latency)
         self.assertEqual(settings.device.h264_max_height, 1088)
         self.assertFalse(settings.device.force_hls)
-        self.assertEqual(settings.helper_version, "0.5.17")
+        self.assertEqual(settings.helper_version, "0.6.0")
 
     def test_config_ini_parsing(self):
         """Verifies parsing all sections from config.ini."""

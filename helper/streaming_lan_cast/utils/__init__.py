@@ -26,6 +26,7 @@ from .process import (
     _safe_unlink,
     _set_pdeathsig,
     _streamlink_cmd,
+    streamlink_has_plugin,
     _write_pidfile,
     _ytdlp_cmd,
     kill_previous_proxy,
@@ -40,6 +41,7 @@ from .state import (
     clear_cast_state,
     load_cast_state,
     save_cast_state,
+    write_cast_notice,
 )
 
 import logging
@@ -106,6 +108,7 @@ __all__ = [
     "_safe_unlink",
     "_set_pdeathsig",
     "_streamlink_cmd",
+    "streamlink_has_plugin",
     "_tcp_open",
     "_ver_at_least",
     "_write_header_config",
@@ -120,5 +123,6 @@ __all__ = [
     "log",
     "proxy_alive",
     "save_cast_state",
+    "write_cast_notice",
     "secure_token_file",
 ]

@@ -13,6 +13,7 @@ from ..config import (
     DLNA_VOD_CF,
     MIME,
     NO_WINDOW,
+    _PROXY_STATS,
     _PUSH,
 )
 from ..utils import (
@@ -107,6 +108,7 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
 
             def reader():
                 duds = 0
+                zero_kb_runs = 0
                 while not done.is_set():
                     state["gen"] += 1
                     errf = tempfile.TemporaryFile()
@@ -172,6 +174,7 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                             out.close()
                         except Exception:
                             pass
+                        err = ""
                         if seg < 100000 or not done.is_set():
                             try:
                                 errf.seek(0)
@@ -188,6 +191,28 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                             pass
                     if done.is_set():
                         break
+                    if seg == 0:
+                        zero_kb_runs += 1
+                    else:
+                        zero_kb_runs = 0
+
+                    drm_hit = bool(err and re.search(r"decrypt|drm|sample-aes", err, re.IGNORECASE))
+                    if drm_hit or zero_kb_runs >= 2:
+                        reason = "DRM-protected" if drm_hit else "consecutive 0 KB runs"
+                        log(f"proxy: streamlink stream cannot be cast ({reason}); stopping without restart")
+                        from ..utils import write_cast_notice
+                        if drm_hit:
+                            write_cast_notice("This stream is DRM-protected and can't be cast", code=451, fatal=True)
+                        else:
+                            write_cast_notice("The stream sent no data and can't be cast", code=502, fatal=True)
+                        from ..core.session_record import write_session
+                        write_session(
+                            result="failed",
+                            evidence="DRM-protected stream (SAMPLE-AES)" if drm_hit else "streamlink yielded 0 KB",
+                            metrics={"error": "DRM-protected" if drm_hit else "empty_stream"},
+                        )
+                        break
+
                     duds = duds + 1 if seg < 100000 else 0
                     if duds >= 40:
                         log("proxy: source not delivering; ending stream")
@@ -215,6 +240,7 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
                             self.wfile.write(c)
                             state["grand"] += len(c)
                         _PUSH["sent"] = state["grand"]
+                        _PROXY_STATS["bytes_served"] += sum(len(c) for c in out)
                     if time.monotonic() - told >= 60:
                         told = time.monotonic()
                         el = told - _PUSH["since"]
@@ -233,148 +259,3 @@ def make_handler(target, quality, sl_flags, extra_sl=(), tv="", hold=0.0, hold_r
 
     return LiveHandler
 
-
-class VodSpool:
-    """An on-demand source pulled once into a local file for seekable byte-range streaming."""
-    def __init__(self, cmd, path, remux=""):
-        self.path = path
-        self.size = 0
-        self.done = False
-        self.mime = ""
-        self.cv = threading.Condition()
-        threading.Thread(target=self._fill, args=(cmd, remux), daemon=True).start()
-
-    def _fill(self, cmd, remux):
-        errf = tempfile.TemporaryFile()
-        procs = []
-        try:
-            sl = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, creationflags=NO_WINDOW)
-            procs.append(sl)
-            out = sl.stdout
-            if remux:
-                ff = subprocess.Popen([remux, "-v", "error", "-nostdin", "-i", "pipe:0", "-c", "copy",
-                                       "-f", "mpegts", "pipe:1"],
-                                      stdin=sl.stdout, stdout=subprocess.PIPE, stderr=errf,
-                                      creationflags=NO_WINDOW)
-                sl.stdout.close()
-                procs.append(ff)
-                out = ff.stdout
-            with open(self.path, "wb") as f:
-                while True:
-                    chunk = out.read(188 * 350)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    f.flush()
-                    with self.cv:
-                        if not self.mime:
-                            self.mime = MIME if chunk[:1] == b"\x47" else "video/mp4"
-                        self.size += len(chunk)
-                        self.cv.notify_all()
-        except Exception as e:
-            log(f"vod: pulling the source failed: {type(e).__name__}: {str(e)[:80]}")
-        finally:
-            for proc in procs:
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    proc.kill()
-            with self.cv:
-                self.done = True
-                self.cv.notify_all()
-            if self.size:
-                log(f"vod: source pulled in full ({self.size // 1024}KB) into {self.path}")
-            else:
-                errf.seek(0)
-                tail = " | ".join(ln.strip() for ln in errf.read().decode("utf-8", "replace").splitlines()[-3:])
-                log(f"vod: the source delivered nothing: {tail[-240:]}")
-            errf.close()
-
-    def wait_past(self, pos, timeout=None):
-        with self.cv:
-            self.cv.wait_for(lambda: self.size > pos or self.done, timeout)
-            return self.size > pos
-
-
-def make_vod_handler(spool, tv=""):
-    seen = {"n": 0}
-
-    class VodHandler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"
-
-        def log_message(self, *a):
-            pass
-
-        def _foreign(self):
-            return self.client_address[0] not in (tv, "127.0.0.1")
-
-        def _head(self, code, extra):
-            self.send_response(code)
-            self.send_header("Content-Type", spool.mime or MIME)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("transferMode.dlna.org", "Streaming")
-            self.send_header("contentFeatures.dlna.org", DLNA_VOD_CF)
-            for k, v in extra:
-                self.send_header(k, v)
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-        def do_HEAD(self):
-            self._serve(head=True)
-
-        def do_GET(self):
-            self._serve(head=False)
-
-        def _serve(self, head):
-            if self._foreign():
-                self.send_error(403)
-                return
-            if not spool.wait_past(0, timeout=60):
-                self.send_error(503)
-                return
-            m = re.match(r"bytes=(\d*)-(\d*)$", (self.headers.get("Range") or "").strip())
-            if seen["n"] < 40:
-                seen["n"] += 1
-                log(f"vod: {self.command} {self.headers.get('Range') or 'whole file'} "
-                    f"({spool.size // 1024}KB on disk{', complete' if spool.done else ''})")
-            try:
-                if not (m and (m.group(1) or m.group(2))) or (m.group(1) == "0" and not spool.done):
-                    with spool.cv:
-                        whole = spool.done
-                        size = spool.size
-                    self._head(200, [("Content-Length", str(size))] if whole else [])
-                    if not head:
-                        self._send_from(0, None)
-                    return
-                a, b = m.group(1), m.group(2)
-                needed = (int(b) + 1) if b else float("inf")
-                spool.wait_past(needed, timeout=10)
-                size = spool.size
-                if not a:
-                    a, b = str(max(0, size - int(b))), ""
-                start = int(a)
-                if start >= size:
-                    self._head(416, [("Content-Range", f"bytes */{size}"), ("Content-Length", "0")])
-                    return
-                end = min(int(b) if b else size - 1, size - 1)
-                self._head(206, [("Content-Range", f"bytes {start}-{end}/{size}"),
-                                 ("Content-Length", str(end - start + 1))])
-                if not head:
-                    self._send_from(start, end)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-
-        def _send_from(self, pos, end):
-            with open(spool.path, "rb") as f:
-                f.seek(pos)
-                while end is None or pos <= end:
-                    if not spool.wait_past(pos) and end is None:
-                        return
-                    want = 65536 if end is None else min(65536, end - pos + 1)
-                    chunk = f.read(want)
-                    if not chunk:
-                        continue
-                    self.wfile.write(chunk)
-                    pos += len(chunk)
-
-    return VodHandler

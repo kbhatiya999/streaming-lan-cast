@@ -5,7 +5,7 @@ import os
 import re
 import time
 
-from ..config import DLNA_VOD_CF
+from ..config import DLNA_VOD_CF, _PROXY_STATS
 
 
 def _make_dir_server(root, tv=""):
@@ -18,6 +18,16 @@ def _make_dir_server(root, tv=""):
 
         def log_message(self, *a):
             pass
+
+        def translate_path(self, path):
+            clean = path.split("?", 1)[0]
+            m = re.match(r"^/[0-9a-f]{8}(/.*)$", clean)
+            if m:
+                clean = m.group(1)
+            if clean.endswith(".m3u8") and not os.path.exists(os.path.join(root, clean.lstrip("/"))):
+                if os.path.exists(os.path.join(root, "index.m3u8")):
+                    clean = "/index.m3u8"
+            return super().translate_path(clean)
 
         def guess_type(self, path):
             if path.endswith(".m3u8"):
@@ -85,6 +95,7 @@ def _make_dir_server(root, tv=""):
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
+                            _PROXY_STATS["bytes_served"] += len(chunk)
                             left -= len(chunk)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass

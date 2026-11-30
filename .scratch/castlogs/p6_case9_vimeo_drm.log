@@ -1,0 +1,13 @@
+[cast] profile: AirScreen Receiver (override 'AirScreen Receiver') transport=cast can_dash=True can_hls=True clean_url=False separate_audio=False hls_vod=False hls_fmp4=True vcodecs=['avc', 'vp9'] acodecs=['aac'] max_height=720 ll=False
+[cast] resolvers: selected [generic] for https://vimeo.com/76979871
+[cast] fetch: HTTP 403 from vimeo.com; retrying with browser fingerprint
+[cast] probe: page vod 0 renditions NOT CASTABLE:not-media
+[cast] resolver: https://vimeo.com/76979871 is not a media URL; trying streamlink
+[cast] streamlink: quality best -> 'best' --stream-sorting-excludes >720p60,>780p
+[cast] master: none for 8770374ffbd7512b/av/ccfaa6de/avf/5850de2a/media.m3u8 [media playlist]
+[cast] stream: media fmp4 vod vcodec=? enc=drm src=media.m3u8 -> reject:drm
+[cast] probe: hls vod 1 rendition (source) [avc] fmp4 enc=drm NOT CASTABLE:drm
+[cast] orchestrator: stream is DRM-protected; stopping
+605] [INFO] [slc.cast] stream: media fmp4 vod vcodec=? enc=drm src=media.m3u8 -> reject:drm
+03:06:19 [98605] [INFO] [slc.cast] probe: hls vod 1 rendition (source) [avc] fmp4 enc=drm NOT CASTABLE:drm
+03:06:19 [98605] [INFO] [slc.cast] orchestrator: stream is DRM-protected; stopping

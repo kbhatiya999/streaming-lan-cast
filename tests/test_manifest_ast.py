@@ -79,7 +79,7 @@ class TestManifestAST(unittest.TestCase):
         self.assertEqual(v_top.height, 1080)
         self.assertEqual(v_top.fps, 60)
         self.assertEqual(v_top.quality, "1080p60")
-        self.assertEqual(v_top.vcodec, "h264")
+        self.assertEqual(v_top.vcodec, "avc")
 
     def test_tag_parsing(self):
         tag = HlsTag.parse_line('#EXT-X-KEY:METHOD=AES-128,URI="https://keys/1.bin",IV=0x01')
@@ -113,7 +113,7 @@ class TestManifestRewriter(unittest.TestCase):
 
 class TestManifestVariants(unittest.TestCase):
     def test_codec_family(self):
-        self.assertEqual(codec_family("avc1.4d401f,mp4a.40.2"), "h264")
+        self.assertEqual(codec_family("avc1.4d401f,mp4a.40.2"), "avc")
         self.assertEqual(codec_family("hvc1.1.6.L93.B0"), "hevc")
         self.assertEqual(codec_family("av01.0.08M.08"), "av1")
         self.assertEqual(codec_family("vp09.00.50.08"), "vp9")
@@ -124,7 +124,7 @@ class TestManifestVariants(unittest.TestCase):
         # 720p has two renditions: H.264 (1200k) and AV1 (1500k).
         # H.264 should be preferred despite lower bitrate because _VCODEC_ORDER ranks h264 > av1 for receivers!
         v720 = [v for v in variants if v["height"] == 720][0]
-        self.assertEqual(v720["vcodec"], "h264")
+        self.assertEqual(v720["vcodec"], "avc")
         self.assertEqual(v720["url"], "https://cdn.example.com/720p/prog_index.m3u8")
 
     def test_prefer_h264_codec_url_and_dict(self):

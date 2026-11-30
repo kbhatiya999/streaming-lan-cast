@@ -3,7 +3,9 @@
 from dataclasses import dataclass, field
 import os
 import tempfile
-from typing import Dict, Optional
+from typing import Dict, List, Optional
+
+from .paths import slc_home
 
 
 @dataclass(slots=True, frozen=True)
@@ -24,6 +26,9 @@ class NetworkSettings:
     proxy_port: int = 8088
     dmr_port: int = 9197
     bind_host: str = "127.0.0.1"
+    vpn_only: bool = True          # renderers never fetch the internet themselves (the leak protection)
+    require_vpn: bool = False      # refuse internet requests while the VPN is down
+    guess_master_urls: bool = False  # try playlist names the page never asked for (404s a site can notice)
 
 
 @dataclass(slots=True, frozen=True)
@@ -36,6 +41,7 @@ class PlaybackSettings:
     low_latency: bool = False
     vod_pull_wait: int = 60
     insecure: bool = False
+    max_ahead_s: float = 180.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -55,18 +61,19 @@ class AppSettings:
     network: NetworkSettings = field(default_factory=NetworkSettings)
     playback: PlaybackSettings = field(default_factory=PlaybackSettings)
     device: DeviceSettings = field(default_factory=DeviceSettings)
+    site_allow: Dict[str, List[str]] = field(default_factory=dict)
 
     token_dir: str = field(
-        default_factory=lambda: os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
+        default_factory=slc_home
     )
     config_file: str = field(
         default_factory=lambda: os.path.join(
-            os.path.expanduser("~"), ".streaming-lan-cast", "config.ini"
+            slc_home(), "config.ini"
         )
     )
     token_file: str = field(
         default_factory=lambda: os.path.join(
-            os.path.expanduser("~"), ".streaming-lan-cast", "token"
+            slc_home(), "token"
         )
     )
     pid_file: str = field(
@@ -80,7 +87,7 @@ class AppSettings:
         )
     )
 
-    helper_version: str = "0.5.17"
+    helper_version: str = "0.6.0"
     version_url: str = "https://fabriziosantidev.github.io/streaming-lan-cast/version.json"
     is_windows: bool = field(default_factory=lambda: os.name == "nt")
     frozen: bool = False

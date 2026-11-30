@@ -1,0 +1,71 @@
+[cast] profile: AirScreen Receiver (override 'AirScreen Receiver') transport=cast can_dash=True can_hls=True clean_url=False separate_audio=False hls_vod=False hls_fmp4=True vcodecs=['avc', 'vp9'] acodecs=['aac'] max_height=720 ll=False
+[cast] resolvers: selected [generic] for https://www.dailymotion.com/video/x8x9wro
+[cast] probe: page vod 0 renditions NOT CASTABLE:not-media
+[cast] resolver: https://www.dailymotion.com/video/x8x9wro is not a media URL; trying streamlink
+[cast] streamlink: quality best -> 'best' --stream-sorting-excludes >720p60,>780p
+[cast] master: none for video/801/916/539619108_mp4_h264_aac_3.m3u8#cell=cf3 [media playlist]
+[cast] stream: media ts vod vcodec=? src=539619108_mp4_h264_aac_3.m3u8#cell=cf3 -> cast
+[cast] probe: hls vod 1 rendition (source) ts
+[cast] strategies: candidates proxied-hls
+[cast] strategies: declined transcode-h264 (the source codec is unknown); stitched-mp4 (Cast receivers play fMP4 HLS directly); dash-mpd (needs separate video and audio files (a DASH source)); remux-hls (needs separate video and audio files (a DASH source)); file-remux (needs a progressive file); file-proxy (needs a progressive file); live-pipe (for a stream only streamlink can produce); spool (for a stream only streamlink can produce)
+[media] HLS reverse proxy at http://192.168.50.211:8088/live.m3u8?vod=1 (VOD)
+[cast] engine: session = generic / proxied-hls, timeline vod (popup offers seek)
+[cast] keeping the computer awake (active)
+[pychromecast] get_chromecast_from_host ('192.168.50.177', 8009, UUID('863ef8bd-446c-4e20-8118-947a5d367b69'), 'AirScreen', 'AS-Pixel10ProFold[Cast]')
+[pychromecast.dial] Resolved service HostServiceInfo(host='192.168.50.177', port=8009) to 192.168.50.177
+[cast] proxy: GET /p range=None from 192.168.50.177 ua=Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36
+[cast] proxy: receiver fetched first segment/sub-playlist
+[cast] proxy: receiver closed /p (BrokenPipeError)
+[pychromecast.dial] Failed to determine cast type for host 192.168.50.177 (timed out) (services:{HostServiceInfo(host='192.168.50.177', port=8009)})
+[pychromecast.socket_client] [(unknown):8009] Resolved service HostServiceInfo(host='192.168.50.177', port=8009) to 192.168.50.177:8009
+[pychromecast.socket_client] [(192.168.50.177):8009] Connecting
+[pychromecast.controllers] Receiver:Updating status
+[pychromecast.socket_client] [(192.168.50.177):8009] Sending: Message urn:x-cast:com.google.cast.tp.connection from sender-0 to receiver-0: {'type': 'CONNECT', 'origin': {}, 'userAgent': 'PyChromecast', 'senderInfo': {'sdkType': 2, 'version': '15.605.1.3', 'browserVersion': '44.0.2403.30', 'platform': 4, 'systemVersion': 'Macintosh; Intel Mac OS X10_10_3', 'connectionType': 1}}
+[pychromecast.socket_client] [(192.168.50.177):8009] Sending: Message urn:x-cast:com.google.cast.receiver from sender-0 to receiver-0: {'type': 'GET_STATUS', 'requestId': 1}
+[pychromecast.socket_client] [(192.168.50.177):8009] Sending: Message urn:x-cast:com.google.cast.tp.heartbeat from sender-0 to receiver-0: {'type': 'PING', 'requestId': 2}
+[pychromecast.socket_client] [(192.168.50.177):8009] Connected!
+[pychromecast.socket_client] [(192.168.50.177):8009] Thread started...
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:com.google.cast.tp.connection from receiver-0 to sender-0: {'type': 'CONNECTED'}
+[pychromecast.socket_client] [(192.168.50.177):8009] Message unhandled: Message urn:x-cast:com.google.cast.tp.connection from receiver-0 to sender-0: {'type': 'CONNECTED'}
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:com.google.cast.receiver from receiver-0 to sender-0: {'type': 'RECEIVER_STATUS', 'requestId': 1, 'status': {'applications': [{'appId': 'E8C28D3C', 'displayName': 'Backdrop', 'isIdleScreen': True, 'namespaces': [{'name': 'urn:x-cast:com.google.cast.debugoverlay'}, {'name': 'urn:x-cast:com.google.cast.cac'}, {'name': 'urn:x-cast:com.google.cast.sse'}], 'sessionId': '9bdf5c17-1eed-4c8b-ad70-c004f83bf947', 'statusText': '', 'transportId': '9bdf5c17-1eed-4c8b-ad70-c004f83bf947'}], 'volume': {'controlType': 'attenuation', 'level': 0.69, 'muted': False, 'stepInterval': 0.05}}}
+[pychromecast.controllers] Received status: CastStatus(is_active_input=None, is_stand_by=True, volume_level=0.69, volume_muted=False, app_id='E8C28D3C', display_name='Backdrop', namespaces=['urn:x-cast:com.google.cast.debugoverlay', 'urn:x-cast:com.google.cast.cac', 'urn:x-cast:com.google.cast.sse'], session_id='9bdf5c17-1eed-4c8b-ad70-c004f83bf947', transport_id='9bdf5c17-1eed-4c8b-ad70-c004f83bf947', status_text='', icon_url=None, volume_control_type='attenuation')
+[cast] launching receiver app (attempt 1; running now: E8C28D3C, standby=True)
+[pychromecast] Starting app C4B6F8FF
+[pychromecast.controllers] Receiver:Launching app C4B6F8FF
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:com.google.cast.tp.heartbeat from receiver-0 to sender-0: {'type': 'PONG'}
+[pychromecast.socket_client] [(192.168.50.177):8009] Sending: Message urn:x-cast:com.google.cast.tp.connection from sender-0 to 7e2b3ab3-decd-464f-97cd-935985d60c71: {'type': 'CONNECT', 'origin': {}, 'userAgent': 'PyChromecast', 'senderInfo': {'sdkType': 2, 'version': '15.605.1.3', 'browserVersion': '44.0.2403.30', 'platform': 4, 'systemVersion': 'Macintosh; Intel Mac OS X10_10_3', 'connectionType': 1}}
+[pychromecast.socket_client] [(192.168.50.177):8009] Sending: Message urn:x-cast:com.google.cast.media from sender-0 to 7e2b3ab3-decd-464f-97cd-935985d60c71: {'type': 'GET_STATUS', 'requestId': 4}
+[cast] card: 'https://www.dailymotion.com/video/x8x9wro' / dailymotion.com
+[cast] LOAD -> http://192.168.50.211:8088/live.m3u8?vod=1&guard=1 (application/x-mpegurl, BUFFERED) to AS-Pixel10ProFold[Cast]
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:com.google.cast.tp.connection from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'CONNECTED'}
+[pychromecast.socket_client] [(192.168.50.177):8009] Message unhandled: Message urn:x-cast:com.google.cast.tp.connection from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'CONNECTED'}
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:com.google.cast.media from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'MEDIA_STATUS', 'status': [], 'requestId': 4}
+[pychromecast.controllers] Media:Updated status <MediaStatus {'metadata_type': None, 'title': None, 'series_title': None, 'season': None, 'episode': None, 'artist': None, 'album_name': None, 'album_artist': None, 'track': None, 'subtitle_tracks': {}, 'images': [], 'supports_pause': False, 'supports_seek': False, 'supports_stream_volume': False, 'supports_stream_mute': False, 'supports_skip_forward': False, 'supports_skip_backward': False, 'current_time': 0.0, 'content_id': None, 'content_type': None, 'duration': None, 'stream_type': 'UNKNOWN', 'idle_reason': None, 'media_session_id': None, 'playback_rate': 1.0, 'player_state': 'UNKNOWN', 'supported_media_commands': 0, 'volume_level': 1.0, 'volume_muted': False, 'media_custom_data': {}, 'media_metadata': {}, 'current_subtitle_tracks': [], 'last_updated': None}>
+[pychromecast.controllers] Media:Updated status <MediaStatus {'metadata_type': 0, 'title': 'https://www.dailymotion.com/video/x8x9wro', 'series_title': None, 'season': None, 'episode': None, 'artist': None, 'album_name': None, 'album_artist': None, 'track': None, 'subtitle_tracks': {}, 'images': [], 'supports_pause': True, 'supports_seek': True, 'supports_stream_volume': True, 'supports_stream_mute': True, 'supports_skip_forward': False, 'supports_skip_backward': False, 'current_time': 0, 'content_id': 'http://192.168.50.211:8088/live.m3u8?vod=1&guard=1', 'content_type': 'application/x-mpegurl', 'duration': None, 'stream_type': 'BUFFERED', 'idle_reason': None, 'media_session_id': 1, 'playback_rate': 1, 'player_state': 'IDLE', 'supported_media_commands': 12303, 'volume_level': 1, 'volume_muted': False, 'media_custom_data': {}, 'media_metadata': {'metadataType': 0, 'title': 'https://www.dailymotion.com/video/x8x9wro', 'subtitle': 'dailymotion.com'}, 'current_subtitle_tracks': [], 'last_updated': datetime.datetime(2026, 11, 4, 21, 35, 31, 302580, tzinfo=datetime.timezone.utc)}>
+[cast] LOAD sent (native Shaka player, tolerant config)
+[cast] proxy: GET /live.m3u8 range=None from 192.168.50.177 ua=Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36
+[cast] proxy: receiver fetched /live.m3u8 [media segs=36 target=3s type=VOD seg=.ts VOD] (client 192.168.50.177)
+[cast] proxy: GET /p range=None from 192.168.50.177 ua=Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:slc from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'status', 'state': 'buffering', 't': 0, 'buf': 0, 'cov': None, 'b0': None, 'pa': True, 'rs': 0, 'nl': 3, 'ip': False, 'want': 0, 'lsr': None, 'fs': None, 'ae': None, 'keys': None, 'stalls': 0, 'ver': '1.47', 'err': 'loading:http://192.168.50.211:8088/live.m3u8?vod', 'cmds': 'LOAD@H:nder-0', 'gd': 1, 'rej': None, 'sh': 1, 'pr': None}
+[cast] proxy: segment 1 (539619108_mp4_h264_aac_3.ts) served 179KB in 1.5s type=video/mp2t starts=ts
+[cast] receiver err -> loading:http://192.168.50.211:8088/live.m3u8?vod
+[cast] receiver stream_type=BUFFERED duration=106.24
+[cast] proxy: segment 2 (539619108_mp4_h264_aac_3.ts) served 186KB in 0.7s type=video/mp2t starts=ts
+[cast] proxy: segment 3 (539619108_mp4_h264_aac_3.ts) served 202KB in 0.6s type=video/mp2t starts=ts
+[cast] playing (receiver rx=1.47)
+[cast] receiver stall (#2, state playing)
+[cast] receiver report at first stall: {'state': 'playing', 't': 0.6, 'buf': 5.4, 'cov': True, 'b0': 0, 'pa': False, 'rs': 4, 'nl': 3, 'ip': False, 'want': 0, 'lsr': None, 'fs': None, 'ae': None, 'keys': None, 'stalls': 2, 'ver': '1.47', 'err': 'loading:http://192.168.50.211:8088/live.m3u8?vod', 'gd': 1, 'rej': None, 'sh': 1, 'pr': None}
+[cast] proxy: GET /p range=None from 192.168.50.177 ua=Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:slc from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'status', 'state': 'playing', 't': 4.6, 'buf': 13.4, 'cov': True, 'b0': 0, 'pa': False, 'rs': 4, 'nl': 3, 'ip': False, 'want': 0, 'lsr': None, 'fs': None, 'ae': None, 'keys': None, 'stalls': 2, 'ver': '1.47', 'err': 'loading:http://192.168.50.211:8088/live.m3u8?vod', 'cmds': 'LOAD@H:nder-0', 'gd': 1, 'rej': None, 'sh': 1, 'pr': None}
+[pychromecast.socket_client] [(192.168.50.177):8009] Sending: Message urn:x-cast:com.google.cast.tp.heartbeat from sender-0 to receiver-0: {'type': 'PING', 'requestId': 6}
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:com.google.cast.tp.heartbeat from receiver-0 to sender-0: {'type': 'PONG'}
+[cast] proxy: GET /p range=None from 192.168.50.177 ua=Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36
+[cast] telemetry rx=1.47 state=playing buf=27.4s t=8.6 stalls=2 err=loading:http://192.168.50.211:8088/live.m3u8?vod
+[pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:slc from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'status', 'state': 'playing', 't': 10.6, 'buf': 31.4, 'cov': True, 'b0': 0, 'pa': False, 'rs': 4, 'nl': 3, 'ip': False, 'want': 0, 'lsr': None, 'fs': None, 'ae': None, 'keys': None, 'stalls': 2, 'ver': '1.47', 'err': 'loading:http://192.168.50.211:8088/live.m3u8?vod', 'cmds': 'LOAD@H:nder-0', 'gd': 1, 'rej': None, 'sh': 1, 'pr': None}
+ux armv7l) AppleWebKit/537.36
+03:05:38 [98472] [DEBUG] [pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:slc from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'status', 'state': 'playing', 't': 4.6, 'buf': 13.4, 'cov': True, 'b0': 0, 'pa': False, 'rs': 4, 'nl': 3, 'ip': False, 'want': 0, 'lsr': None, 'fs': None, 'ae': None, 'keys': None, 'stalls': 2, 'ver': '1.47', 'err': 'loading:http://192.168.50.211:8088/live.m3u8?vod', 'cmds': 'LOAD@H:nder-0', 'gd': 1, 'rej': None, 'sh': 1, 'pr': None}
+03:05:38 [98472] [DEBUG] [pychromecast.socket_client] [(192.168.50.177):8009] Sending: Message urn:x-cast:com.google.cast.tp.heartbeat from sender-0 to receiver-0: {'type': 'PING', 'requestId': 6}
+03:05:39 [98472] [DEBUG] [pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:com.google.cast.tp.heartbeat from receiver-0 to sender-0: {'type': 'PONG'}
+03:05:42 [98472] [DEBUG] [slc.cast] proxy: GET /p range=None from 192.168.50.177 ua=Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36
+03:05:43 [98472] [INFO] [slc.cast] telemetry rx=1.47 state=playing buf=27.4s t=8.6 stalls=2 err=loading:http://192.168.50.211:8088/live.m3u8?vod
+03:05:45 [98472] [DEBUG] [pychromecast.socket_client] [(192.168.50.177):8009] Received: Message urn:x-cast:slc from 7e2b3ab3-decd-464f-97cd-935985d60c71 to sender-0: {'type': 'status', 'state': 'playing', 't': 10.6, 'buf': 31.4, 'cov': True, 'b0': 0, 'pa': False, 'rs': 4, 'nl': 3, 'ip': False, 'want': 0, 'lsr': None, 'fs': None, 'ae': None, 'keys': None, 'stalls': 2, 'ver': '1.47', 'err': 'loading:http://192.168.50.211:8088/live.m3u8?vod', 'cmds': 'LOAD@H:nder-0', 'gd': 1, 'rej': None, 'sh': 1, 'pr': None}

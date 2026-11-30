@@ -50,6 +50,8 @@
   label.dev.sel { border-color:var(--sel-border); background:var(--sel-bg); }
   label.dev .name { font-weight:600; }
   label.dev .model { color:var(--muted); font-size:11px; margin-left:auto; }
+  label.dev.dead .name { opacity:.55; }
+  label.dev.dead .model { color:var(--danger); }
   label.dev .ways { display:flex; gap:2px; }
   label.dev .way { font-size:10px; line-height:1; padding:3px 6px; border:1px solid var(--border);
                    border-radius:6px; background:transparent; color:var(--muted); cursor:pointer; user-select:none; }
@@ -83,6 +85,8 @@
             font-size:12px; line-height:1.45; word-break:break-word; white-space:pre-line;
             background:var(--card); border:1px solid var(--border); color:var(--fg); cursor:pointer; }
   .notice.err { border-color:var(--danger); }
+  .notice.auto { display:flex; flex-direction:column; gap:7px; cursor:default; white-space:normal; }
+  .notice.auto button { align-self:flex-start; padding:5px 10px; font-size:12px; }
   #helperOld { white-space:normal; }
   #helperOld a { display:inline-block; margin-top:4px; color:var(--accent); font-weight:600; }
   [hidden] { display:none !important; }   /* a class display rule must not override the hidden attribute */
@@ -106,6 +110,9 @@
     display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
     overflow:hidden; word-break:break-word;
   }
+  .casting-box .strategy {
+    margin-top:6px; font-size:11px; color:var(--muted); opacity:0.85;
+  }
   /* Quality menu: a custom trigger + drill-down list (a native select can't show codec/HDR variants). */
   .qtrig { flex:1; min-width:0; display:flex; align-items:center; gap:6px; padding:6px 8px; border-radius:7px;
            background:var(--card); color:var(--fg); border:1px solid var(--border); cursor:pointer; font-size:12px; }
@@ -121,16 +128,150 @@
   .qm-l { flex:1; }
   .qm-badge { font-size:11px; color:var(--muted); }
   .qm-hint { color:var(--muted); font-size:11px; }
+  .qm-no .qm-l { opacity:.6; }
   .qm-chev { color:var(--muted); }
   .qm-back { display:flex; align-items:center; gap:6px; padding:6px 8px; color:var(--muted); font-size:11px;
              cursor:pointer; border-bottom:1px solid var(--border); margin-bottom:3px; }
   .qm-sep { height:1px; background:var(--border); margin:4px 6px; }
+  /* docked in the side panel / sidebar: fill its width instead of the popup's fixed 300px */
+  body.panel { width:auto; max-width:520px; }
+  .switchbar { margin:0 0 10px; padding:8px; border-radius:8px; border:1px solid var(--accent);
+    background:rgba(59,130,246,0.10); font-size:12px; }
+  .switchbar .row { margin-top:6px; gap:6px; }
+  .switchbar button { flex:1; }
+  /* detected videos kept past their tabs */
+  #libSection { margin-top:12px; border-top:1px solid var(--border); padding-top:8px; }
+  .libhdr { display:flex; align-items:center; justify-content:space-between; font-size:11px; }
+  .libhdr button { width:auto; margin:0; padding:2px 4px; font-size:11px; }
+  #libList { max-height:260px; overflow-y:auto; }
+  body.panel #libList { max-height:none; }
+  .libitem { display:flex; align-items:center; gap:6px; padding:6px 0; border-bottom:1px solid var(--border); }
+  .libitem .lt { flex:1; min-width:0; }
+  .libitem .ln { font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:flex; align-items:center; gap:6px; }
+  .libitem .ln .ln-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; }
+  .libitem .badge-res { font-size:9px; font-weight:700; padding:1px 5px; border-radius:4px; background:var(--accent); color:var(--accent-fg); flex:none; }
+  .libitem .badge-trailer { font-size:9px; font-weight:700; padding:1px 4px; border-radius:3px; background:#eab308; color:#000; flex:none; }
+  .lib-filter-select { font-size:10px; padding:1px 4px; height:20px; border-radius:4px; background:var(--bg, #222); color:var(--fg); border:1px solid var(--border); cursor:pointer; }
+  .libitem .lm { font-size:10px; }
+  .libitem.playing .ln { font-weight:600; }
+  .libitem button { flex:none; width:auto; padding:4px 8px; font-size:11px; margin:0; }
+  .libitem .lib-plus-btn {
+    flex:none; width:26px; height:26px; padding:0; display:inline-flex; align-items:center; justify-content:center;
+    font-size:15px; font-weight:700; line-height:1; background:var(--ghost); color:var(--fg);
+    border:1px solid var(--border); border-radius:6px; cursor:pointer; margin-left:2px; transition:all 0.15s ease;
+  }
+  .libitem .lib-plus-btn:hover { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
+  .libitem .lib-plus-btn.added { background:#10b981; color:#fff; border-color:#10b981; }
+  .libitem .lx { padding:2px 6px; background:none; border:0; color:var(--muted, #888); }
+  .cast-action-row { display:flex; gap:6px; align-items:stretch; }
+  .cast-action-row #castBtn { flex:1; min-width:0; }
+  .add-queue-btn {
+    flex:0 0 38px; padding:0; display:inline-flex; align-items:center; justify-content:center;
+    font-size:20px; font-weight:700; line-height:1; background:var(--ghost); color:var(--fg);
+    border:1px solid var(--border); border-radius:8px; cursor:pointer; transition:all 0.15s ease;
+  }
+  .add-queue-btn:hover { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
+  .add-queue-btn.added { background:#10b981; color:#fff; border-color:#10b981; }
+  /* device lock */
+  .lockbar { margin:0 0 8px; padding:6px 8px; border-radius:7px; font-size:11px; display:flex;
+    align-items:center; gap:6px; border:1px solid var(--border); }
+  .lockbar span { flex:1; }
+  .lockbar button { width:auto; margin:0; padding:3px 8px; font-size:11px; }
+  .dev.lockedout { opacity:.4; pointer-events:none; }
+  /* seek bar for the playing video */
+  #seekRow { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:11px; font-variant-numeric:tabular-nums; }
+  #seekBar { flex:1; min-width:0; accent-color:var(--accent); }
+  #seekBtns { display:flex; gap:4px; margin-top:4px; }
+  #seekBtns button { flex:1; padding:4px 0; font-size:11px; margin:0; }
+  /* video queue */
+  .queue-section { margin-top:12px; border-top:1px solid var(--border); padding-top:8px; }
+  .queue-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:4px; }
+  .queue-title { font-weight:600; font-size:11px; }
+  .queue-list { max-height:120px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; margin:6px 0; padding:2px; }
+  .queue-item { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 6px; border-radius:4px; font-size:11px; background:var(--hover, rgba(127,127,127,0.08)); margin-bottom:2px; }
+  .queue-item-info { flex:1; min-width:0; overflow:hidden; }
+  .queue-item-title { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500; }
+  .queue-item-meta { font-size:10px; color:var(--muted); }
+  .queue-item-remove { flex:none; background:none; border:none; color:var(--muted); cursor:pointer; font-size:13px; padding:0 4px; line-height:1; }
+  .queue-item-remove:hover { color:var(--danger, #ff4444); }
+  /* Segmented Mode Pill Toggle */
+  .mode-toggle-bar {
+    display:flex; gap:2px; background:var(--ghost);
+    padding:2px; border-radius:6px; border:1px solid var(--border);
+    margin:4px 0 6px;
+  }
+  .mode-pill-btn {
+    flex:1; border:none; background:transparent; color:var(--muted);
+    font-size:11px; font-weight:600; padding:5px 6px; border-radius:4px;
+    cursor:pointer; text-align:center; transition:all .15s ease;
+    user-select:none;
+  }
+  .mode-pill-btn:hover {
+    color:var(--fg);
+  }
+  .mode-pill-btn.sel {
+    background:var(--accent); color:var(--accent-fg);
+    box-shadow:0 1px 2px rgba(0,0,0,0.2);
+  }
+  .badge-share {
+    font-size:9px; font-weight:700; padding:1px 5px; border-radius:4px;
+    background:rgba(34,197,94,0.15); color:#22c55e; border:1px solid rgba(34,197,94,0.3);
+  }
+  .badge-share.off {
+    background:rgba(239,68,68,0.15); color:#ef4444; border:1px solid rgba(239,68,68,0.3);
+  }
+  /* detected media card */
+  .detected-box {
+    margin:8px 0; padding:8px 10px; border-radius:8px;
+    background:var(--card); border:1px solid var(--border);
+    animation:fadein .2s ease;
+  }
+  .detected-header {
+    display:flex; align-items:center; justify-content:space-between; margin-bottom:4px;
+  }
+  .detected-label {
+    font-size:10px; font-weight:700; letter-spacing:0.5px; color:var(--muted);
+  }
+  .detected-badges {
+    display:flex; gap:4px; align-items:center;
+  }
+  .badge-res {
+    font-size:10px; font-weight:700; padding:2px 6px; border-radius:4px;
+    background:var(--accent); color:var(--accent-fg);
+  }
+  .badge-fmt {
+    font-size:10px; font-weight:600; padding:2px 5px; border-radius:4px;
+    background:var(--ghost); color:var(--fg); border:1px solid var(--border);
+  }
+  .detected-title {
+    font-size:12px; font-weight:600; color:var(--fg);
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  }
+  .detected-meta {
+    display:flex; gap:8px; font-size:11px; color:var(--muted); margin-top:3px;
+  }
 </style>
 </head>
 <body>
   <div class="bar">
     <h1 id="title"><span class="dot"></span> Streaming LAN Cast</h1>
-    <button id="themeBtn" class="themebtn" title="" aria-label="theme"></button>
+    <div style="display:flex; align-items:center; gap:4px;">
+      <button id="reloadExtBtn" class="themebtn" title="Reload extension" aria-label="reload extension" style="font-size:13px; display:inline-flex; align-items:center; justify-content:center;">
+        🔄
+      </button>
+      <button id="optionsBtn" class="themebtn" title="Options" aria-label="options">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+      <button id="panelBtn" class="themebtn" title="Keep open in the side panel" aria-label="open in side panel" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M15 4v16"></path>
+        </svg>
+      </button>
+      <button id="themeBtn" class="themebtn" title="" aria-label="theme"></button>
+    </div>
   </div>
 
   <!-- First paint. Every view below starts hidden and which one applies is only known after the
@@ -175,7 +316,10 @@
       <span class="muted" data-i18n="pickerPrompt">Choose where to cast the current tab</span>
       <span id="spin" class="spin"></span>
     </div>
+    <div id="pickLockBar" class="lockbar" hidden><span id="pickLockText"></span>
+      <button id="pickUnlock" class="ghost" data-i18n="lockUnlock">Unlock</button></div>
     <div id="devices"></div>
+    <button id="pickLock" class="linkbtn" data-i18n="lockSelected">🔒 Lock casting to the selected device</button>
     <div class="qrow">
       <span class="muted" data-i18n="qualityLabel">Quality</span>
       <button type="button" id="quality" class="qtrig" data-q="best"><span class="qtl" data-i18n="qualityBest">Best available</span><span class="qtc">▾</span></button>
@@ -188,7 +332,10 @@
       <input id="manualUrl" type="url" spellcheck="false" autocomplete="off" placeholder="https://…/stream.m3u8">
       <button type="button" id="manualPaste" class="ghost" data-i18n="paste">Paste</button>
     </div>
-    <div id="castRow" class="row"><button id="castBtn" data-i18n="castButton">Cast this tab</button></div>
+    <div id="castRow" class="row cast-action-row">
+      <button id="castBtn" data-i18n="castButton">Cast this tab</button>
+      <button type="button" id="castAddQueueBtn" class="add-queue-btn" title="Add to Playlist / Queue" aria-label="Add to Queue">+</button>
+    </div>
     <!-- the page exposes a recording of what it is playing, or a window behind its live edge, so the
          cast can start inside it: these stand in for the plain cast button, and the last one is
          the live edge itself -->
@@ -206,16 +353,97 @@
         <span class="lbl" data-i18n="backLive">Live</span>
       </button>
     </div>
+    <!-- Detected Media Card: shows title/filename, exact resolution, format, dimensions -->
+    <div id="detectedCard" class="detected-box" hidden>
+      <div class="detected-header">
+        <span class="detected-label">🎬 <span data-i18n="detectedMedia">DETECTED MEDIA</span></span>
+        <div class="detected-badges">
+          <span id="detectedResBadge" class="badge-res">--</span>
+          <span id="detectedFmtBadge" class="badge-fmt">--</span>
+        </div>
+      </div>
+      <div id="detectedName" class="detected-title"></div>
+      <div class="detected-meta">
+        <span id="detectedDim"></span>
+        <span id="detectedDur"></span>
+      </div>
+      <div class="detected-actions" style="margin-top:6px; display:flex; gap:6px;">
+        <button id="detectedPlayBtn" type="button" class="btn-play-preview" style="flex:1; padding:5px 8px; font-size:11px; font-weight:600; background:var(--card, #1c1f24); border:1px solid var(--border); border-radius:6px; color:var(--fg); cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px;">
+          <span>▶</span> <span data-i18n="playInExtension">Play in Extension</span>
+        </button>
+      </div>
+    </div>
+    <!-- In-extension video preview player -->
+    <div id="extPlayerBox" class="ext-player-box" style="margin-top:8px; padding:8px; border-radius:8px; background:var(--card); border:1px solid var(--border);" hidden>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+        <span style="font-size:11px; font-weight:700; color:var(--accent);">▶ <span id="extPlayerTitle">Media Preview</span></span>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <span id="extPlayerBadge" class="badge-res" style="font-size:10px;"></span>
+          <button type="button" id="extPlayerClose" class="ghost" style="padding:2px 6px; font-size:11px; line-height:1; cursor:pointer;" title="Close Player">✕</button>
+        </div>
+      </div>
+      <video id="extPlayer" controls playsinline preload="metadata" style="width:100%; max-height:220px; border-radius:6px; background:#000; display:block;"></video>
+      <div id="extPlayerNote" class="muted" style="font-size:10px; margin-top:4px;"></div>
+    </div>
     <div id="status"></div>
+    <!-- Video Queue: multi-video playlist cast as one continuous seekable stream -->
+    <div id="queueSection" class="queue-section">
+      <div class="queue-header">
+        <span class="queue-title">📑 <span data-i18n="queueTitle">Video Queue</span> (<span id="queueCount">0</span>)</span>
+        <button type="button" id="clearQueueBtn" class="linkbtn" style="font-size:10px; padding:0;" data-i18n="queueClear" hidden>Clear</button>
+      </div>
+      <div class="queue-mode-box" style="margin:4px 0 6px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:3px;">
+          <span class="muted" style="font-size:10px; font-weight:700;" data-i18n="queueModeLabel">PLAYBACK MODE:</span>
+          <span id="queueModeHint" class="muted" style="font-size:9px; opacity:0.8;">Combines queue into 1 video</span>
+        </div>
+        <div class="mode-toggle-bar">
+          <button type="button" id="modeAppendBtn" class="mode-pill-btn sel" title="Merge queued videos into one continuous timeline with Virtual Chapters. Recommended for Oculus Quest (4XVR).">🔗 Append Mode (1 video)</button>
+          <button type="button" id="modePlaylistBtn" class="mode-pill-btn" title="Cast videos as separate playlist tracks with Next/Prev navigation.">📑 Playlist (Tracks)</button>
+        </div>
+        <input type="checkbox" id="queueAppendToggle" checked style="display:none;">
+      </div>
+      <div id="queueEmpty" class="muted" style="font-size:10px; margin:4px 0;" data-i18n="queueEmpty">No videos in playlist. Open tabs with videos and click + to add them to your playlist.</div>
+      <div id="queueList" class="queue-list" hidden></div>
+      <div style="display:flex; gap:6px; margin-top:6px;">
+        <button type="button" id="addToQueueBtn" class="ghost" style="flex:1; font-size:11px; padding:5px 6px;" data-i18n="queueAdd">+ Add tab to Queue</button>
+        <button type="button" id="castQueueBtn" class="btn" style="flex:1; font-size:11px; padding:5px 6px;" data-i18n="queueCast" hidden>Cast Queue</button>
+      </div>
+      <!-- 4XVR DLNA Network Share Card in Picker -->
+      <div id="shareBox" style="margin-top:8px; padding:6px 8px; background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:6px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+          <span style="font-size:10px; font-weight:700; color:var(--muted); letter-spacing:0.5px;">🥽 4XVR NETWORK SHARE</span>
+          <span id="shareBadge" class="badge-share">ONLINE</span>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button type="button" id="shareToggleBtn" class="btn-sm" style="flex:1; font-size:11px; padding:4px 6px;">🟢 Share Running</button>
+          <button type="button" id="shareRefreshBtn" class="ghost" style="flex:0 0 auto; font-size:11px; padding:4px 8px;" title="Broadcast SSDP beacon so 4XVR discovers the network folder immediately">🔄 Rescan</button>
+        </div>
+        <div id="shareInfo" class="muted" style="font-size:10px; margin-top:4px; line-height:1.3;">
+          📁 Open 4XVR ➔ Network ➔ <b>Streaming LAN Cast</b> (<span id="shareCount">0</span> videos)
+        </div>
+      </div>
+      <div id="queueVrHint" class="muted" style="font-size:10px; margin-top:6px; line-height:1.3; background:rgba(255,255,255,0.03); border-radius:4px; padding:4px 6px;" data-i18n="queueVrHint" hidden>🥽 4XVR: Cast as combined video (with Chapters), or open Network ➔ Streaming LAN Cast in 4XVR to play with headset &lt; &gt; buttons.</div>
+    </div>
     <button id="enableDetect" class="linkbtn" data-i18n="enableDetect" hidden>Enable source detection</button>
   </div>
 
   <!-- view: casting -->
   <div id="castingView" hidden>
+    <!-- the tab in view isn't the one casting: offer to cast it instead (no stop first), or go back -->
+    <div id="switchBanner" class="switchbar" hidden>
+      <div id="switchText"></div>
+      <div class="row" style="align-items:stretch;">
+        <button id="switchCast" data-i18n="switchCast">Cast this tab instead</button>
+        <button type="button" id="switchAddQueueBtn" class="add-queue-btn" style="flex:0 0 34px;" title="Add to Playlist / Queue" aria-label="Add to Queue">+</button>
+        <button id="switchBack" class="ghost" data-i18n="switchBack">Go to playing tab</button>
+      </div>
+    </div>
     <div class="casting-box">
       <div class="to">📺 <span data-i18n="castingTo">Casting to</span></div>
       <div class="name" id="castingName"></div>
       <div class="what" id="castingTitle"></div>
+      <div class="strategy" id="castingStrategy" hidden></div>
     </div>
     <div class="qrow">
       <span class="muted" data-i18n="qualityLabel">Quality</span>
@@ -223,7 +451,63 @@
       <span id="castQSpin" class="spin"></span>
     </div>
     <div id="castQualityMenu" class="qmenu" hidden></div>
-    <div class="row"><button id="stopBtn" class="danger" data-i18n="stopButton">Stop</button></div>
+    <!-- shown when the helper stepped the quality down because the TV takes less than it needed -->
+    <div id="autoNote" class="notice auto" hidden>
+      <span id="autoText"></span>
+      <button type="button" id="autoUp" class="ghost"></button>
+    </div>
+    <!-- move through the playing video from here (finished videos; the helper seeks the renderer, or
+         re-casts at the new time where the stream can't be moved through) -->
+    <div id="seekWrap" hidden>
+      <div id="seekRow"><span id="seekPos">0:00</span><input type="range" id="seekBar" min="0" max="1" step="1" value="0"><span id="seekDur">0:00</span></div>
+      <div id="seekBtns">
+        <button class="ghost" data-skip="-30">−30s</button><button class="ghost" data-skip="-10">−10s</button>
+        <button class="ghost" data-skip="10">+10s</button><button class="ghost" data-skip="30">+30s</button>
+      </div>
+    </div>
+    <div id="trackNavRow" class="row track-nav-row" style="margin-top:8px; display:flex; align-items:center; gap:6px;" hidden>
+      <button type="button" id="prevTrackBtn" class="ghost" style="flex:0 0 38px; padding:6px 0; font-size:12px;" title="Previous Track">⏮</button>
+      <div id="trackInfo" style="flex:1; min-width:0; text-align:center;">
+        <div id="trackCountLabel" style="font-size:11px; font-weight:700; color:var(--accent);">Track 1 of 1</div>
+        <div id="trackTitleLabel" class="muted" style="font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+      </div>
+      <button type="button" id="nextTrackBtn" class="ghost" style="flex:0 0 38px; padding:6px 0; font-size:12px;" title="Next Track">⏭</button>
+    </div>
+    <div class="row" style="display:flex; gap:8px;">
+      <button id="playPauseBtn" type="button" class="primary" style="flex:1; padding:9px 12px; font-weight:600; border-radius:8px; cursor:pointer;" title="Play / Pause on DLNA Device">⏸ Pause</button>
+      <button id="stopBtn" class="danger" style="flex:1;" data-i18n="stopButton">Stop</button>
+    </div>
+    <div id="playlistStatus" class="muted" style="margin-top:6px; font-size:11px;" hidden>
+      <span id="playlistCount"></span>
+    </div>
+    <div id="castQueueModeBox" style="margin-top:8px; border-top:1px solid var(--border); padding-top:6px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:3px;">
+        <span class="muted" style="font-size:10px; font-weight:700;" data-i18n="queueModeLabel">QUEUE MODE FOR NEW VIDEOS:</span>
+        <span id="castQueueModeHint" class="muted" style="font-size:9px; opacity:0.8;">Append to timeline</span>
+      </div>
+      <div class="mode-toggle-bar">
+        <button type="button" id="castModeAppendBtn" class="mode-pill-btn sel" title="Append new videos into this casting timeline">🔗 Append (1 video)</button>
+        <button type="button" id="castModePlaylistBtn" class="mode-pill-btn" title="Add as next playlist track">📑 Playlist (Tracks)</button>
+      </div>
+    </div>
+    <div class="row" style="margin-top:4px;">
+      <button type="button" id="appendCurrentBtn" class="ghost" style="font-size:12px; padding:6px 8px;" data-i18n="appendButton">+ Add this video to playlist</button>
+    </div>
+    <!-- 4XVR DLNA Network Share Card in Casting View -->
+    <div id="castShareBox" style="margin-top:8px; padding:6px 8px; background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:6px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+        <span style="font-size:10px; font-weight:700; color:var(--muted); letter-spacing:0.5px;">🥽 4XVR NETWORK SHARE</span>
+        <span id="castShareBadge" class="badge-share">ONLINE</span>
+      </div>
+      <div style="display:flex; gap:6px; align-items:center;">
+        <button type="button" id="castShareToggleBtn" class="btn-sm" style="flex:1; font-size:11px; padding:4px 6px;">🟢 Share Running</button>
+        <button type="button" id="castShareRefreshBtn" class="ghost" style="flex:0 0 auto; font-size:11px; padding:4px 8px;" title="Broadcast SSDP beacon so 4XVR discovers the network folder immediately">🔄 Rescan</button>
+      </div>
+      <div id="castShareInfo" class="muted" style="font-size:10px; margin-top:4px; line-height:1.3;">
+        📁 Open 4XVR ➔ Network ➔ <b>Streaming LAN Cast</b> (<span id="castShareCount">0</span> videos)
+      </div>
+    </div>
+    <button id="castLock" class="linkbtn"></button>
     <!-- shown when the cast's page exposed a recording of the ongoing broadcast: jump the cast to the
          beginning, to where the page's own player sits, or back to the live edge -->
     <div id="rewindRow" class="row" hidden>
@@ -240,6 +524,84 @@
         <span class="lbl" data-i18n="backLive">Live</span>
       </button>
     </div>
+
+    <!-- Live Tuning: Try another way drawer -->
+    <div id="tuningSection" style="margin-top:10px;">
+      <div id="savedFailureBanner" style="margin-bottom:8px; padding:6px 8px; border-radius:6px; background:rgba(239,68,68,0.15); border:1px solid var(--danger); font-size:11px;" hidden>
+        <div id="savedFailureText" style="color:var(--danger); font-weight:500;"></div>
+        <div style="display:flex; gap:6px; margin-top:4px;">
+          <button type="button" id="savedFailureAutoBtn" class="btn-sm" style="font-size:10px; padding:3px 6px;" data-i18n="tryAuto">Try Auto</button>
+          <button type="button" id="savedFailureDeleteBtn" class="ghost" style="font-size:10px; padding:3px 6px;" data-i18n="deletePreset">Delete preset</button>
+        </div>
+      </div>
+      <button type="button" id="tuningToggle" class="linkbtn" style="text-align:left; display:flex; align-items:center; gap:4px; padding:4px 0; text-decoration:none;">
+        <span id="tuningChev" style="font-size:10px;">▾</span> <span id="tuningToggleLabel" data-i18n="tryAnotherWay">Try another way (Tune)</span>
+      </button>
+      <!-- picker only: the preset this site+device will cast with, visible before anything is cast -->
+      <div id="tunePresetLine" class="muted" style="font-size:11px; margin:0 0 2px 14px;" hidden></div>
+      <div id="tuningDrawer" hidden style="margin-top:6px; padding:8px 10px; border-radius:8px; background:var(--card); border:1px solid var(--border); font-size:12px;">
+        <div class="qrow" id="tuneSourceRow" style="margin-top:0; margin-bottom:4px;" hidden>
+          <span class="muted" style="flex:0 0 62px;" data-i18n="tuneSource">Source</span>
+          <select id="tuneSource" style="flex:1;"></select>
+        </div>
+        <div class="qrow" style="margin-top:0;">
+          <span class="muted" style="flex:0 0 62px;" data-i18n="tuningStrategy">Strategy</span>
+          <select id="tuneStrategy" style="flex:1;"></select>
+        </div>
+        <div id="tuneStrategyReason" class="muted" style="font-size:11px; margin-top:3px; margin-left:70px; color:var(--danger);" hidden></div>
+        <div id="tuneParams" style="margin-top:4px;"></div>
+        <div class="qrow" id="tuneResumeRow" style="margin-top:4px;">
+          <span class="muted" style="flex:0 0 62px;" data-i18n="tuningResume">Resume</span>
+          <select id="tuneResume" style="flex:1;">
+            <option value="position">From current position</option>
+            <option value="start">From start</option>
+            <option value="live">Live edge</option>
+          </select>
+        </div>
+        <div class="qrow" id="tuneSiteQualRow" style="margin-top:4px;">
+          <span class="muted" style="flex:0 0 62px;">Quality</span>
+          <select id="tuneSiteQual" style="flex:1;">
+            <option value="global">Use Global Order</option>
+            <option value="6k_vr">6K VR First (6K &gt; 5K &gt; 4K &gt; 1440p &gt; 1080p &gt; 720p)</option>
+            <option value="max_res">Highest Resolution (8K &gt; 6K &gt; 5K &gt; 4K...)</option>
+            <option value="1080p_first">Full HD First (1080p &gt; 720p &gt; 1440p &gt; 4K...)</option>
+            <option value="custom">Custom Site Order...</option>
+          </select>
+        </div>
+        <div class="qrow" id="tuneSiteQualCustomRow" style="margin-top:4px;" hidden>
+          <span class="muted" style="flex:0 0 62px;">Order</span>
+          <input id="tuneSiteQualCustom" type="text" style="flex:1; font-size:11px; padding:4px 6px;" placeholder="6K, 5K, 4K, 1440p, 1080p, 720p">
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <button type="button" id="recastBtn" style="font-size:12px; padding:6px 8px;" data-i18n="recastButton">Re-cast</button>
+        </div>
+        <div class="row" style="margin-top:6px; gap:6px;">
+          <button type="button" id="saveComboBtn" class="ghost" style="font-size:11px; padding:5px 6px;" data-i18n="savePreset">Save preset for site</button>
+          <button type="button" id="clearComboBtn" class="ghost" style="font-size:11px; padding:5px 6px;" hidden data-i18n="clearPreset">Clear</button>
+        </div>
+        <div id="tuneStatus" class="muted" style="font-size:11px; margin-top:6px; text-align:center;" hidden></div>
+        <div id="tuneAttemptsSection" style="margin-top:10px; border-top:1px solid var(--border); padding-top:6px;" hidden>
+          <div style="font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.5px; color:var(--muted); margin-bottom:4px;" data-i18n="attempts">Attempts</div>
+          <div id="tuneAttemptsList" style="display:flex; flex-direction:column; gap:4px; max-height:140px; overflow-y:auto;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <!-- detected videos, kept past their tabs: cast any of them without going back to the tab -->
+  <div id="libSection" hidden>
+    <div class="libhdr">
+      <span class="muted" data-i18n="libTitle">Detected videos</span>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <select id="libFilterDur" class="lib-filter-select" title="Filter detected videos by duration">
+          <option value="0" data-i18n="libFilterAll">All</option>
+          <option value="60" data-i18n="libFilter1m">Hide &lt; 1 min</option>
+          <option value="180" data-i18n="libFilter3m">Hide &lt; 3 min (Trailers)</option>
+          <option value="300" data-i18n="libFilter5m">Hide &lt; 5 min</option>
+        </select>
+        <button id="libClear" class="linkbtn" data-i18n="libClear">Clear</button>
+      </div>
+    </div>
+    <div id="libList"></div>
   </div>
 </body>
 <script src="browser-polyfill.js"></script>

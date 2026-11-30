@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "skills": {
+    "streaming-lan-cast": {
+      "source": "./skills",
+      "sourceType": "local",
+      "computedHash": "d96563886d164897d032b29c42575fbfcd7bca4c198378454726de5c6080d27c"
+    },
+    "streaming-lan-cast-debug": {
+      "source": "./skills",
+      "sourceType": "local",
+      "computedHash": "d87c3ad9dce5cbed1dd37ae280a4aa97a240a838869ceb05d92c23c4787b3c49"
+    }
+  }
+}

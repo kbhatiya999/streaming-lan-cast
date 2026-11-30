@@ -14,20 +14,20 @@ from ..config import (
 from ..core.engine import (
     _quality_rank,
     _safe_quality,
-    _yt_codec_family,
 )
-from ..servers import (
-    _resolve_sniffed_master,
-)
+from ..media.probe import fetch_playlist as _fetch_playlist, infer_quality_from_url, infer_all_qualities_from_url, probe
+from ..core.codecs import codec_label
+from ..core.source import Rendition, Source
+from ..media.renditions import ladder as ladder_for
+from ..media.renditions import playable
 from ..servers.hls_proxy import (
-    _fetch_playlist,
     _kick_live,
     _kick_recording,
-    _mpd_video_heights,
     _recording_among,
 )
 from ..utils import (
     _streamlink_cmd,
+    streamlink_has_plugin,
     _ytdlp_cmd,
     log,
 )
@@ -58,18 +58,21 @@ def _youtube_meta(url: str) -> Optional[Dict[str, Any]]:
     if not isinstance(info, dict) or info.get("is_live"):
         return None
 
+    # the same Renditions the cast chooses from (resolvers/youtube._yt_rendition)
+    from ..resolvers.youtube import _yt_rendition
     tree: Dict[int, Dict[int, List[Dict[str, Any]]]] = {}
     for f in info.get("formats") or []:
         if f.get("vcodec") in (None, "none") or f.get("acodec") not in (None, "none"):
             continue
         if not (f.get("url") and f.get("protocol") == "https" and f.get("height")):
             continue
-        rng = "HDR" if "HDR" in (f.get("dynamic_range") or "").upper() else "SDR"
-        tree.setdefault(f["height"], {}).setdefault(int(f.get("fps") or 0), []).append({
-            "codec": _yt_codec_family(f.get("vcodec")),
-            "range": rng,
+        r = _yt_rendition(f)
+        tree.setdefault(r.height, {}).setdefault(int(round(r.fps)), []).append({
+            "codec": codec_label(r.vcodec),
+            "vcodec": r.vcodec,
+            "range": "HDR" if r.hdr else "SDR",
             "itag": f["format_id"],
-            "tbr": round((f.get("tbr") or 0) / 1000, 1),
+            "tbr": round(r.bandwidth / 1_000_000, 1),
         })
 
     cr = {"AV1": 2, "H.264": 1, "VP9": 0}
@@ -115,6 +118,8 @@ def stream_meta(url: str) -> Dict[str, Any]:
 
     meta: Dict[str, Any] = {"title": "", "author": "", "qualities": []}
     try:
+        if not streamlink_has_plugin(url):
+            raise LookupError("no streamlink plugin")   # it would visit the page itself; skip
         out = subprocess.run(
             _streamlink_cmd("--json", "--", url),
             capture_output=True,
@@ -154,14 +159,32 @@ def fetch_stream_title(url: str) -> str:
     return title or author
 
 
+def _annotate_matrix(matrix: List[Dict[str, Any]], caps) -> List[Dict[str, Any]]:
+    """The YouTube matrix with each option marked playable (or why not) for this device. The cached matrix
+    is device-independent, so this builds a copy."""
+    out = []
+    for row in matrix:
+        fpss = []
+        for fp in row["fps"]:
+            opts = []
+            for o in fp["opts"]:
+                ok, why = playable(Rendition(height=row["res"], vcodec=o.get("vcodec", "")), caps)
+                opts.append(dict(o, playable=ok, why=why))
+            fpss.append(dict(fp, opts=opts))
+        out.append(dict(row, fps=fpss))
+    return out
+
+
 def resolve_qualities(
     qurl: str = "",
     raw_h: str = "",
     raw_urls: str = "",
     raw_lad: str = "",
     ldiag: str = "",
+    caps=None,
 ) -> Dict[str, Any]:
-    """Resolve quality options for sniffed URLs or page URL."""
+    """Resolve quality options for sniffed URLs or page URL. With caps (the target device), every option
+    says whether that device can play it; unplayable ones stay listed so they can still be forced."""
     if raw_h or raw_urls or raw_lad:
         try:
             hmap = json.loads(raw_h) if raw_h else {}
@@ -185,44 +208,51 @@ def resolve_qualities(
         except Exception:
             ladder = {}
 
-        by_h: Dict[int, str] = {}
-        vs: List[Dict[str, Any]] = []
-
-        if not ladder:
-            probed: Dict[str, str] = {}
-            _first = urls[0] if urls else ""
-            if _first and not _first.split("?")[0].lower().endswith((".m3u8", ".m3u")):
-                probed[_first] = _fetch_playlist(_first, hmap)
-            if probed.get(_first) and "<MPD" in probed[_first]:
-                for hgt in _mpd_video_heights(probed[_first]):
-                    by_h[hgt] = f"{hgt}p"
-            else:
-                _mu, vs, _t = _resolve_sniffed_master(urls, hmap)
-                for v in vs:
-                    mm = re.match(r"(\d+)", v.get("quality", ""))
-                    if mm:
-                        by_h[int(mm.group(1))] = v["quality"]
-                if not by_h:
-                    for _u in urls:
-                        _t2 = probed[_u] if _u in probed else _fetch_playlist(_u, hmap)
-                        if _t2 and "<MPD" in _t2:
-                            for hgt in _mpd_video_heights(_t2):
-                                by_h[hgt] = f"{hgt}p"
-                            break
-
-        for hgt in ladder:
-            by_h.setdefault(hgt, f"{hgt}p")
-
-        quals = [by_h[hgt] for hgt in sorted(by_h, reverse=True)] or [v["quality"] for v in vs]
+        if ladder:
+            # the page's own player lists one stream per height
+            src = Source(renditions=[Rendition(url=u, height=h, id=f"{h}p") for h, u in ladder.items()])
+            n_found = len(src.renditions)
+        else:
+            # The same probe the cast uses (one fetcher, master discovery, DASH heights); media playlists
+            # aren't fetched, since only the ladder matters here and a signed one may be single-use.
+            src = probe(urls, hmap, probe_media=False)
+            has_heights = any(r.height for r in src.renditions)
+            n_found = len(src.renditions) if src.is_master or src.protocol == "dash" or (src.protocol == "file" and has_heights) else 0
+            if not n_found:
+                inferred = []
+                seen_h = set()
+                for u in urls:
+                    for mh in infer_all_qualities_from_url(u):
+                        if mh not in seen_h:
+                            seen_h.add(mh)
+                            rung_u = re.sub(r'/format/\d+', f'/format/{mh}', u) if '/format/' in u else u
+                            inferred.append(Rendition(url=rung_u, height=mh, id=f"{mh}p"))
+                    ih = infer_quality_from_url(u)
+                    if ih and ih not in seen_h:
+                        seen_h.add(ih)
+                        inferred.append(Rendition(url=u, height=ih, id=f"{ih}p"))
+                if inferred:
+                    inferred.sort(key=lambda r: r.height, reverse=True)
+                    src = Source(protocol="file", renditions=inferred)
+                    n_found = len(inferred)
+                else:
+                    src = Source()
+        rungs = ladder_for(src, caps)
+        quals = [e["quality"] for e in rungs]
+        quals.sort(key=_quality_rank, reverse=True)
         log(
-            f"qualities: sniffed n={len(urls)} hdrs={list(hmap)} -> {len(vs)}"
+            f"qualities: sniffed n={len(urls)} hdrs={list(hmap)} -> {n_found}"
             + (f" +page{sorted(ladder, reverse=True)}" if ladder else "")
             + f" [ldiag={ldiag[:130]}]"
         )
-        return {"ok": True, "qualities": quals, "matrix": []}
+        if caps is not None and rungs:
+            log("qualities: " + ", ".join(e["quality"] + ("" if e["playable"] else f" (no: {e['why']})") for e in rungs))
+        return {"ok": True, "qualities": quals, "matrix": [], "renditions": rungs}
 
     m = stream_meta(qurl) if qurl else {"qualities": []}
-    return {"ok": True, "qualities": m.get("qualities", []), "matrix": m.get("matrix", [])}
+    matrix = m.get("matrix", [])
+    return {"ok": True, "qualities": m.get("qualities", []),
+            "matrix": _annotate_matrix(matrix, caps) if caps is not None else matrix}
 
 
 def resolve_recording(
@@ -270,3 +300,75 @@ def resolve_recording(
 
     log(f"recording: {'resolved' if rec else 'none'} among {len(urls)} sniffed playlist(s)")
     return {"ok": True, "rec": rec, "live": _kick_live(page)}
+
+
+def describe_stream(media: str, hmap: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Describe one detected stream: duration, file size, protocol, castable, and quality resolution."""
+    from ..media.probe import probe, infer_quality_from_url
+    hmap = hmap or {}
+    src = probe([media], hmap, probe_media=True, guess=False)
+    tl = getattr(src, "timeline", None)
+    dur = float(getattr(tl, "duration", 0) or 0)
+    file_size = 0
+    res = ""
+
+    ih = infer_quality_from_url(media)
+    if not ih and getattr(src, "renditions", None):
+        for r in src.renditions:
+            if getattr(r, "height", 0):
+                ih = max(ih or 0, r.height)
+    if ih:
+        if ih >= 3840: res = "8K"
+        elif ih >= 3000: res = "6K"
+        elif ih >= 2500: res = "5K"
+        elif ih >= 2000: res = "4K"
+        elif ih >= 1400: res = "2K"
+        elif ih >= 1000: res = "1080p"
+        elif ih >= 700: res = "720p"
+        elif ih >= 450: res = "480p"
+        else: res = f"{ih}p"
+
+    if src.protocol == "file":
+        try:
+            from ..media.probe import playlist_fetcher
+            fh = dict(hmap or {})
+            fh.setdefault("User-Agent", "Mozilla/5.0")
+            resp = playlist_fetcher().fetch(media, headers=fh, timeout=5, range_header="bytes=0-8191")
+            try:
+                cr = resp.headers.get("Content-Range") or ""
+                m_sz = re.search(r"/(\d+)", cr)
+                if m_sz:
+                    file_size = int(m_sz.group(1))
+                else:
+                    cl = resp.headers.get("Content-Length")
+                    if cl and resp.status_code == 200:
+                        file_size = int(cl)
+                if dur <= 0:
+                    chunk = resp.read(8192)
+                    pos = chunk.find(b"mvhd")
+                    if pos >= 4 and len(chunk) >= pos + 24:
+                        version = chunk[pos + 4]
+                        if version == 0 and len(chunk) >= pos + 24:
+                            ts = int.from_bytes(chunk[pos + 16:pos + 20], "big")
+                            mvhd_dur = int.from_bytes(chunk[pos + 20:pos + 24], "big")
+                            if ts > 0 and mvhd_dur > 0:
+                                dur = round(mvhd_dur / ts, 1)
+                        elif version == 1 and len(chunk) >= pos + 36:
+                            ts = int.from_bytes(chunk[pos + 24:pos + 28], "big")
+                            mvhd_dur = int.from_bytes(chunk[pos + 28:pos + 36], "big")
+                            if ts > 0 and mvhd_dur > 0:
+                                dur = round(mvhd_dur / ts, 1)
+            finally:
+                resp.close()
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "protocol": src.protocol,
+        "castable": bool(src.castable),
+        "kind": getattr(tl, "kind", "") or "",
+        "duration": dur,
+        "size": file_size,
+        "res": res,
+    }

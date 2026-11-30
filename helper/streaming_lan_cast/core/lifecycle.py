@@ -14,6 +14,8 @@ import tempfile
 import time
 from typing import Optional, Tuple
 
+from ..config.paths import slc_home
+
 from ..config.models import AppSettings
 from .logging import LogManager
 from .platform import PLATFORM
@@ -60,6 +62,12 @@ dmr_port = 9197
 # Local binding interface (default: 127.0.0.1 for security)
 bind_host = 127.0.0.1
 
+# Renderers never fetch the internet themselves (the TV/headset isn't on your VPN) (default: true)
+vpn_only = true
+
+# Refuse to cast while the VPN is down (default: false: casts use whatever route the computer has)
+require_vpn = false
+
 [playback]
 # Default media stream quality (best, 1080p60, 720p, 480p, worst)
 default_quality = best
@@ -79,6 +87,10 @@ low_latency = false
 # Seconds to wait for slow on-demand VOD feeds before timeout (default: 60)
 vod_pull_wait = 60
 
+# How far ahead of the playback position media may be fetched from the site, in seconds
+# (default: 180). Inside it, fetching runs at full speed; past it, at the video's own rate.
+max_ahead_s = 180
+
 # Disable TLS certificate verification for upstream media fetches (not recommended)
 insecure = false
 
@@ -97,12 +109,17 @@ h264_max_height = 1088
 
 # Google Cast custom receiver application ID
 cast_app_id = C4B6F8FF
+
+[site_allow]
+# site = tags allowed beyond "player" (comma separated): reads-ahead, measures, downloads
+# eporner.com = measures
+# youtube.com = reads-ahead, downloads
 """
 
 
 def ensure_app_dirs(token_dir: Optional[str] = None, log_dir: Optional[str] = None) -> Tuple[str, str]:
     """Ensure ~/.streaming-lan-cast/ and ~/.streaming-lan-cast/logs/ exist with secure permissions."""
-    t_dir = os.path.abspath(token_dir or os.path.join(os.path.expanduser("~"), ".streaming-lan-cast"))
+    t_dir = os.path.abspath(token_dir or slc_home())
     l_dir = os.path.abspath(log_dir or os.path.join(t_dir, "logs"))
 
     try:
@@ -161,7 +178,7 @@ def generate_default_config_file(path: str, overwrite: bool = False) -> bool:
 
 def ensure_auth_token(token_file: Optional[str] = None, token_dir: Optional[str] = None) -> Tuple[str, bool, str]:
     """Load or generate the shared authentication secret token and enforce permissions."""
-    t_dir = token_dir or os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
+    t_dir = token_dir or slc_home()
     t_file = token_file or os.path.join(t_dir, "token")
 
     os.makedirs(t_dir, mode=0o700, exist_ok=True)
@@ -243,6 +260,17 @@ class AppLifecycle:
             get_settings,
         )
         from ..utils.network import _install_safe_url_opener
+
+        # 0. File descriptor limit pre-flight
+        if PLATFORM.name in ("darwin", "linux"):
+            try:
+                import resource
+                soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                target = min(hard, 10240) if hard > 0 else 10240
+                if soft < target:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            except Exception:
+                pass
 
         # 1. Filesystem pre-flight
         t_dir, l_dir = ensure_app_dirs()

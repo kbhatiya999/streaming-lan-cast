@@ -295,6 +295,8 @@ if [ "$OS" = "Darwin" ]; then
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key>
   <dict><key>SuccessfulExit</key><false/></dict>
+  <key>SoftResourceLimits</key>
+  <dict><key>NumberOfFiles</key><integer>10240</integer></dict>
 </dict>
 </plist>
 EOF

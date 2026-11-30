@@ -22,3 +22,14 @@ streaming-lan-cast.log
 
 # macOS (contributors)
 .DS_Store
+
+# Playground runtime artifacts and synthetic assets
+playground/results/
+playground/.venv/
+playground/assets/*.mp4
+playground/assets/*.ts
+playground/assets/*.m3u8
+.venv-playground/
+
+# Local reverse-engineering scratch downloads
+scratch/

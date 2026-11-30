@@ -65,9 +65,13 @@ def fetch_key(
 
     req_hdrs = dict(headers or {})
     req_hdrs.setdefault("User-Agent", "Mozilla/5.0")
-    req = urllib.request.Request(key_url, headers=req_hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        key_data = resp.read(1024)
+    from ...core.pacer import NullPacer
+    from ..fetch import FetchClient
+    client = FetchClient(NullPacer(), default_headers=req_hdrs)
+    try:
+        key_data = client.fetch_bytes(key_url, timeout=timeout, max_bytes=1024)
+    except Exception:
+        key_data = b""
 
     if cache is not None and key_data:
         cache.put(key_url, key_data)

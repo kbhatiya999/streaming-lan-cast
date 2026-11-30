@@ -57,23 +57,25 @@ class TestResilienceLifecycle(unittest.TestCase):
             self.assertFalse(t.is_alive(), "_refresh_ytdlp_loop did not exit cleanly")
             self.assertLess(elapsed, 0.15, f"_refresh_ytdlp_loop took too long to wake: {elapsed:.3f}s")
 
-    def test_prepare_media_server_unlinks_config_on_adapter_failure(self):
-        """If an adapter raises an exception, ExitStack must immediately unlink the temporary header file."""
+    def test_prepare_media_server_unlinks_config_on_strategy_failure(self):
+        """If strategy execution raises an exception, ExitStack must immediately unlink the temporary header file."""
         args = MagicMock()
         args.url = "https://example.com/stream"
         args.media_url = ""
         args.add_header = ["Authorization: Bearer secret_token"]
+        args.source = ""
+        args.source_obj = None
+        args.handoff = {}
+        args.strategy = ""
 
         caps = DeviceCaps()
 
-        # Mock ADAPTER_REGISTRY so an adapter matches but raises during prepare
-        mock_adapter = MagicMock()
-        mock_adapter.can_handle.return_value = True
-        mock_adapter.prepare.side_effect = RuntimeError("Demuxer crash during initialization")
-
-        with patch("helper.streaming_lan_cast.adapters.ADAPTER_REGISTRY", [mock_adapter]):
-            with self.assertRaises(RuntimeError):
-                prepare_media_server(args, "192.168.1.10", caps, tv="Living Room")
+        with patch("helper.streaming_lan_cast.core.orchestrator.run_strategy", side_effect=RuntimeError("Strategy crash")):
+            with patch("helper.streaming_lan_cast.resolvers.ResolverRegistry.resolve") as mock_res:
+                from helper.streaming_lan_cast.core.source import Source
+                mock_res.return_value = [Source(protocol="pipe", url="https://example.com/stream")]
+                with self.assertRaises(RuntimeError):
+                    prepare_media_server(args, "192.168.1.10", caps, tv="Living Room")
 
         # Verify that the header config created in args._header_cfg was unlinked
         header_cfg = getattr(args, "_header_cfg", None)
@@ -81,34 +83,37 @@ class TestResilienceLifecycle(unittest.TestCase):
         self.assertFalse(os.path.exists(header_cfg), f"Temporary header config {header_cfg} was leaked!")
 
     def test_prepare_media_server_transfers_config_cleanup_to_session(self):
-        """When an adapter succeeds, header config is kept alive during playback and unlinked on session.cleanup()."""
+        """When a strategy succeeds, header config is kept alive during playback and unlinked on session.cleanup()."""
         args = MagicMock()
         args.url = "https://example.com/stream"
         args.media_url = ""
         args.add_header = ["X-Custom-Header: value123"]
+        args.source = ""
+        args.source_obj = None
+        args.handoff = {}
+        args.strategy = ""
 
         caps = DeviceCaps()
 
         created_cfg = None
 
-        def fake_prepare(a, ip, c, tv, hmap, cleanups):
+        def fake_start(ctx, pin=""):
             nonlocal created_cfg
-            created_cfg = a._header_cfg
+            created_cfg = ctx.args._header_cfg
             # Verify file exists on disk while session is being prepared
             self.assertTrue(os.path.exists(created_cfg))
             return MediaSession(
                 local_url="http://127.0.0.1:8080/live.ts",
                 mime_type="video/mp2t",
                 title="Test Stream",
-                cleanups=cleanups,
+                cleanups=ctx.cleanups,
             )
 
-        mock_adapter = MagicMock()
-        mock_adapter.can_handle.return_value = True
-        mock_adapter.prepare.side_effect = fake_prepare
-
-        with patch("helper.streaming_lan_cast.adapters.ADAPTER_REGISTRY", [mock_adapter]):
-            session = prepare_media_server(args, "192.168.1.10", caps, tv="Living Room")
+        with patch("helper.streaming_lan_cast.core.orchestrator.run_strategy", side_effect=fake_start):
+            with patch("helper.streaming_lan_cast.resolvers.ResolverRegistry.resolve") as mock_res:
+                from helper.streaming_lan_cast.core.source import Source
+                mock_res.return_value = [Source(protocol="pipe", url="https://example.com/stream")]
+                session = prepare_media_server(args, "192.168.1.10", caps, tv="Living Room")
 
         self.assertIsNotNone(session)
         self.assertIsNotNone(created_cfg)

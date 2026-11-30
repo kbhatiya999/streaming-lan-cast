@@ -11,6 +11,7 @@ from ..config import (
 )
 from ..core.enums import SourceKind, TransportProtocol, TransportState
 from ..core.models import ActionResponse, CastSessionState
+from ..core.playlist import AppendedPlaylist, PlaylistItem
 from ..drivers.player import BaseRemotePlayer, NullPlayer
 from ..utils import (
     clear_cast_state,
@@ -27,6 +28,7 @@ class CastStateManager:
     def __init__(self):
         self._lock = threading.Lock()
         self.state = CastSessionState()
+        self.playlist = AppendedPlaylist()
         self.active_player: BaseRemotePlayer = NullPlayer()
         self.last_error: Optional[ActionResponse] = None
         self.grace_until: float = 0.0
@@ -104,6 +106,8 @@ class CastStateManager:
         cast_model: str = "",
         cast_name: str = "",
         headers: Optional[Dict[str, str]] = None,
+        strategy: str = "",
+        duration: float = 0.0,
         grace: float = 15.0,
     ) -> None:
         """Update active session attributes and persist."""
@@ -120,11 +124,161 @@ class CastStateManager:
             self.state.cast_model = cast_model
             self.state.cast_name = cast_name
             self.state.headers = dict(headers or {})
+            self.state.strategy = strategy
             self.state.alive = True
             self.state.start_time = time.time()
             if grace > 0:
                 self.grace_until = time.time() + grace
+
+            self.playlist = AppendedPlaylist()
+            item0 = PlaylistItem(
+                index=0,
+                url=url,
+                media_url=media_url or url,
+                title=title or url,
+                duration=max(0.0, float(duration or 0.0)),
+                headers=dict(headers or {}),
+            )
+            self.playlist.append(item0)
+            self.state.duration = self.playlist.total_duration
+            self.state.playlist_count = self.playlist.count
+            self.state.playlist = self.playlist.to_snap()
             save_cast_state(self.state.to_dict())
+
+    def _get_track_target(self, idx: int) -> Tuple[str, str, Optional[str]]:
+        import urllib.parse
+        from ..core.session_record import read_session
+        from ..drivers.dlna import didl, didl_hls, didl_vod
+        if not self.playlist.items or idx >= len(self.playlist.items):
+            return "", "", None
+        cur_item = self.playlist.items[idx]
+        title = cur_item.title or f"Track {idx + 1}"
+        sess = read_session() or {}
+        local_url = sess.get("local_url", "")
+        strat = sess.get("strategy", "")
+        is_mp4 = local_url.endswith(".mp4") or strat in ("seekable-file", "stitched-mp4")
+        if local_url:
+            p_split = urllib.parse.urlsplit(local_url)
+            base_proxy = f"{p_split.scheme}://{p_split.netloc}"
+            if is_mp4:
+                url = f"{base_proxy}/track/{idx}/video.mp4"
+                meta = didl_vod(url, title, "video/mp4")
+            else:
+                url = f"{base_proxy}/track/{idx}/live.m3u8"
+                meta = didl_hls(url, title)
+        else:
+            url = cur_item.media_url or cur_item.url
+            if url and (".mp4" in url or is_mp4):
+                meta = didl_vod(url, title, "video/mp4")
+            elif url and ".m3u8" in url:
+                meta = didl_hls(url, title)
+            else:
+                meta = didl(url, title)
+        return url, title, meta
+
+    def append_item(self, item: PlaylistItem) -> int:
+        """Append an item to the active session playlist."""
+        with self._lock:
+            idx = self.playlist.append(item)
+            self.state.duration = self.playlist.total_duration
+            self.state.playlist_count = self.playlist.count
+            self.state.playlist = self.playlist.to_snap()
+            if idx > 0:
+                first_title = self.playlist.items[0].title or "Video"
+                self.state.title = f"{first_title} (+{idx} more)"
+            # If this newly appended item is immediately next after the active track, stage it (playlist mode only)!
+            if self.state.queue_mode != "append" and idx == self.state.current_track + 1 and self.active_player:
+                try:
+                    u, t, m = self._get_track_target(idx)
+                    self.active_player.set_next(u, t, meta=m)
+                except Exception as e:
+                    pass
+            save_cast_state(self.state.to_dict())
+            return idx
+
+    def next_track(self) -> ActionResponse:
+        """Advance to next track in playlist."""
+        with self._lock:
+            if not self.playlist.items or self.state.current_track >= len(self.playlist.items) - 1:
+                return ActionResponse(ok=False, reason="AT_END_OF_PLAYLIST", error_detail="Already at the last track")
+            self.state.current_track += 1
+            self.state.duration = self.playlist.items[self.state.current_track].duration
+            cur_url, cur_title, cur_meta = self._get_track_target(self.state.current_track)
+            self.state.current_track_title = cur_title
+
+            resp = ActionResponse(ok=False)
+            if self.active_player:
+                from ..drivers.player import DlnaPlayer, CastPlayer
+                if isinstance(self.active_player, DlnaPlayer):
+                    from ..drivers.dlna import set_and_play
+                    try:
+                        set_and_play(self.active_player.driver.control_url, cur_url, cur_title, meta=cur_meta)
+                        resp = ActionResponse(ok=True)
+                    except Exception as e:
+                        resp = ActionResponse(ok=False, error_detail=str(e))
+                elif isinstance(self.active_player, CastPlayer):
+                    try:
+                        content_type = "video/mp4" if ".mp4" in cur_url else "application/vnd.apple.mpegurl"
+                        self.active_player.driver.mc.play_media(cur_url, content_type=content_type, title=cur_title)
+                        resp = ActionResponse(ok=True)
+                    except Exception as e:
+                        resp = ActionResponse(ok=False, error_detail=str(e))
+                else:
+                    resp = self.active_player.next_track()
+            else:
+                resp = ActionResponse(ok=True)
+
+            # Stage the track after this one if available
+            if self.active_player and self.state.current_track + 1 < len(self.playlist.items):
+                nxt_url, nxt_title, nxt_meta = self._get_track_target(self.state.current_track + 1)
+                try:
+                    self.active_player.set_next(nxt_url, nxt_title, meta=nxt_meta)
+                except Exception:
+                    pass
+            save_cast_state(self.state.to_dict())
+            return resp
+
+    def prev_track(self) -> ActionResponse:
+        """Go back to previous track in playlist."""
+        with self._lock:
+            if not self.playlist.items or self.state.current_track <= 0:
+                return ActionResponse(ok=False, reason="AT_START_OF_PLAYLIST", error_detail="Already at the first track")
+            self.state.current_track -= 1
+            self.state.duration = self.playlist.items[self.state.current_track].duration
+            cur_url, cur_title, cur_meta = self._get_track_target(self.state.current_track)
+            self.state.current_track_title = cur_title
+
+            resp = ActionResponse(ok=False)
+            if self.active_player:
+                from ..drivers.player import DlnaPlayer, CastPlayer
+                if isinstance(self.active_player, DlnaPlayer):
+                    from ..drivers.dlna import set_and_play
+                    try:
+                        set_and_play(self.active_player.driver.control_url, cur_url, cur_title, meta=cur_meta)
+                        resp = ActionResponse(ok=True)
+                    except Exception as e:
+                        resp = ActionResponse(ok=False, error_detail=str(e))
+                elif isinstance(self.active_player, CastPlayer):
+                    try:
+                        content_type = "video/mp4" if ".mp4" in cur_url else "application/vnd.apple.mpegurl"
+                        self.active_player.driver.mc.play_media(cur_url, content_type=content_type, title=cur_title)
+                        resp = ActionResponse(ok=True)
+                    except Exception as e:
+                        resp = ActionResponse(ok=False, error_detail=str(e))
+                else:
+                    resp = self.active_player.prev_track()
+            else:
+                resp = ActionResponse(ok=True)
+
+            # Stage the track after this one if available
+            if self.active_player and self.state.current_track + 1 < len(self.playlist.items):
+                nxt_url, nxt_title, nxt_meta = self._get_track_target(self.state.current_track + 1)
+                try:
+                    self.active_player.set_next(nxt_url, nxt_title, meta=nxt_meta)
+                except Exception:
+                    pass
+            save_cast_state(self.state.to_dict())
+            return resp
 
     def update_title(self, title: str, epoch: int) -> bool:
         """Update session title if epoch matches current session."""
@@ -159,6 +313,7 @@ class CastStateManager:
         """Reset state back to empty idle state."""
         with self._lock:
             self.state.reset()
+            self.playlist.clear()
             self.active_player = NullPlayer()
             self.last_error = None
             self.dvr_urls.clear()

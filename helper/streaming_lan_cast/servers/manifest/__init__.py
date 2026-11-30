@@ -20,11 +20,9 @@ from .rewriter import (
     rewrite_manifest,
 )
 from .variants import (
-    _H264_MAXH,
     _VCODEC_ORDER,
     codec_family,
     master_url_candidates,
-    page_hls_ladder,
     parse_master_variants,
     prefer_h264_codec,
 )
@@ -42,12 +40,10 @@ __all__ = [
     "codec_family",
     "parse_master_variants",
     "master_url_candidates",
-    "page_hls_ladder",
     "prefer_h264_codec",
     "KeyCache",
     "parse_key_tag",
     "fetch_key",
     "rewrite_key_tag",
-    "_H264_MAXH",
     "_VCODEC_ORDER",
 ]

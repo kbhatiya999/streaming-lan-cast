@@ -18,8 +18,9 @@ from .models import (
     NetworkSettings,
     PlaybackSettings,
 )
+from .paths import slc_home
 
-HELPER_VERSION = "0.5.17"
+HELPER_VERSION = "0.6.0"
 VERSION_URL = "https://fabriziosantidev.github.io/streaming-lan-cast/version.json"
 
 DEFAULT_URL = ""
@@ -33,14 +34,25 @@ STATEFILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-state.json")
 PROXY_LOG = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-cast.log")
 PROXY_ERR_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-proxy-error.json")
 PROXY_CTL_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-proxy-ctl.json")
-PROXY_NOLIVE_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-nolive")
-PROXY_SEEK_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-seekable")
+PROXY_LINK_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-link.json")      # proxy->control: the TV takes less than this quality needs
+# worker -> control: what the running cast serves (core/session_record.py)
+SESSION_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-session.json")
+# control -> worker: the Source the control server probed and chose from (owner-only; no headers)
+SOURCE_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-source.json")
+# control -> worker: multi-video queue playlist items
+PLAYLIST_FILE = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-playlist.json")
 
 # Token directory and secret auth token file
-TOKEN_DIR = os.path.join(os.path.expanduser("~"), ".streaming-lan-cast")
+TOKEN_DIR = slc_home()
 CONFIG_FILE = os.path.join(TOKEN_DIR, "config.ini")
 YTDLP_STAMP = os.path.join(TOKEN_DIR, "ytdlp-refreshed")
 TOKEN_FILE = os.path.join(TOKEN_DIR, "token")
+TUNING_FILE = os.path.join(TOKEN_DIR, "tuning.json")
+ATTEMPTS_FILE = os.path.join(TOKEN_DIR, "attempts.json")
+LAST_CAST_FILE = os.path.join(TOKEN_DIR, "last_cast.json")
+FAILED_CAST_FILE = os.path.join(TOKEN_DIR, "failed_cast.json")
+QUEUE_CACHE_FILE = os.path.join(TOKEN_DIR, "queue.json")
+MEDIA_SERVER_PORT = 43905
 
 # Log directories and files (split by process to prevent multi-process lock contention)
 LOG_DIR = os.path.join(TOKEN_DIR, "logs")
@@ -56,7 +68,6 @@ DLNA_VOD_CF = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=017000000000000000000
 MIME = "video/mpeg"
 DLNA_MAX_RETRIES = 6
 
-VOD_SPOOL_DIR = os.path.join(tempfile.gettempdir(), "streaming-lan-cast-vod")
 VOD_PULL_WAIT = 60
 
 # Platform flags
@@ -67,12 +78,7 @@ FROZEN = getattr(sys, "frozen", False)
 # Google Cast Receiver App ID (branded receiver by default)
 _CAST_RECEIVER_APP = os.environ.get("SLC_CAST_APP_ID", "C4B6F8FF")
 
-_CAST_SNAP_FIELDS = ("url", "device", "name", "title", "quality")
-try:
-    _H264_MAXH = int(os.environ.get("SLC_H264_MAXH", "1088") or 1088)
-except (ValueError, TypeError):
-    _H264_MAXH = 1088
-
+_CAST_SNAP_FIELDS = ("url", "device", "name", "title", "quality", "strategy")
 # Shared state tracking dicts
 _UPDATE = {"latest": "", "min_ext": ""}
 _REPLAY = {
@@ -82,6 +88,7 @@ _REPLAY = {
     "stitch": False, "base": None, "tail": None, "tail_seq": -1
 }
 _SEG_SERVED = {"at": 0.0}
+_PROXY_STATS = {"bytes_served": 0, "upstream_errors": 0}
 _PAGE_NOTE = {"last": ""}
 _PUSH = {"since": 0.0, "sent": 0, "media": 0.0, "queued": 0}
 _WIN = {"ended_at": 0.0}

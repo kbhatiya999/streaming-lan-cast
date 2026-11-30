@@ -7,6 +7,7 @@ import datetime
 import gzip
 import http.server
 import json
+import logging
 import math
 import os
 import re
@@ -20,8 +21,10 @@ import urllib.parse
 import urllib.request
 from xml.sax.saxutils import escape, unescape
 
-from ..config import PROXY_ERR_FILE, _REPLAY, _SEG_SERVED
+from ..config import PLAYLIST_FILE, PROXY_ERR_FILE, _PROXY_STATS, _REPLAY, _SEG_SERVED
 from ..utils import _pid_is_proxy, _redact_url, _safe_unlink, log
+from ..utils.network import _await_drain, _link_sample
+from .segment_cache import SegmentCache
 from .manifest import (
     ManifestAST,
     HlsTag,
@@ -32,10 +35,8 @@ from .manifest import (
     absolutize_mpd as _absolutize_mpd,
     mpd_video_heights as _mpd_video_heights,
     mpd_filter_height as _mpd_filter_height,
-    codec_family as _codec_family,
     parse_master_variants as _parse_master_variants,
     master_url_candidates as _master_url_candidates,
-    page_hls_ladder as _page_hls_ladder,
     prefer_h264_codec as _prefer_h264_codec,
 )
 
@@ -45,11 +46,31 @@ def _proxy_playlist_note(text):
     included, so no signed query strings reach the log."""
     bits = ["master" if "#EXT-X-STREAM-INF" in text else "media"]
     if bits[0] == "master":
+        heights = sorted({int(h) for h in re.findall(r"RESOLUTION=\d+x(\d+)", text)}, reverse=True)
+        bits.append(f"variants={text.count('#EXT-X-STREAM-INF')}")
+        if heights:
+            bits.append("heights=" + "/".join(map(str, heights)))
+        audio = sum(1 for ln in text.splitlines()
+                    if ln.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in ln and "URI=" in ln)
+        if audio:
+            bits.append(f"separate-audio={audio}")   # demuxed: video and audio are separate playlists
         codecs = re.findall(r'CODECS="([^"]+)"', text)
         if codecs:
-            bits.append("codecs=" + ",".join(sorted({c.strip() for cs in codecs for c in cs.split(",")}))[:48])
+            bits.append("codecs=" + ",".join(sorted({c.strip() for cs in codecs for c in cs.split(",")}))[:200])
     else:
         bits.append(f"segs={text.count('#EXTINF')}")
+        td = re.search(r"#EXT-X-TARGETDURATION:(\d+)", text)
+        if td:
+            bits.append(f"target={td.group(1)}s")
+        pt = re.search(r"#EXT-X-PLAYLIST-TYPE:(\w+)", text)
+        if pt:
+            bits.append(f"type={pt.group(1)}")
+        seg = next((ln for ln in text.splitlines() if ln and not ln.startswith("#")), "")
+        ext = re.search(r"\.(ts|m4s|mp4|aac|m4a|vtt|webm)(?:[?/]|$)", seg)
+        if ext:
+            bits.append(f"seg=.{ext.group(1)}")
+        elif "googlevideo.com" in seg:
+            bits.append("seg=googlevideo")
     if "#EXT-X-PART" in text or "#EXT-X-PRELOAD-HINT" in text:
         bits.append("LL")
     if "#EXT-X-MAP" in text:
@@ -60,6 +81,15 @@ def _proxy_playlist_note(text):
     if "#EXT-X-ENDLIST" in text:
         bits.append("VOD")
     return " ".join(bits)
+
+
+def _res_label(u):
+    """Short secret-free name for an upstream resource: YouTube itag, else the file name."""
+    m = re.search(r"[/&?]itag[/=](\d+)", u or "")
+    if m:
+        return f"itag {m.group(1)}"
+    name = (u or "").split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+    return name[:40] or "?"
 
 
 def _ll_fetch_url(source, req_path):
@@ -181,11 +211,21 @@ def _dvr_anchor(text, base_url, back_s, answers, probes=9, keep=17280):
 
 def _seg_answers(url, hdr_map):
     """Whether a segment url returns media, which is how a number is found to be within reach."""
+    from ..core.pacer import NullPacer
+    from .fetch import FetchClient, FetchError
+    client = FetchClient(pacer=NullPacer(), default_headers=dict(hdr_map or {}))
     try:
-        req = urllib.request.Request(url, headers=dict(hdr_map or {}))
-        with urllib.request.urlopen(req, timeout=10) as r:
-            r.read(1)
-        return True
+        # the first bytes are enough to know it answers; a whole segment would pass the null pacer's cap
+        resp = client.fetch(url, timeout=10, range_header="bytes=0-1023")
+        try:
+            resp.read(1)
+            return resp.status_code < 400
+        finally:
+            resp.close()
+    except FetchError as e:
+        if e.code == 413:             # the host ignored the Range and sent the whole segment: it answers
+            return True
+        return False
     except Exception:
         return False
 
@@ -215,24 +255,18 @@ def _dvr_playlist(anchor, live, window_s):
 
 
 def _cf_get(url, headers=None, timeout=12):
-    """GET url and return (status, text). Uses curl_cffi with a browser TLS fingerprint when it is
-    installed, since some hosts answer a plain client with a bot check; falls back to urllib."""
+    """GET url and return (status, text). Uses FetchClient with NullPacer and browser headers."""
+    from ..core.pacer import NullPacer
+    from .fetch import FetchClient
     h = {"User-Agent": "Mozilla/5.0", "Accept": "application/json, text/plain, */*"}
     h.update(headers or {})
+    client = FetchClient(pacer=NullPacer(), default_headers=h)
     try:
-        from curl_cffi import requests as _cr
-        r = _cr.get(url, headers=h, timeout=timeout, impersonate="chrome")
-        return r.status_code, r.text
-    except ImportError:
-        pass
-    except Exception as e:
-        log(f"recording: fetch {_redact_url(url)} -> {type(e).__name__}")
-        return 0, ""
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout) as r:
-            return r.getcode() or 200, r.read(2_000_000).decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, ""
+        resp = client.fetch(url, timeout=timeout)
+        try:
+            return resp.status_code, resp.read().decode("utf-8", "replace")
+        finally:
+            resp.close()
     except Exception as e:
         log(f"recording: fetch {_redact_url(url)} -> {type(e).__name__}")
         return 0, ""
@@ -527,120 +561,6 @@ def _recording_among(candidates, fetch_text, quality=""):
     return media or master
 
 
-def _fetch_playlist(url, hdr_map, timeout=8):
-    """GET an .m3u8 with the sniffed headers; return its body text, or None on any error (logging the
-    HTTP status so a wrong guessed name (404) reads differently from a signature-locked one (403))."""
-    try:
-        h = dict(hdr_map or {}); h.setdefault("User-Agent", "Mozilla/5.0")
-        with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout) as r:
-            return r.read(2_000_000).decode("utf-8", "replace")
-    except Exception as e:
-        code = getattr(e, "code", None)
-        log(f"variants: fetch {_redact_url(url)} -> {('HTTP ' + str(code)) if code else type(e).__name__}")
-        return None
-
-
-def _playlist_shape(text):
-    """A short, secret-free descriptor of a playlist that didn't parse as a master, for diagnosing a new
-    host from the log. Only #EXT-X-STREAM-INF attribute lines are surfaced; segment/variant URI lines
-    (which carry signed query strings) are never logged."""
-    if not text:
-        return ""
-    if "#EXTM3U" not in text[:64]:
-        return " [not m3u8]"
-    infs = [ln.strip()[18:][:80] for ln in text.splitlines() if ln.startswith("#EXT-X-STREAM-INF")]
-    if infs:
-        return f" [STREAM-INF x{len(infs)}: {' | '.join(infs[:3])}]"
-    if "#EXTINF" in text:
-        return " [media playlist]"
-    return " [no STREAM-INF]"
-
-
-def _headers_list_to_map(headers):
-    """['Referer=...', 'Cookie=...'] (the replay list) -> {'Referer': '...', ...} for a fetch. The first
-    '=' splits, so a value that itself contains '=' (a signed URL) is preserved."""
-    out = {}
-    for h in (headers or []):
-        name, sep, value = h.partition("=")
-        if sep and name:
-            out[name] = value
-    return out
-
-
-def _resolve_sniffed_master(urls, hdr_map):
-    """From the HLS URLs a tab sniffed (newest-first), return (master_url, variants): the URL that is (or
-    leads to) the multi-quality master and its video variants, highest-first. A player fetches the master
-    once then rides a variant, and separate audio/video tracks or low-latency live playback only work when
-    the *master* is cast (so the receiver pairs the tracks and adapts) - yet the sniffer usually reports a
-    variant. So this tries each sniffed URL as a master, then falls back to guessing sibling/parent master
-    URLs from the newest one (see _master_url_candidates), keeping the richest. Returns (newest_url, []) if
-    nothing lists variants. Fetches are time-bounded so an unresponsive host can't stall the caller. Uses
-    the sniffed Referer/Origin the host requires. Returns (master_url, variants, playlist_text): the body
-    is the master's (or the newest sniffed body when no master was found) so a caller can classify it
-    without re-fetching."""
-    urls = [u for u in (urls or []) if u and u.startswith(("http://", "https://"))]
-    if not urls:
-        return "", [], None
-    seen, best_url, best, best_text, first_text = set(), urls[0], [], None, None
-    merged = {}                                          # quality -> variant, unioned across every master
-    deadline = time.monotonic() + 7
-    # A live stream sniffs a dozen media chunklists but usually no master. A chunklist/segment is very
-    # unlikely to BE a master, so probing them first only burns the time budget before the derived
-    # sibling/parent guesses (where a live master like llhls.m3u8 actually is) are reached. Probe the
-    # plausible masters (non-chunklist sniffed URLs) and the derived guesses first, but DEFER the
-    # chunklist-named URLs to the end rather than dropping them, so an unconventionally chunklist-named
-    # master is still tried within the deadline when nothing better was found.
-    def _worth_probing(u):
-        f = u.split("?")[0].rsplit("/", 1)[-1].lower()
-        return not (f.startswith("chunklist") or f.endswith((".ts", ".m4s", ".aac", ".mp4")))
-    likely = [u for u in urls if _worth_probing(u)]
-    deferred = [u for u in urls if not _worth_probing(u)]
-
-    def _probe(seq):
-        nonlocal best_url, best, best_text, first_text
-        for u in seq:
-            if time.monotonic() >= deadline:
-                return True                              # out of the time budget -> stop
-            if u in seen:
-                continue
-            seen.add(u)
-            text = _fetch_playlist(u, hdr_map, timeout=3)
-            if u == urls[0]:
-                first_text = text
-            if text is None:
-                continue
-            vs = _parse_master_variants(u, text)
-            for v in vs:                                 # some hosts split qualities across per-quality masters
-                cur = merged.get(v["quality"])
-                if cur is None or (_VCODEC_ORDER.get(v["vcodec"], 0), v["bw"]) > (_VCODEC_ORDER.get(cur["vcodec"], 0), cur["bw"]):
-                    merged[v["quality"]] = v
-            if len(vs) > len(best):
-                best_url, best, best_text = u, vs, text   # the single richest master = the adaptive cast source
-            if len(best) >= 2:                            # one master already lists the full ladder; stop probing
-                return True
-        return False
-
-    # Probe the sniffed URLs first. Only derive+probe sibling/parent master candidates when NONE of the
-    # sniffed URLs is itself a master: guessing master URLs the host doesn't serve is a slow 404 walk that
-    # burns the time budget (and delays the cast) once we already hold the master. A live stream that
-    # sniffed only chunklists finds no master here, so it still falls through to the guesses + deferred.
-    done = _probe(likely)
-    if not done and not best:
-        _probe(_master_url_candidates(urls[0]) + deferred)
-    variants = sorted(merged.values(), key=lambda v: (v["height"], v["bw"]), reverse=True)
-    if variants:
-        log(f"master: {best_url.split('?')[0][-52:]} -> {len(variants)} ({', '.join(v['quality'] for v in variants)})")
-    else:
-        log(f"master: none for {urls[0].split('?')[0][-52:]}{_playlist_shape(first_text)}")
-    return best_url, variants, (best_text if best else first_text)
-
-
-def _hls_variants(url, hdr_map):
-    """Video variants (highest-first, one per resolution) of the master behind one sniffed URL, or [].
-    Convenience wrapper over _resolve_sniffed_master for callers that hold a single URL."""
-    return _resolve_sniffed_master([url], hdr_map)[1]
-
-
 def align_to_request(req_range, status, uh):
     """Ranging headers to answer with, plus how many leading bytes to drop, when the host starts a
     range response earlier than asked (some ignore Range and send the file from the top). Keeping
@@ -667,169 +587,34 @@ def align_to_request(req_range, status, uh):
     return 206, f"bytes {want}-{total - 1}/{total}", str(total - want), skip
 
 
-def _media_signature(buf):
-    """Locate a media container inside buf (which may carry a wrapper header). Returns (kind, offset):
-    'ts'/'fmp4' and the byte offset where it begins (0 = plain media, >0 = wrapped), or ('', -1) if
-    none is found (a genuine image)."""
-    if not buf:
-        return "", -1
-    n = len(buf)
-
-    def _kind_at(o):                                    # what media, if any, begins exactly at o
-        if o + 8 <= n and buf[o + 4:o + 8] in (b"ftyp", b"styp", b"moof", b"sidx"):
-            return "fmp4"
-        if 0 <= o < n and buf[o] == 0x47 and o + 376 < n and buf[o + 188] == 0x47 and buf[o + 376] == 0x47:
-            return "ts"
-        return ""
-
-    if buf[:8] == b"\x89PNG\r\n\x1a\n":
-        # a leading PNG: walk its chunks to IEND for the exact end. A byte scan can match a false sync
-        # inside a larger PNG's data and cut the media at the wrong offset; the media begins right after
-        # the PNG, so take that offset when a container actually starts there.
-        i = 8
-        while i + 12 <= n:
-            ln = int.from_bytes(buf[i:i + 4], "big")
-            typ = buf[i + 4:i + 8]
-            i += 12 + ln
-            if typ == b"IEND":
-                k = _kind_at(i)
-                if k:
-                    return k, i
-                break
-            if i > n:
-                break
-    for tag in (b"ftyp", b"styp", b"moof", b"sidx"):    # an ISO-BMFF box: 4-byte size then the type
-        i = buf.find(tag, 4)
-        while i >= 4:
-            sz = int.from_bytes(buf[i - 4:i], "big")
-            if 8 <= sz <= 50_000_000:
-                return "fmp4", i - 4
-            i = buf.find(tag, i + 1)
-    for o in range(min(n, 4096)):                       # MPEG-TS: 0x47 at 3 consecutive 188B boundaries
-        if buf[o] == 0x47 and o + 376 < n and buf[o + 188] == 0x47 and buf[o + 376] == 0x47:
-            return "ts", o
-    return "", -1
+# Second-level labels under which a country code registers names (example.co.uk), so the registrable
+# domain takes three labels there. A heuristic in place of the public suffix list, which the helper
+# doesn't ship; a miss only makes two such sites read as one.
+_CC_SLDS = {"ac", "co", "com", "edu", "gov", "ltd", "me", "net", "or", "org", "ne", "gob"}
 
 
-def _classify_stream(urls, hdr_map, probe_media=True):
-    """Understand a sniffed HLS stream from its content, not its URL shape. Picks the media playlist to cast
-    (resolving a master to its variants first) and describes the structure the cast path and the user need.
-    Returns:
-      {source, role: 'master'|'media', variants, video_codec, container: 'ts'|'fmp4'|'?',
-       live: bool, low_latency: bool, separate_av: bool, encryption: ''|'aes-128'|'drm',
-       castable: bool, reason: ''|'drm'}
-    Reads at most one extra media playlist (for container/liveness/encryption). Header-authenticated,
-    bounded. This is the general model every delivery type is reduced to."""
-    urls = [_prefer_h264_codec(u) for u in urls]   # cast the broadly-decodable H.264 rendition, not AV1
-    master_url, variants, master_text = _resolve_sniffed_master(urls, hdr_map)
-    # With a real master use it; with no master cast a bare media playlist - but prefer a video/muxed one
-    # over a separate audio-only rendition (a live stream splits video and audio into their own chunklists,
-    # and the newest sniffed one is often the audio track, which alone plays as sound with no picture).
-    # (_resolve_sniffed_master returns urls[0] as master_url even when it found no master, so key on variants.)
-    if variants:
-        src = master_url
-    elif urls:
-        src = next((u for u in urls
-                    if "audio" not in u.split("?")[0].rsplit("/", 1)[-1].lower()), urls[0])
-    else:
-        src = ""
-    model = {"source": src, "role": "master" if variants else "media", "variants": variants,
-             "video_codec": variants[0]["vcodec"] if variants else "", "container": "?",
-             "live": True, "low_latency": False, "separate_av": False, "encryption": "",
-             "castable": bool(src), "reason": "", "kind": "hls", "vod": False, "ll": False}
-    # A resolved master tells us the delivery shape: whether audio is a separate rendition and whether it
-    # is low-latency.
-    if master_text and variants:
-        model["separate_av"] = "#EXT-X-MEDIA:TYPE=AUDIO" in master_text
-        if "#EXT-X-PART" in master_text or "PRELOAD-HINT" in master_text:
-            model["low_latency"] = True
-    # The player rides a specific media chunklist - the freshest sniffed non-audio one, distinct from the
-    # master. Probe (and cast) that rather than a master variant: a variant URL parsed from the master can
-    # lack params the host requires on the real chunklist, making it read as VOD/unavailable when it's live.
-    fresh = ""
-    if variants:
-        fresh = next((u for u in urls
-                      if u != master_url
-                      and u.split("?")[0].endswith(".m3u8")
-                      and "audio" not in u.split("?")[0].rsplit("/", 1)[-1].lower()), "")
-    # read one media playlist: the sniffed chunklist the player rides (or the top master variant, or the
-    # source itself when it's already media). Reuse a carried-over body only when it's the media we need;
-    # otherwise fetch it (the sniffed-master resolver skips chunklists, so a bare-media source's body isn't
-    # carried through - without this the container and low-latency flags stay unknown and a live LL stream
-    # is cast without live-edge handling). Drop stale blocking-reload params so the probe fetch can't block.
-    if probe_media:
-        probe = fresh or (variants[0]["url"] if variants else src)
-        probe = re.sub(r"&_HLS_[^&]*", "", probe) if probe else probe
-        mt = master_text if (master_text and not variants) else (_fetch_playlist(probe, hdr_map, timeout=3) if probe else None)
-        if mt is None:
-            # the probe couldn't read the media playlist (a signed chunklist can refuse a second fetch);
-            # fall back to VOD rather than the initial live guess, since casting a VOD as live drops the
-            # seek bar entirely, the worse outcome
-            model["live"] = False
-    else:
-        # Don't fetch the media just to classify it: its signed URL can be single-use (some hosts' per-quality
-        # variant playlist 410s on the 2nd fetch), and the proxy fetches it exactly once when it serves - so a
-        # classify probe here would burn the token and leave the proxy with a 410. This path is only for a
-        # quality picked from a video page's ladder, so it is VOD.
-        mt = master_text if (master_text and not variants) else None
-        model["live"] = False
-    if mt:
-        model["container"] = "fmp4" if ("#EXT-X-MAP" in mt or ".m4s" in mt) else ("ts" if ".ts" in mt else "?")
-        model["live"] = not ("#EXT-X-ENDLIST" in mt or "PLAYLIST-TYPE:VOD" in mt)
-        if "#EXT-X-PART" in mt or "PRELOAD-HINT" in mt:
-            model["low_latency"] = True
-        km = re.search(r"#EXT-X-KEY:[^\n]*METHOD=([A-Z0-9-]+)", mt)
-        if km:
-            meth = km.group(1).upper()
-            model["encryption"] = "drm" if meth.startswith("SAMPLE-AES") else meth.lower()
-        # Image-named segments (.image/.png/.jpg...): most hosts still serve REAL media bytes under those
-        # names (naming is free; the player never looks at it), while a few embed the video inside actual
-        # pictures, which the receiver can't decode. Judge by the BYTES, not the name: fetch the head of
-        # the first segment and locate a media container in it. media_at gives the byte offset (0 = plain
-        # media; >0 = media wrapped behind a header the proxy strips); -1 = no media found = truly a
-        # picture, reject.
-        _segs = [ln.strip() for ln in mt.splitlines() if ln.strip() and not ln.startswith("#")]
-        _names = [s.split("?")[0].lower() for s in _segs]
-        if _names and sum(s.endswith((".image", ".png", ".jpg", ".jpeg", ".webp", ".gif")) for s in _names[:5]) >= min(2, len(_names)):
-            _plu = probe if probe_media else src
-            _su = urllib.parse.urljoin(_plu or src, _segs[0]) if _segs else ""
-            _head = b""
-            try:
-                _h = dict(hdr_map or {})
-                _h["Range"] = "bytes=0-65535"
-                with urllib.request.urlopen(urllib.request.Request(_su, headers=_h), timeout=6) as _r:
-                    _head = _r.read(65536)
-            except Exception as _e:
-                log(f"stream: image-named segment fetch failed ({type(_e).__name__}); rejecting")
-            _kind, _at = _media_signature(_head)
-            log(f"stream: image-named segment {_su.split('?')[0].rsplit('/', 1)[-1][:40]} "
-                f"{len(_head)}B head={_head[:16].hex()} -> {_kind or 'no-media'}@{_at}")
-            if _at >= 0:
-                # real media under an image name (offset 0), or behind a small image header the proxy
-                # strips before serving (offset >0, e.g. a 1x1 PNG prepended so an image CDN accepts it)
-                model["container"] = _kind
-            else:
-                model["castable"], model["reason"] = False, "obfuscated"   # no media at all = a real picture
-    # For a live master stream, cast the fresh sniffed chunklist probed above rather than a master variant,
-    # which can resolve to a stale or wrong sub-stream (rolled off, or a codec the receiver can't play).
-    # fresh is only set when a master resolved, so the override applies to master streams only.
-    if model["live"] and fresh:
-        model["source"] = fresh
-    if model["encryption"] == "drm":
-        model["castable"], model["reason"] = False, "drm"
-    log(f"stream: {model['role']} {model['container']} {'live' if model['live'] else 'vod'}"
-        f"{' LL' if model['low_latency'] else ''}{' split-av' if model['separate_av'] else ''}"
-        f" vcodec={model['video_codec'] or '?'}{(' enc=' + model['encryption']) if model['encryption'] else ''}"
-        f" src={model['source'].split('?')[0].rsplit('/', 1)[-1][:44]}"
-        f" -> {'cast' if model['castable'] else 'reject:' + model['reason']}")
-    model["vod"] = not model["live"]
-    model["ll"] = bool(model["low_latency"])
-    return model
+def _site_of(host):
+    """The registrable domain of a host ('cdn.example.co.uk' -> 'example.co.uk'); an IP stays whole."""
+    host = (host or "").lower().rstrip(".")
+    labels = host.split(".")
+    if len(labels) <= 2 or host.replace(".", "").isdigit() or ":" in host:
+        return host
+    n = 3 if len(labels[-1]) == 2 and labels[-2] in _CC_SLDS else 2
+    return ".".join(labels[-n:])
 
+
+def _fetch_site(referer, url):
+    """The Sec-Fetch-Site a browser sends for a fetch of `url` by a page at `referer`."""
+    if not referer:
+        return "same-origin"
+    r, u = urllib.parse.urlsplit(referer), urllib.parse.urlsplit(url)
+    if (r.scheme, r.netloc) == (u.scheme, u.netloc):
+        return "same-origin"
+    return "same-site" if _site_of(r.hostname) == _site_of(u.hostname) else "cross-site"
 
 
 def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fallbacks=None,
-                   dvr_urls=None, dvr_anchor=None, relink=None):
+                   dvr_urls=None, dvr_anchor=None, relink=None, caps=None, pacer=None):
     """Authenticating reverse-proxy for the receiver. Injects the sniffed headers/token the CDN
     requires and adds Access-Control-Allow-Origin so the https receiver can fetch this http LAN
     endpoint. media_kind 'hls' rewrites every playlist URL to route back through here (so segments and
@@ -837,21 +622,22 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
     and forwards byte-range requests so the receiver can seek; 'dash' serves the manifest at /live.mpd
     with its URLs resolved against the source, and the receiver fetches the media from the origin.
     relink() resolves the page again and returns the new source URL. The proxy calls it when the
-    source refuses the URL being served, since a signed URL can stop being accepted mid-cast."""
+    source refuses the URL being served, since a signed URL can stop being accepted mid-cast.
+    caps (DeviceCaps): a master is served without the variants the device can't play, so the
+    receiver's adaptive player can't switch up into them (media/renditions.filter_master)."""
     HDRS = dict(hdr_map or {})
     HDRS.setdefault("User-Agent", "Mozilla/5.0")
     # Mimic a browser's in-player fetch. Some CDNs hotlink-protect their segments by requiring the
     # Sec-Fetch-* headers a real player request carries (they 403/decoy anything that looks like a
     # non-browser fetch), even with no token or cookie. Sec-Fetch-Site must MATCH what a browser sends:
-    # same-origin when the player and the media share a host, else cross-site (a mismatched value can trip
-    # the check). Derive it from the sniffed Referer vs the media host; default same-origin when there's no
-    # Referer (an in-player same-origin fetch, e.g. the player embedded on its own CDN). setdefault -> a
-    # sniffed value still wins.
+    # same-origin when the player and the media share a host, same-site when they share a registrable
+    # domain (www.example.com playing from cdn.example.com), else cross-site - a mismatched value can trip
+    # the check (eporner answers cross-site with a 302 to a decoy). Derive it from the sniffed Referer vs
+    # the media host; default same-origin when there's no Referer (an in-player same-origin fetch, e.g.
+    # the player embedded on its own CDN). setdefault -> a sniffed value still wins.
     HDRS.setdefault("Accept", "*/*")
     _ref = next((v for k, v in HDRS.items() if k.lower() == "referer"), "")
-    _mh = urllib.parse.urlsplit(source_url).netloc
-    HDRS.setdefault("Sec-Fetch-Site",
-                    "cross-site" if (_ref and urllib.parse.urlsplit(_ref).netloc != _mh) else "same-origin")
+    HDRS.setdefault("Sec-Fetch-Site", _fetch_site(_ref, source_url))
     HDRS.setdefault("Sec-Fetch-Mode", "cors")
     HDRS.setdefault("Sec-Fetch-Dest", "empty")
 
@@ -859,91 +645,245 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
     # (per-segment handshakes add latency that can stall playback). Falls back to urllib if the
     # requests library is unavailable.
     class _UpstreamError(Exception):
-        def __init__(self, code): self.code = code
-    try:
-        import requests
-        _sess = requests.Session()
-        # curl_cffi fetches with a real browser's TLS/HTTP2 fingerprint, which a CDN bot-check that
-        # refuses a plain HTTP client accepts. Hosts signal that refusal as 403 or 410. Optional
-        # dependency: when it's absent the refusal stands (no retry).
+        def __init__(self, code, why=""): self.code, self.why = code, why
+
+    _upfail = {"n": 0}
+
+    def _why(e):
+        """The innermost cause of a failed fetch ('ConnectionResetError: [Errno 54] ...'), since
+        requests wraps a TLS reset three exceptions deep and its outer message names only the pool."""
+        seen = e
+        while (getattr(seen, "__context__", None) is not None and seen.__context__ is not seen
+               and not isinstance(seen.__context__, _UpstreamError)):   # an earlier, handled failure
+            seen = seen.__context__
+        inner = f"{type(seen).__name__}: {str(seen)[:90]}" if seen is not e else ""
+        return f"{type(e).__name__}" + (f" <- {inner}" if inner else f": {str(e)[:120]}")
+
+    def _upstream_failed(url, t0, why):
+        """Name every failed CDN fetch (host, file, time to fail, cause) - a reset during the TLS
+        handshake fails in ~0.3s, a timeout at the limit, a refusal with an HTTP status. Throttled
+        after the first 30 so a source failing every segment doesn't drown the log."""
+        _upfail["n"] += 1
+        n = _upfail["n"]
+        if n <= 30 or n % 25 == 0:
+            sp = urllib.parse.urlsplit(url)
+            log(f"proxy: upstream fetch failed #{n} {sp.netloc} .../{sp.path.rsplit('/', 1)[-1][:40]} "
+                f"after {time.monotonic() - t0:.2f}s: {why}", logging.WARNING)
+
+    def _http_why(r):
+        """Who refused, for an HTTP error: the CDN's own server header and the start of its body."""
         try:
-            from curl_cffi import requests as _cffi_requests
-            _cffi_sess = _cffi_requests.Session()
+            body = r.raw.read(160, decode_content=True) if hasattr(r, "raw") else r.read(160)
         except Exception:
-            _cffi_sess = None
+            body = b""
+        hdrs = getattr(r, "headers", {}) or {}
+        m = re.search(rb"<title>([^<]{0,80})", body, re.I)    # an HTML page instead of media: name it
+        what = f"html page {m.group(1).decode('utf-8', 'replace').strip()!r}" if m else repr(body[:60])
+        return (f"HTTP {getattr(r, 'status_code', None) or getattr(r, 'code', '?')} "
+                f"server={hdrs.get('Server', '?')} type={hdrs.get('Content-Type', '?')} body={what}")
+    from ..core.pacer import NullPacer
+    from ..core.playlist import AppendedPlaylist, PlaylistItem, PlaylistSegment, parse_hls_manifest_segments
+    from .fetch import FetchClient, FetchError
 
-        class _Resp:
-            # .read() over iter_content (curl_cffi exposes the streamed body only there, not via .content):
-            # read(-1) drains the whole body, read(n>=0) yields the next chunk.
-            def __init__(self, r): self.headers = r.headers; self._it = r.iter_content(chunk_size=65536)
-            def read(self, n=-1):
-                if n is None or n < 0:
-                    return b"".join(self._it)
+    _pacer = pacer or NullPacer()
+    client = FetchClient(pacer=_pacer, default_headers=HDRS)
+
+    _playlist = AppendedPlaylist()
+    _loaded_from_queue = False
+    _playlist_mode = "playlist"
+    _preload_status = {"finished": True}
+
+    def _process_queue_item(idx, it, client_obj):
+        it_url = it.get("media") or it.get("url") or ""
+        it_hdrs = dict(it.get("headers") or {})
+        it_dur = float(it.get("duration", 0.0) or 0.0)
+        it_title = it.get("title", f"Video {idx+1}")
+        it_init, it_segs = "", []
+        remux_proc, remux_tmpdir, remux_m3u8 = None, None, None
+
+        if it.get("segments"):
+            for s in it["segments"]:
+                it_segs.append(PlaylistSegment(
+                    url=s["url"],
+                    duration=float(s.get("duration", 0.0) or 0.0),
+                    method=s.get("method", "NONE"),
+                    key_url=s.get("key_url", ""),
+                ))
+            it_init = it.get("init_url", "")
+        elif it_url:
+            if "astalavr" in it_url:
                 try:
-                    return next(self._it)
-                except StopIteration:
-                    return b""
-
-        # Headers the browser impersonation sets itself to match its fingerprint - our sniffed values would
-        # desync it, so on the retry keep only the request-specific ones (Referer/Origin/Cookie/...).
-        _IMPERSONATE_OWNS = ("user-agent", "accept", "accept-encoding", "accept-language",
-                             "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
-
-        def _fetch(url, timeout=10):
-            try:
-                r = _sess.get(url, headers=HDRS, stream=True, timeout=timeout)
-                if r.status_code in (403, 410) and _cffi_sess is not None:
-                    r.close()
-                    hdrs = {k: v for k, v in HDRS.items() if k.lower() not in _IMPERSONATE_OWNS}
-                    r = _cffi_sess.get(url, headers=hdrs, stream=True, timeout=timeout, impersonate="chrome")
-                if r.status_code >= 400:
-                    code = r.status_code; r.close(); raise _UpstreamError(code)
-                return _Resp(r)
-            except _UpstreamError:
-                raise
-            except Exception:
-                raise _UpstreamError(502)
-
-        def _fetch_ranged(url, range_hdr, timeout=15):
-            h = dict(HDRS)
-            if range_hdr:
-                h["Range"] = range_hdr
-            r = _sess.get(url, headers=h, stream=True, timeout=timeout)
-            if r.status_code in (403, 410) and _cffi_sess is not None:
-                r.close()
-                ch = {k: v for k, v in h.items() if k.lower() not in _IMPERSONATE_OWNS}
-                r = _cffi_sess.get(url, headers=ch, stream=True, timeout=timeout, impersonate="chrome")
-            return r.status_code, r.headers, r.iter_content(65536), r
-    except ImportError:
-        def _fetch(url, timeout=10):
-            try:
-                return urllib.request.urlopen(urllib.request.Request(url, headers=HDRS), timeout=timeout)
-            except urllib.error.HTTPError as e:
-                code = e.code
-                try:
-                    e.close()
+                    from ..media.deobfuscate import deobfuscate_astala_url
+                    it_url = deobfuscate_astala_url(it_url)
                 except Exception:
                     pass
-                raise _UpstreamError(code)
-            except (urllib.error.URLError, TimeoutError):
-                raise _UpstreamError(502)
+                if not any(k.lower() == "referer" for k in it_hdrs):
+                    it_hdrs["Referer"] = "https://astalavr.com/"
+                if not any(k.lower() == "origin" for k in it_hdrs):
+                    it_hdrs["Origin"] = "https://astalavr.com"
 
-        def _fetch_ranged(url, range_hdr, timeout=15):
-            h = dict(HDRS)
-            if range_hdr:
-                h["Range"] = range_hdr
-            try:
-                r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout)
-                status = r.getcode() or 200
-            except urllib.error.HTTPError as e:
-                status, r = e.code, e
-            def _it():
-                while True:
-                    c = r.read(65536)
-                    if not c:
+            # If it_url is a page URL (e.g. YouTube, Twitch, etc.), resolve it via site resolvers or yt-dlp
+            is_direct = any(ext in it_url.split("?")[0].lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".ts", ".m4s"))
+            if not is_direct:
+                try:
+                    from ..resolvers import ResolverRegistry
+                    resolved_srcs = ResolverRegistry.resolve(it_url, hmap=it_hdrs)
+                    if resolved_srcs and resolved_srcs[0].castable:
+                        src0 = resolved_srcs[0]
+                        if src0.renditions:
+                            it_url = src0.renditions[0].url or src0.url
+                        else:
+                            it_url = src0.url
+                        if src0.auth and src0.auth.headers:
+                            it_hdrs.update(src0.auth.headers)
+                except Exception as e:
+                    log(f"proxy: queue resolve failed for {it_url[:60]}: {e}", logging.DEBUG)
+
+            if ".m3u8" in it_url or "playlist" in it_url or "manifest" in it_url:
+                try:
+                    m_resp = client_obj.fetch(it_url, headers=it_hdrs, timeout=12)
+                    m_text = m_resp.read().decode("utf-8", "replace")
+                    m_resp.close()
+                    if "#EXT-X-STREAM-INF" in m_text and "#EXTINF" not in m_text:
+                        from .hls_file import pick_variant
+                        var_url = pick_variant(m_text, it_url)
+                        if var_url:
+                            m_resp = client_obj.fetch(var_url, headers=it_hdrs, timeout=12)
+                            m_text = m_resp.read().decode("utf-8", "replace")
+                            m_resp.close()
+                            it_url = var_url
+                    it_init, it_segs = parse_hls_manifest_segments(m_text, it_url)
+                except Exception as e:
+                    log(f"proxy: queue manifest parse failed: {e}", logging.DEBUG)
+            else:
+                # Direct media file (e.g. mp4): remux into fast TS HLS segments via ffmpeg
+                try:
+                    from ..strategies.file_remux import _start_file_remux
+                    tmp_dir = tempfile.mkdtemp(prefix="slc-item-remux-")
+                    proc = _start_file_remux(it_url, it_hdrs, tmp_dir)
+                    if proc:
+                        remux_proc = proc
+                        remux_tmpdir = tmp_dir
+                        m3u8_path = os.path.join(tmp_dir, "index.m3u8")
+                        remux_m3u8 = m3u8_path
+                        for _ in range(50):
+                            if os.path.exists(m3u8_path) and os.path.getsize(m3u8_path) > 0:
+                                break
+                            time.sleep(0.1)
+                        if os.path.exists(m3u8_path):
+                            m_text = open(m3u8_path, "r", encoding="utf-8", errors="replace").read()
+                            it_init, it_segs = parse_hls_manifest_segments(m_text, f"file://{tmp_dir}/")
+                except Exception as e:
+                    log(f"proxy: queue file remux failed: {e}", logging.DEBUG)
+        if it_segs and it_dur <= 0:
+            calc_dur = sum(s.duration for s in it_segs)
+            if calc_dur > 0:
+                it_dur = calc_dur
+        pl_item = PlaylistItem(
+            index=idx,
+            url=it.get("url") or it_url,
+            media_url=it_url,
+            title=it_title,
+            duration=it_dur,
+            headers=it_hdrs,
+            init_url=it_init,
+            segments=it_segs,
+        )
+        if remux_proc and remux_m3u8 and remux_tmpdir:
+            def _poll_remux(item_ref, p_obj, m_path, t_dir):
+                last_cnt = len(item_ref.segments)
+                for _ in range(600):
+                    if os.path.exists(m_path):
+                        try:
+                            with open(m_path, "r", encoding="utf-8", errors="replace") as mf:
+                                mt = mf.read()
+                            _, cur_segs = parse_hls_manifest_segments(mt, f"file://{t_dir}/")
+                            if len(cur_segs) > last_cnt:
+                                item_ref.segments = cur_segs
+                                last_cnt = len(cur_segs)
+                            if "#EXT-X-ENDLIST" in mt:
+                                break
+                        except Exception:
+                            pass
+                    if p_obj.poll() is not None:
                         break
-                    yield c
-            return status, r.headers, _it(), r
+                    time.sleep(0.5)
+            threading.Thread(target=_poll_remux, args=(pl_item, remux_proc, remux_m3u8, remux_tmpdir), daemon=True).start()
+        return pl_item
+
+    if os.path.exists(PLAYLIST_FILE):
+        try:
+            with open(PLAYLIST_FILE, "r", encoding="utf-8") as f:
+                pl_data = json.load(f)
+            # Retain PLAYLIST_FILE so DLNA driver and control state can also read it
+            q_items = pl_data.get("items", [])
+            _playlist_mode = pl_data.get("mode", "playlist")
+            if isinstance(q_items, list) and len(q_items) > 1:
+                # Prepare item 0 synchronously so playback starts immediately (<1s)
+                it0 = dict(q_items[0])
+                if not it0.get("media") and source_url:
+                    it0["media"] = source_url
+                item0 = _process_queue_item(0, it0, client)
+                _playlist.append(item0)
+                _loaded_from_queue = True
+                log(f"proxy: item 0 ready immediately ({len(item0.segments)} segs, {item0.duration:.1f}s); queue has {len(q_items)} total videos")
+
+                # Asynchronously resolve, remux, and append remaining items in background thread
+                remaining_items = list(q_items[1:])
+                _preload_status["finished"] = False
+
+                def _bg_queue_loader():
+                    from ..core.session_record import write_session
+                    for r_idx, it in enumerate(remaining_items, start=1):
+                        try:
+                            bg_item = _process_queue_item(r_idx, it, client)
+                            _playlist.append(bg_item)
+                            write_session(playlist_count=_playlist.count)
+                            log(f"proxy: [queue bg] loaded #{r_idx} '{bg_item.title}' ({bg_item.duration:.1f}s) -> total {_playlist.total_duration:.1f}s ({_playlist.count} videos)")
+                        except Exception as e:
+                            log(f"proxy: [queue bg] error loading item #{r_idx}: {e}", logging.WARNING)
+                    _preload_status["finished"] = True
+                    write_session(playlist_count=_playlist.count)
+                    log(f"proxy: [queue bg] completed preloading all {_playlist.count} queue items")
+
+                threading.Thread(target=_bg_queue_loader, name="QueuePreloader", daemon=True).start()
+        except Exception as e:
+            log(f"proxy: failed loading PLAYLIST_FILE: {e}", logging.WARNING)
+
+    if not _loaded_from_queue:
+        _playlist.append(PlaylistItem(
+            index=0,
+            url=source_url,
+            media_url=source_url,
+            title="",
+            duration=0.0,
+            headers=dict(HDRS),
+        ))
+
+    def _fetch(url, timeout=10, media_t=None):
+        t0 = time.monotonic()
+        try:
+            resp = client.fetch(url, timeout=timeout, media_t=media_t)
+            if resp.status_code >= 400:
+                code = resp.status_code
+                why = f"HTTP {code}"
+                resp.close()
+                _upstream_failed(url, t0, why)
+                raise _UpstreamError(code, why)
+            return resp
+        except _UpstreamError:
+            raise
+        except FetchError as e:
+            _upstream_failed(url, t0, str(e))
+            raise _UpstreamError(e.code, e.reason)
+        except Exception as e:
+            why = _why(e)
+            _upstream_failed(url, t0, why)
+            raise _UpstreamError(502, why)
+
+    def _fetch_ranged(url, range_hdr, timeout=15, media_t=None):
+        resp = client.fetch(url, range_header=range_hdr, timeout=timeout, media_t=media_t)
+        return resp.status_code, resp.headers, resp.iter_content(65536), resp
 
     def _rewrite(text, base):
         return rewrite_manifest(text, base, proxy_prefix="/p?u=")
@@ -951,10 +891,11 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
     def _qparam(path, key):
         return extract_query_param(path, key)
 
-    dbg = {"m3u8": False, "seg": False, "segn": 0, "refused": False, "err": 0, "dewrap": False, "frange": 0, "paths": set()}   # log the first of each event only once
+    dbg = {"subpl": set(), "seglbl": set(), "m3u8": False, "seg": False, "segn": 0, "refused": False, "err": 0, "dewrap": False, "frange": 0, "paths": set()}   # log the first of each event only once
     cur = {"src": source_url}      # the playlist being served; recovery below may move it to a fallback
     _spawned = time.monotonic()
     _fallbacks = [f for f in (fallbacks or []) if isinstance(f, str) and f.startswith(("http://", "https://"))]
+    _seg_cache = SegmentCache(max_segments=8)
     _relink_lock = threading.Lock()
     _relink_at = [0.0]
 
@@ -1092,11 +1033,35 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
             h._cors(([("Content-Length", str(length))] if length is not None else []) + [("Connection", "close")])
             h.end_headers()
 
+        # The time the receiver's end took the bytes, kept apart from the time spent waiting on
+        # the source: the link's own pace, whichever way the segment was served.
+        _wr = {"t": 0.0, "n": 0}
+
+        def _put(chunk):
+            _t = time.monotonic()
+            h.wfile.write(chunk)
+            _wr["t"] += time.monotonic() - _t
+            _wr["n"] += len(chunk)
+
+        def _sample():
+            _ent = (_REPLAY["tail"] or {}).get(seq)
+            _link_sample(_wr["n"], _wr["t"], _ent[1] if _ent else 0)
+
         if _st == "done":
             _n = os.path.getsize(_path)
             _head(_n)
-            with open(_path, "rb") as f:
-                shutil.copyfileobj(f, h.wfile, 262144)
+            try:
+                with open(_path, "rb") as f:
+                    while True:
+                        chunk = f.read(262144)
+                        if not chunk:
+                            break
+                        _put(chunk)
+                _t = time.monotonic()
+                _await_drain(h.connection)
+                _wr["t"] += time.monotonic() - _t
+            finally:
+                _sample()
             _SEG_SERVED["at"] = time.monotonic()
             return
         if _st == "mine":
@@ -1123,21 +1088,27 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
             return
         _head()
         _sent = 0
-        with open(_path, "rb") as f:
-            while True:
-                with _WIN["cv"]:
-                    while _WIN["state"].get(seq) == "busy" and _WIN["size"].get(seq, 0) <= _sent:
-                        _WIN["cv"].wait(0.2)
-                    _st, _have = _WIN["state"].get(seq), _WIN["size"].get(seq, 0)
-                if _st not in ("busy", "done"):
-                    return
-                chunk = f.read(262144)
-                if chunk:
-                    h.wfile.write(chunk)
-                    _sent += len(chunk)
-                    _SEG_SERVED["at"] = time.monotonic()
-                elif _st == "done" and _sent >= _have:
-                    return
+        try:
+            with open(_path, "rb") as f:
+                while True:
+                    with _WIN["cv"]:
+                        while _WIN["state"].get(seq) == "busy" and _WIN["size"].get(seq, 0) <= _sent:
+                            _WIN["cv"].wait(0.2)
+                        _st, _have = _WIN["state"].get(seq), _WIN["size"].get(seq, 0)
+                    if _st not in ("busy", "done"):
+                        return
+                    chunk = f.read(262144)
+                    if chunk:
+                        _put(chunk)
+                        _sent += len(chunk)
+                        _SEG_SERVED["at"] = time.monotonic()
+                    elif _st == "done" and _sent >= _have:
+                        _t = time.monotonic()
+                        _await_drain(h.connection)
+                        _wr["t"] += time.monotonic() - _t
+                        return
+        finally:
+            _sample()
 
     def _tail_keeper():
         """Builds the window and keeps it growing: the recording as it stands when the cast starts,
@@ -1270,12 +1241,16 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                 pass
 
     _align_to_request = align_to_request
+    _seg_timeline = {}
 
     class HlsProxy(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *a): pass
         def _foreign(self):
-            return self.client_address[0] not in (tv, "127.0.0.1")
+            srv = getattr(self, "server", None)
+            bound_ip = getattr(srv, "server_address", ("", 0))[0] if srv else ""
+            allowed = (tv, "127.0.0.1") if not bound_ip else (tv, "127.0.0.1", bound_ip)
+            return self.client_address[0] not in allowed
         def _cors(self, extra=()):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "*")
@@ -1285,10 +1260,96 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
         def do_OPTIONS(self):
             self.send_response(204); self._cors(); self.send_header("Content-Length", "0"); self.end_headers()
         def _serve_m3u8(self, text, base):
+            if caps is not None and "#EXT-X-STREAM-INF" in text:
+                from ..media.renditions import filter_master
+                text, dropped = filter_master(text, caps)
+                if dropped and not dbg.get("filtered"):
+                    dbg["filtered"] = True
+                    log(f"proxy: master served without {', '.join(dropped)} (this device can't play them)")
+            else:
+                acc_t = 0.0
+                cur_t = 0.0
+                for line in text.splitlines():
+                    line = line.strip()
+                    if line.startswith("#EXTINF:"):
+                        try:
+                            dur = float(line.split(":")[1].split(",")[0])
+                        except Exception:
+                            dur = 0.0
+                        cur_t = acc_t
+                        acc_t += dur
+                    elif line and not line.startswith("#"):
+                        full_u = urllib.parse.urljoin(base, line)
+                        _seg_timeline[full_u] = cur_t
+            if len(_playlist.items) >= 1 and not _playlist.items[0].segments and "#EXTINF" in text:
+                init_u, segs = parse_hls_manifest_segments(text, base)
+                _playlist.items[0].segments = segs
+                _playlist.items[0].init_url = init_u
+                if segs:
+                    calc_dur = sum(s.duration for s in segs)
+                    if calc_dur > 0:
+                        _playlist.items[0].duration = calc_dur
+                        _playlist.items[0].end_time = calc_dur
+            if _loaded_from_queue or _playlist.count > 1:
+                cur_path = getattr(self, "path", "")
+                # If explicit append/concat mode requested, serve stitched manifest
+                if _playlist_mode == "append" or "mode=append" in cur_path or "concat=1" in cur_path:
+                    is_finished = _preload_status.get("finished", True) if _loaded_from_queue else True
+                    manifest_text = _playlist.generate_hls_manifest("", finished=is_finished)
+                else:
+                    # Discrete Playlist Mode: serve Track 0 manifest with its own native duration
+                    manifest_text = _playlist.generate_track_manifest(0)
+                body = manifest_text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self._cors([("Content-Length", str(len(body))), ("Connection", "close")])
+                self.end_headers()
+                self.wfile.write(body)
+                return
             body = _rewrite(text, base).encode()
             self.send_response(200); self.send_header("Content-Type", "application/vnd.apple.mpegurl")
             self._cors([("Content-Length", str(len(body))), ("Connection", "close")]); self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):
+            if self._foreign():
+                self.send_error(403)
+                return
+            p = self.path.split("?", 1)[0]
+            if p in ("/append", "/append_item"):
+                try:
+                    length = int(self.headers.get("Content-Length", 0) or 0)
+                    body = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else "{}"
+                    data = json.loads(body)
+                    new_item = _process_queue_item(_playlist.count, data, client)
+                    _playlist.append(new_item)
+                    from ..core.session_record import write_session
+                    write_session(playlist_count=_playlist.count)
+                    log(f"proxy: appended video #{new_item.index} '{new_item.title}' ({new_item.duration:.1f}s) -> "
+                        f"total duration {_playlist.total_duration:.1f}s ({_playlist.count} videos)")
+
+                    resp = json.dumps({
+                        "ok": True,
+                        "index": new_item.index,
+                        "duration": new_item.duration,
+                        "total_duration": _playlist.total_duration,
+                        "count": _playlist.count,
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                except Exception as e:
+                    log(f"proxy: append error: {e}", logging.WARNING)
+                    err = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+            else:
+                self.send_error(404)
         def do_GET(self):
             if self._foreign():
                 if not dbg["refused"]:
@@ -1296,10 +1357,162 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     log(f"proxy: REFUSED {self.client_address[0]} (cast target is {tv}): client can't reach the stream")
                 self.send_error(403); return
             p = self.path.split("?", 1)[0]
+            m_id = re.match(r"^/[0-9a-f]{8}(/.*)$", p)
+            if m_id:
+                p = m_id.group(1)
             res_tail = p                      # what we're serving, for an upstream-error log
+            log(f"proxy: GET {p[:60]} range={self.headers.get('Range')} from {self.client_address[0]} "
+                f"ua={(self.headers.get('User-Agent') or '')[:50]}", logging.DEBUG)
             if _dvrs and len(dbg["paths"]) < 6 and p not in dbg["paths"]:
                 dbg["paths"].add(p)
                 log(f"proxy: target requested {p}")
+
+            m_track = re.match(r"^/track/(\d+)(?:/.*)?(?:\.m3u8)?$", p)
+            if m_track:
+                track_idx = int(m_track.group(1))
+                for _ in range(50):
+                    if track_idx < len(_playlist.items) and _playlist.items[track_idx].segments:
+                        break
+                    time.sleep(0.1)
+                if track_idx < len(_playlist.items) and _playlist.items[track_idx].segments:
+                    body = _playlist.generate_track_manifest(track_idx).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self._cors([("Content-Length", str(len(body))), ("Connection", "close")])
+                    self.end_headers()
+                    self.wfile.write(body)
+                    target_title = _playlist.items[track_idx].title
+                    log(f"proxy: served discrete manifest for Track #{track_idx + 1} '{target_title}' ({_playlist.items[track_idx].duration:.1f}s)")
+                    try:
+                        from ..core.session_record import write_session
+                        track_dur = _playlist.items[track_idx].duration
+                        write_session(current_track=track_idx, current_title=target_title, duration=track_dur)
+                    except Exception:
+                        pass
+                    return
+                self.send_error(404)
+                return
+
+            m_item_seg = re.match(r"^(?:/track/\d+)?/item/(\d+)/seg/(\d+)$", p)
+            if m_item_seg:
+                item_idx = int(m_item_seg.group(1))
+                seg_idx = int(m_item_seg.group(2))
+                for _ in range(50):
+                    if item_idx < len(_playlist.items) and seg_idx < len(_playlist.items[item_idx].segments):
+                        break
+                    time.sleep(0.1)
+                if item_idx < len(_playlist.items) and seg_idx < len(_playlist.items[item_idx].segments):
+                    target_item = _playlist.items[item_idx]
+                    target_seg = target_item.segments[seg_idx]
+                    _seg_t0 = time.monotonic()
+                    _SEG_SERVED["at"] = _seg_t0
+                    if target_seg.url.startswith("file://"):
+                        local_fp = target_seg.url[7:]
+                        for _ in range(50):
+                            if os.path.exists(local_fp) and os.path.getsize(local_fp) > 0:
+                                break
+                            time.sleep(0.1)
+                        if os.path.exists(local_fp):
+                            try:
+                                with open(local_fp, "rb") as f:
+                                    data = f.read()
+                                self.send_response(200)
+                                self._cors([
+                                    ("Content-Type", "video/mp2t"),
+                                    ("Content-Length", str(len(data))),
+                                    ("Connection", "close"),
+                                ])
+                                self.end_headers()
+                                self.wfile.write(data)
+                                return
+                            except Exception as e:
+                                log(f"proxy: error serving local seg {local_fp}: {e}", logging.WARNING)
+                                self.send_error(500)
+                                return
+                        self.send_error(404)
+                        return
+
+                    req_range = self.headers.get("Range")
+                    try:
+                        resp = client.fetch(target_seg.url, headers=target_item.headers, range_header=req_range, timeout=15)
+                        st = resp.status_code
+                        ct = resp.headers.get("Content-Type", "video/mp2t")
+                        hdrs = [
+                            ("Content-Type", ct),
+                            ("Connection", "close"),
+                        ]
+                        if "Content-Range" in resp.headers:
+                            hdrs.append(("Content-Range", resp.headers["Content-Range"]))
+                        if "Content-Length" in resp.headers:
+                            hdrs.append(("Content-Length", resp.headers["Content-Length"]))
+                        self.send_response(st)
+                        self._cors(hdrs)
+                        self.end_headers()
+                        for chunk in resp.iter_content(65536):
+                            self.wfile.write(chunk)
+                        resp.close()
+                        return
+                    except Exception as e:
+                        log(f"proxy: error serving appended seg {item_idx}/{seg_idx}: {e}", logging.WARNING)
+                        self.send_error(502)
+                        return
+                self.send_error(404)
+                return
+
+            m_item_init = re.match(r"^(?:/track/\d+)?/item/(\d+)/init(?:\.mp4)?$", p)
+            if m_item_init:
+                item_idx = int(m_item_init.group(1))
+                if item_idx < len(_playlist.items):
+                    target_item = _playlist.items[item_idx]
+                    if target_item.init_url:
+                        try:
+                            resp = client.fetch(target_item.init_url, headers=target_item.headers, timeout=15)
+                            self.send_response(resp.status_code)
+                            hdrs = [
+                                ("Content-Type", resp.headers.get("Content-Type", "video/mp4")),
+                                ("Connection", "close"),
+                            ]
+                            if "Content-Length" in resp.headers:
+                                hdrs.append(("Content-Length", resp.headers["Content-Length"]))
+                            self._cors(hdrs)
+                            self.end_headers()
+                            for chunk in resp.iter_content(65536):
+                                self.wfile.write(chunk)
+                            resp.close()
+                            return
+                        except Exception as e:
+                            log(f"proxy: error serving init {item_idx}: {e}", logging.WARNING)
+                            self.send_error(502)
+                            return
+                self.send_error(404)
+                return
+
+            m_item_key = re.match(r"^(?:/track/\d+)?/item/(\d+)/key$", p)
+            if m_item_key:
+                item_idx = int(m_item_key.group(1))
+                if item_idx < len(_playlist.items):
+                    target_item = _playlist.items[item_idx]
+                    enc_seg = next((s for s in target_item.segments if s.key_url), None)
+                    if enc_seg and enc_seg.key_url:
+                        try:
+                            resp = client.fetch(enc_seg.key_url, headers=target_item.headers, timeout=10)
+                            body = resp.read()
+                            resp.close()
+                            self.send_response(200)
+                            self._cors([
+                                ("Content-Type", "application/octet-stream"),
+                                ("Content-Length", str(len(body))),
+                                ("Connection", "close"),
+                            ])
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        except Exception as e:
+                            log(f"proxy: error serving key {item_idx}: {e}", logging.WARNING)
+                            self.send_error(502)
+                            return
+                self.send_error(404)
+                return
             try:
                 if media_kind == "file":
                     # Direct media file: forward the receiver's Range so it can seek; relay the ranging
@@ -1368,7 +1581,13 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         log(f"proxy: receiver fetched /dvr.m3u8 [{_proxy_playlist_note(_dvr['text'])}]")
                     self._serve_m3u8(_dvr["text"], _dvr["src"])
                     return
-                if media_kind == "dash" and p == "/live.mpd":
+                if media_kind == "dash" and (p == "/live.mpd" or p.endswith(".mpd")):
+                    from ..utils.vpn import vpn_only
+                    if vpn_only():
+                        # the absolutized MPD sends the receiver to the origin, outside the VPN
+                        log("proxy: refused to serve an origin-URL MPD (vpn_only)", logging.WARNING)
+                        self.send_error(403)
+                        return
                     # Fetched from the source per request, so a dynamic manifest refreshes through the
                     # proxy; the media itself is fetched by the receiver straight from the origin, which
                     # the absolutized URLs point at.
@@ -1451,10 +1670,10 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     self.end_headers()
                     self.wfile.write(_body)
                     return
-                if p == "/live.m3u8" and _REPLAY["anchor"]:
+                if (p == "/live.m3u8" or (p.endswith(".m3u8") and p not in ("/dvr.m3u8", "/window.m3u8", "/win.m3u8"))) and _REPLAY["anchor"]:
                     if not dbg["m3u8"]:
                         dbg["m3u8"] = True
-                        log(f"proxy: receiver fetched /live.m3u8 [replay from {_REPLAY['anchor']['seq']}] "
+                        log(f"proxy: receiver fetched {p} [replay from {_REPLAY['anchor']['seq']}] "
                             f"(client {self.client_address[0]})")
                     # The edge moves while the cast runs, so it is read again, briefly cached: the
                     # player refetches this every few seconds and the source's own window is 30s.
@@ -1481,7 +1700,10 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     self.end_headers()
                     self.wfile.write(_body)
                     return
-                if p == "/live.m3u8":
+                if p == "/live.m3u8" or (p.endswith(".m3u8") and p not in ("/dvr.m3u8", "/window.m3u8", "/win.m3u8")):
+                    if _loaded_from_queue or _playlist.count > 1:
+                        self._serve_m3u8("", cur["src"])
+                        return
                     # Forward only the receiver's blocking-reload params, dropping the source's stale ones
                     # (see _ll_fetch_url). The rewrite base stays the playlist being served.
                     _src = cur["src"]
@@ -1495,27 +1717,29 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         # the same url one more chance for a flaky edge, then move to a sniffed sibling:
                         # the stream the page itself is playing provably serves.
                         log(f"proxy: source playlist {e.code} {time.monotonic() - _spawned:.0f}s after "
-                            f"spawn; " + ("resolving the page again" if relink else "retrying once"))
+                            f"spawn ({e.why or 'no detail'}); "
+                            + ("resolving the page again" if relink else "retrying once"), logging.WARNING)
                         r = None
                         _fresh = _relink_src(_src) if relink else ""
                         if _fresh:
                             try:
                                 r = _fetch(_ll_fetch_url(_fresh, self.path))
                             except _UpstreamError as e4:
-                                log(f"proxy: re-resolved url -> {e4.code}")
+                                log(f"proxy: re-resolved url -> {e4.code} ({e4.why})", logging.WARNING)
                         if r is None:
                             time.sleep(1.0)
                             try:
                                 r = _fetch(_ll_fetch_url(cur["src"], self.path))
                             except _UpstreamError as e2:
-                                log(f"proxy: retry -> {e2.code}")
+                                log(f"proxy: retry -> {e2.code} ({e2.why})", logging.WARNING)
                                 for fb in _fallbacks:
                                     if fb == cur["src"]:
                                         continue
                                     try:
                                         r = _fetch(fb)
                                     except _UpstreamError as e3:
-                                        log(f"proxy: fallback {_redact_url(fb).rsplit('/', 1)[-1][:40]} -> {e3.code}")
+                                        log(f"proxy: fallback {_redact_url(fb).rsplit('/', 1)[-1][:40]} -> {e3.code} ({e3.why})",
+                                            logging.WARNING)
                                         continue
                                     cur["src"] = fb
                                     log("proxy: source url stayed dead; casting the stream the page is playing instead")
@@ -1574,8 +1798,43 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         self.send_error(400); return
                     res_tail = _redact_url(u).rsplit("/", 1)[-1] or p
                     is_pl = u.split("?")[0].endswith(".m3u8")
+
+                    if not is_pl:
+                        cached_data = _seg_cache.get(u)
+                        if cached_data is not None:
+                            _rng = re.match(r"bytes=(\d*)-(\d*)$", (self.headers.get("Range") or "").strip())
+                            ct = "video/mp4" if cached_data[4:8] in (b"ftyp", b"styp", b"moof", b"moov", b"sidx", b"mdat") else "video/mp2t"
+                            n = len(cached_data)
+                            if _rng and (_rng.group(1) or _rng.group(2)):
+                                a, b = _rng.group(1), _rng.group(2)
+                                start, end = (int(a), min(int(b) if b else n - 1, n - 1)) if a else (max(0, n - int(b)), n - 1)
+                                if start >= n or start > end:
+                                    self.send_response(416)
+                                    self._cors([("Content-Range", f"bytes */{n}"), ("Content-Length", "0"),
+                                                ("Connection", "close")]); self.end_headers()
+                                    return
+                                self.send_response(206)
+                                self.send_header("Content-Type", ct)
+                                self._cors([("Content-Range", f"bytes {start}-{end}/{n}"),
+                                            ("Content-Length", str(end - start + 1)), ("Accept-Ranges", "bytes"),
+                                            ("Connection", "close")]); self.end_headers()
+                                self.wfile.write(cached_data[start:end + 1])
+                                _PROXY_STATS["bytes_served"] += (end - start + 1)
+                                _SEG_SERVED["at"] = time.monotonic()
+                                return
+                            else:
+                                self.send_response(200)
+                                self.send_header("Content-Type", ct)
+                                self._cors([("Content-Length", str(n)), ("Accept-Ranges", "bytes"), ("Connection", "close")])
+                                self.end_headers()
+                                self.wfile.write(cached_data)
+                                _PROXY_STATS["bytes_served"] += len(cached_data)
+                                _SEG_SERVED["at"] = time.monotonic()
+                                return
+
                     try:
-                        r = _fetch(_ll_fetch_url(u, self.path) if is_pl else u)   # forward blocking-reload for a nested LL chunklist
+                        seg_t = None if is_pl else _seg_timeline.get(u)
+                        r = _fetch(_ll_fetch_url(u, self.path) if is_pl else u, media_t=seg_t)   # forward blocking-reload for a nested LL chunklist
                     except _UpstreamError as e:
                         # A replay playing forward crosses out of the generation it was anchored in,
                         # and the next one refuses the numbers that are not its own. Refusal is the
@@ -1603,7 +1862,12 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                             log("proxy: the replay crossed into a later media generation")
                     ctype = r.headers.get("Content-Type", "")
                     if is_pl or "mpegurl" in ctype:
-                        self._serve_m3u8(r.read().decode("utf-8", "replace"), u)
+                        _pl = r.read().decode("utf-8", "replace")
+                        _lbl = _res_label(u)
+                        if _lbl not in dbg["subpl"] and len(dbg["subpl"]) < 8:
+                            dbg["subpl"].add(_lbl)
+                            log(f"proxy: receiver fetched sub-playlist {_lbl} [{_proxy_playlist_note(_pl)}]")
+                        self._serve_m3u8(_pl, u)
                         return
                     first = r.read(65536)
                     ct = ctype
@@ -1611,6 +1875,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     # valid image (e.g. a 1x1 PNG, then MPEG-TS) so an image-only CDN accepts the upload.
                     # Strip to where the media starts so the decoder gets a clean stream.
                     if first[:1] == b"\x89" or first[:3] == b"\xff\xd8\xff" or first[:3] == b"GIF" or ct.startswith("image/"):
+                        from ..media.probe import media_signature as _media_signature  # probe imports servers
                         _k, _at = _media_signature(first)
                         if _at > 0:
                             first = first[_at:]
@@ -1634,6 +1899,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                         # for it 1 MiB at a time) must get just that slice, or it plays the segment's
                         # start over and over. A segment is small, so it is read whole and sliced here.
                         body = first + r.read()
+                        _seg_cache.put(u, body)
                         n = len(body)
                         a, b = _rng.group(1), _rng.group(2)
                         start, end = (int(a), min(int(b) if b else n - 1, n - 1)) if a else (max(0, n - int(b)), n - 1)
@@ -1648,6 +1914,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                                     ("Content-Length", str(end - start + 1)), ("Accept-Ranges", "bytes"),
                                     ("Connection", "close")]); self.end_headers()
                         self.wfile.write(body[start:end + 1])
+                        _PROXY_STATS["bytes_served"] += (end - start + 1)
                         _SEG_SERVED["at"] = time.monotonic()
                         return
                     _clen = r.headers.get("Content-Length")
@@ -1661,29 +1928,35 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     if first:
                         self.wfile.write(first)
                         _sent = len(first)
+                        _PROXY_STATS["bytes_served"] += len(first)
                     while True:
                         chunk = r.read(65536)
                         if not chunk:
                             break
                         self.wfile.write(chunk)
                         _sent += len(chunk)
+                        _PROXY_STATS["bytes_served"] += len(chunk)
                         if time.monotonic() - _SEG_SERVED["at"] > 0.5:
                             _SEG_SERVED["at"] = time.monotonic()   # bytes still moving = still progressing
                     # What one segment costs, for the first few of a cast. Playback cannot begin until
                     # the receiver has identified the media, and it identifies it by reading a whole
                     # segment, so this is the size and the wait the first frame is behind.
                     _SEG_SERVED["at"] = time.monotonic()
-                    if dbg["segn"] < 3:
+                    _lbl = _res_label(u)
+                    if dbg["segn"] < 3 or (_lbl not in dbg["seglbl"] and len(dbg["seglbl"]) < 8):
                         dbg["segn"] += 1
-                        log(f"proxy: segment {dbg['segn']} served {_sent / 1048576:.1f}MB in "
-                            f"{time.monotonic() - _seg_t0:.1f}s")
+                        dbg["seglbl"].add(_lbl)
+                        _sig = "ts" if first[:1] == b"\x47" else ("mp4" if first[4:8] in (b"ftyp", b"styp", b"moof", b"sidx") else first[:4].hex())
+                        log(f"proxy: segment {dbg['segn']} ({_lbl}) served {_sent / 1024:.0f}KB in "
+                            f"{time.monotonic() - _seg_t0:.1f}s type={ct or '?'} starts={_sig}")
                     return
                 self.send_error(404)
             except _UpstreamError as e:
                 if dbg["err"] < 4:               # the CDN rejected a segment/playlist -> the receiver can't play it
                     dbg["err"] += 1
-                    log(f"proxy: upstream {e.code} for {res_tail}")
-                if p in ("/live.m3u8", "/live.mpd") and e.code in (403, 404, 410):
+                    log(f"proxy: upstream {e.code} for {res_tail}; the receiver gets {e.code}"
+                        + (f" ({e.why})" if e.why else ""), logging.WARNING)
+                if (p in ("/live.m3u8", "/live.mpd") or p.endswith((".m3u8", ".mpd"))) and e.code in (403, 404, 410):
                     # the MAIN source is gone (a signed url that expired) - flag it so the control server's
                     # /status can tell the popup the stream expired and to reload the page. A per-segment
                     # error (the /p path) isn't fatal, so only flag the manifest paths.
@@ -1700,14 +1973,21 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     self.send_error(502)
                 except Exception:
                     pass
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, OSError) as e:
+                # requests' errors are OSErrors too: one carrying .request failed toward the CDN,
+                # anything else is the receiver closing its connection (normal on seek/stop).
+                if getattr(e, "request", None) is not None:
+                    log(f"proxy: upstream fetch for {p} failed mid-request: {_why(e)}", logging.WARNING)
+                else:
+                    log(f"proxy: receiver closed {p} ({type(e).__name__})", logging.DEBUG)
             except Exception as e:
                 try:
                     log(f"proxy: HLS fetch failed ({p}): {type(e).__name__}: {str(e)[:80]}")
                     self.send_error(502)
                 except Exception:
                     pass
+    HlsProxy._playlist = _playlist
+    HlsProxy.playlist_items = q_items if _loaded_from_queue else []
     return HlsProxy
 
 

@@ -3,9 +3,11 @@
 import errno as errno_mod
 import html
 import json
+import logging
 import os
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -44,13 +46,51 @@ def _avtransport_control_url(desc_xml, base_url):
     return None
 
 
-def _parse_dlna_device(location):
+# Renderers whose description was read once, by host. A renderer app can wedge (4XVR on the Quest:
+# it still answers SSDP, but its HTTP server never replies); listing it as "not responding" beats it
+# silently vanishing from the picker. Persisted, so a daemon restart still knows the name.
+DLNA_KNOWN_FILE = os.path.join(TOKEN_DIR, "dlna-renderers.json")
+_known_dlna = None
+
+
+def _dlna_known():
+    global _known_dlna
+    if _known_dlna is None:
+        try:
+            with open(DLNA_KNOWN_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            _known_dlna = data if isinstance(data, dict) else {}
+        except Exception:
+            _known_dlna = {}
+    return _known_dlna
+
+
+def _remember_dlna(dev):
+    known = _dlna_known()
+    entry = {"id": dev["id"], "name": dev["name"], "model": dev.get("model", "")}
+    if known.get(dev["host"]) == entry:
+        return
+    known[dev["host"]] = entry
+    try:
+        os.makedirs(TOKEN_DIR, exist_ok=True)
+        with open(DLNA_KNOWN_FILE, "w", encoding="utf-8") as f:
+            json.dump(known, f)
+    except OSError:
+        pass
+
+
+def _parse_dlna_device(location, failures=None):
     """Fetch a UPnP device description and return a device dict if it's an
-    AVTransport-capable MediaRenderer; else None."""
+    AVTransport-capable MediaRenderer; else None. A description that can't be fetched (timeout,
+    refused) adds location to `failures`, so a known renderer can be listed as not responding."""
     try:
         with urllib.request.urlopen(location, timeout=4) as r:
             xml = r.read().decode("utf-8", "replace")
-    except Exception:
+    except Exception as e:
+        if failures is not None:
+            failures.append(location)
+        log(f"discover: {location} answered SSDP but its description failed ({type(e).__name__})",
+            logging.DEBUG)
         return None
     ctrl = _avtransport_control_url(xml, location)
     if not ctrl:
@@ -118,22 +158,51 @@ def _ssdp_search(src_ip, timeout):
     return locs
 
 
-def _candidate_source_ips():
-    """Fast (no subprocess) list of local IPv4 source addresses to probe, with
-    loopback / APIPA / Tailscale-CGNAT filtered out. Returns [''] (default NIC)
-    if none survive."""
+def _local_ipv4s():
+    """The IPv4 addresses of this host's interfaces. Windows resolves the host name to every
+    adapter; Linux is asked interface by interface over ioctl, since its host
+    name resolves to loopback alone; macOS is read from ifconfig. Loopback and link-local are
+    left out."""
     ips = set()
-    p = _primary_multicast_ip()
-    if p:
-        ips.add(p)
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ips.add(info[4][0])
     except OSError:
         pass
+    if sys.platform.startswith("linux"):
+        try:
+            import fcntl, struct
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                for _idx, name in socket.if_nameindex():
+                    try:
+                        req = struct.pack("256s", name[:15].encode())
+                        ips.add(socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, req)[20:24]))   # SIOCGIFADDR
+                    except OSError:
+                        pass                                   # an interface with no IPv4 address
+            finally:
+                s.close()
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3).stdout
+            ips.update(re.findall(r"^\s*inet (\d+\.\d+\.\d+\.\d+)", out, re.M))
+        except Exception:
+            pass
+    return {ip for ip in ips if not ip.startswith(("127.", "169.254."))}
+
+
+def _candidate_source_ips():
+    """The local IPv4 source addresses a LAN probe goes out from: every interface address that
+    is not loopback, link-local or Tailscale CGNAT (100.64.0.0/10), the routing table's pick for
+    multicast first when it survives the filter. With a VPN exit node, the routing table sends
+    multicast out the tunnel, where no TV answers; the interface list still has the LAN address.
+    Returns [''] (the default NIC) if none survive."""
+    primary = _primary_multicast_ip()
     out = []
-    for ip in ips:
-        if ip.startswith("127.") or ip.startswith("169.254."):
+    for ip in [primary] + sorted(_local_ipv4s() - {primary}):
+        if not ip or ip.startswith(("127.", "169.254.")):
             continue
         if ip.startswith("100."):                      # Tailscale CGNAT 100.64.0.0/10
             try:
@@ -145,10 +214,12 @@ def _candidate_source_ips():
     return out or [""]
 
 
-def discover_dlna_renderers(timeout=1.8):
+def discover_dlna_renderers(timeout=1.8, include_unresponsive=False):
     """Fast SSDP discovery of DLNA MediaRenderers: probe ALL real LAN interfaces
     in PARALLEL (one timeout window total, not per-NIC), then fetch device
-    descriptions in parallel. Tailscale/VPN/APIPA IPs are filtered out."""
+    descriptions in parallel. Tailscale/VPN/APIPA IPs are filtered out.
+    include_unresponsive (the picker's list): a renderer seen before that answers SSDP but not its
+    description is listed with unresponsive=True and no control_url, so it can't be cast to."""
     srcs = _candidate_source_ips()
     locs = set()
     with ThreadPoolExecutor(max_workers=max(2, len(srcs))) as ex:
@@ -156,13 +227,27 @@ def discover_dlna_renderers(timeout=1.8):
             locs |= found
     if not locs:                      # last resort: OS default interface
         locs = _ssdp_search("", timeout)
-    devices, seen = [], set()
+    devices, seen, failures = [], set(), []
     if locs:
         with ThreadPoolExecutor(max_workers=8) as ex:
-            for dev in ex.map(_parse_dlna_device, list(locs)):
+            for dev in ex.map(lambda loc: _parse_dlna_device(loc, failures), list(locs)):
                 if dev and dev["id"] not in seen:
                     seen.add(dev["id"])
                     devices.append(dev)
+                    _remember_dlna(dev)
+    if include_unresponsive:
+        hosts_ok = {d["host"] for d in devices}
+        for loc in failures:
+            host = urllib.parse.urlparse(loc).hostname
+            known = _dlna_known().get(host)
+            if not known or host in hosts_ok or known["id"] in seen:
+                continue
+            seen.add(known["id"])
+            log(f"discover: {known['name']} ({host}) announces itself but doesn't answer; "
+                "listed as not responding", logging.WARNING)
+            devices.append({"id": known["id"], "name": known["name"], "host": host,
+                            "model": known.get("model", ""), "kind": "dlna", "control_url": "",
+                            "unresponsive": True})
     devices.sort(key=lambda d: d["name"].lower())
     return devices
 
@@ -220,17 +305,32 @@ def discover_cast_devices(timeout=2.0):
     except Exception as e:
         zc = None                      # no multicast socket on this network
         _disc_note("mdns", e)
+    sb = None
     if zc is not None:
         try:
-            ServiceBrowser(zc, "_googlecast._tcp.local.", _Listener())
+            sb = ServiceBrowser(zc, "_googlecast._tcp.local.", _Listener())
             time.sleep(timeout)
         except Exception:
             pass
         finally:
+            if sb is not None:
+                try:
+                    sb.cancel()
+                except Exception:
+                    pass
             try:
                 zc.close()
             except Exception:
-                pass
+                try:
+                    if hasattr(zc, "engine") and hasattr(zc.engine, "_async_shutdown"):
+                        zc.engine._async_shutdown()
+                except Exception:
+                    pass
+                try:
+                    if hasattr(zc, "_shutdown_threads"):
+                        zc._shutdown_threads()
+                except Exception:
+                    pass
     return list(found.values())
 
 
@@ -273,7 +373,7 @@ def discover_all_devices():
     devs = []
     _DISC_ERR.update(errno=0, name="", where="")
     with ThreadPoolExecutor(max_workers=2) as ex:
-        futs = [ex.submit(discover_dlna_renderers), ex.submit(discover_cast_devices)]
+        futs = [ex.submit(discover_dlna_renderers, include_unresponsive=True), ex.submit(discover_cast_devices)]
         for f in futs:
             try:
                 devs += f.result()

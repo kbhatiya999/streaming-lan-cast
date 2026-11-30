@@ -1,0 +1,153 @@
+[cast] TV AVTransport: http://192.168.50.62:36197/upnp/dev/c3e2d02d-a296-35b3-ba69-2806859551f0/svc/upnp-org/AVTransport/action
+[cast] profile: Oculus Quest (4XVR / VR Player) (override 'Oculus Quest (4XVR / VR Player)') transport=dlna can_dash=False can_hls=True clean_url=True separate_audio=True hls_vod=True hls_fmp4=False vcodecs=['av1', 'avc', 'hevc'] acodecs=['aac'] max_height=any ll=True
+[cast] vpn: up: through utun5, no IPv6 route
+[cast] engine: source from the control server: hls vod 4 renditions (1080p, 720p, 480p, 240p) [avc] fmp4 auth=Origin,Referer,User-Agent; cast 1080p H.264 fMP4
+[cast] pacer: active limit 180s ahead of playback
+[media] casting the control layer's choice (1080p H.264 fMP4)
+[media] source video codecs ['avc']; device decodes ['av1', 'avc', 'hevc']
+[cast] strategies: candidates hls-ts
+[cast] strategies: declined transcode-h264 (serves DASH to a Cast receiver); seekable-file (measures not allowed on faphouse.com (config.ini [site_allow])); dash-mpd (receiver doesn't play DASH); remux-hls (reads-ahead not allowed on faphouse.com (config.ini [site_allow])); proxied-hls (receiver rejects fMP4 playlists (hls_fmp4=False)); file-remux (reads-ahead not allowed on faphouse.com (config.ini [site_allow])); file-proxy (needs a progressive file); live-pipe (for a stream only streamlink can produce)
+[cast] fetch: media requests use the browser's TLS/HTTP2 fingerprint (curl_cffi)
+[cast] hls-ts: byte mode: offered as ~603 MB for 2214s (2.1 Mbit/s declared); byte seeks start ffmpeg at the matching time
+[media] HLS -> TS stream at http://192.168.50.211:8088/39cae686/foursome-live-with-group-sex-for-entertainment-ft-baby-maluz.ts (ffmpeg copy from the local proxy on 127.0.0.1:54377)
+[cast] engine: session = generic / hls-ts, timeline vod (popup offers seek), 1080p H.264 fMP4
+[cast] keeping the computer awake (active)
+[cast] SetAVTransportURI ...
+[dlna] SetAVTransportURI http://192.168.50.211:8088/39cae686/foursome-live-with-group-sex-for-entertainment-ft-baby-maluz.ts title='Foursome Live with Group Sex for Entertainment ft. Baby Maluzz by Meetx: In Hindi, Webcam, Long Hair, Gangbang, Orgy Porn | Faphouse'
+[cast] hls-ts: renderer connected (192.168.50.62, range=None); starting ffmpeg copy
+[cast] proxy: GET /live.m3u8 range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] Play ...
+[dlna] pushed (live). Ctrl+C stops playback.
+[cast] proxy: receiver fetched /live.m3u8 [media segs=554 target=4s type=VOD seg=.mp4 fMP4 VOD] (client 127.0.0.1)
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] proxy: receiver fetched first segment/sub-playlist
+[dlna] renderer state - -> PLAYING
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[dlna] position 00:00:00 / 00:00:00
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment init-v1-a1.mp4
+[cast] hls-ts: renderer connected (192.168.50.62, range=bytes=601882624-602816928); starting ffmpeg copy at 2211s
+[cast] proxy: GET /live.m3u8 range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-1-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-2-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-3-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-4-v1-a1.m4s
+[cast] proxy: receiver closed /p (BrokenPipeError)
+[cast] hls-ts: stream ended after 25s, 5076KB sent
+[cast] segment_cache: evicted LRU segment seg-5-v1-a1.m4s
+[cast] pacer: .../seg-553-v1-a1.m4s at 2208.0s is 2203.5s ahead of playback (4.5s); waiting 8.0s
+[cast] hls-ts: renderer connected (192.168.50.62, range=bytes=601882624-602816928); starting ffmpeg copy at 2211s
+[cast] proxy: GET /live.m3u8 range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-553-v1-a1.m4s at 2208.0s is 2206.5s ahead of playback (1.5s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-6-v1-a1.m4s
+[cast] pacer: .../seg-554-v1-a1.m4s at 2212.0s is 2207.4s ahead of playback (4.6s); waiting 8.0s
+[dlna] position 00:00:00 / 00:00:00 (unchanged for 30s while PLAYING)
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-554-v1-a1.m4s at 2212.0s is 2210.3s ahead of playback (1.7s); waiting 8.0s
+[cast] hls-ts: renderer connected (192.168.50.62, range=bytes=600834048-602816928); starting ffmpeg copy at 2207s
+[cast] hls-ts: too many streams; ending the oldest
+[cast] hls-ts: stream ended after 24s, 0KB sent (from 2211s)
+[cast] proxy: receiver closed /p (BrokenPipeError)
+[cast] proxy: GET /live.m3u8 range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] pacer: .../seg-552-v1-a1.m4s at 2204.0s is 2200.9s ahead of playback (3.1s); waiting 8.0s
+[cast] segment_cache: evicted LRU segment seg-7-v1-a1.m4s
+[cast] proxy: receiver closed /p (ConnectionResetError)
+[cast] hls-ts: stream ended after 22s, 128KB sent (from 2211s)
+[cast] segment_cache: evicted LRU segment seg-8-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] hls-ts: stream ended after 12s, 1633KB sent (from 2207s)
+[cast] hls-ts: renderer connected (192.168.50.62, range=bytes=601882624-602816928); starting ffmpeg copy at 2211s
+[cast] proxy: GET /live.m3u8 range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] hls-ts: stream ended after 1s, 912KB sent (from 2211s)
+[cast] hls-ts: renderer connected (192.168.50.62, range=bytes=4194304-602816928); starting ffmpeg copy at 15s
+[cast] segment_cache: evicted LRU segment seg-9-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-10-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-552-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-553-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-554-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-1-v1-a1.m4s
+[dlna] position 00:00:00 / 00:00:05 (unchanged for 60s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-2-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment init-v1-a1.mp4
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-4-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-5-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-6-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-7-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-8-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-9-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-10-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-11-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-12-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-13-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-14-v1-a1.m4s
+[dlna] position 00:00:00 / 00:00:05 (unchanged for 90s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-15-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-16-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-17-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-18-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-19-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-20-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-21-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-22-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-23-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-24-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-25-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-26-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[dlna] position 00:00:00 / 00:00:05 (unchanged for 120s while PLAYING)
+[cast] segment_cache: evicted LRU segment seg-27-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-28-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-29-v1-a1.m4s
+[cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+[cast] segment_cache: evicted LRU segment seg-30-v1-a1.m4s
+[cast] segment_cache: evicted LRU segment seg-31-v1-a1.m4s
+.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:03 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-7-v1-a1.m4s
+03:06:05 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-8-v1-a1.m4s
+03:06:07 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-9-v1-a1.m4s
+03:06:07 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:10 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-10-v1-a1.m4s
+03:06:12 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-11-v1-a1.m4s
+03:06:12 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:15 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-12-v1-a1.m4s
+03:06:18 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-13-v1-a1.m4s
+03:06:18 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:20 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-14-v1-a1.m4s
+03:06:21 [19008] [WARNING] [slc.dlna] position 00:00:00 / 00:00:05 (unchanged for 90s while PLAYING)
+03:06:23 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-15-v1-a1.m4s
+03:06:25 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-16-v1-a1.m4s
+03:06:25 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:28 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-17-v1-a1.m4s
+03:06:30 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-18-v1-a1.m4s
+03:06:33 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-19-v1-a1.m4s
+03:06:33 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:35 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-20-v1-a1.m4s
+03:06:38 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-21-v1-a1.m4s
+03:06:40 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-22-v1-a1.m4s
+03:06:40 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:43 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-23-v1-a1.m4s
+03:06:45 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-24-v1-a1.m4s
+03:06:45 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:48 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-25-v1-a1.m4s
+03:06:51 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-26-v1-a1.m4s
+03:06:51 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:06:53 [19008] [WARNING] [slc.dlna] position 00:00:00 / 00:00:05 (unchanged for 120s while PLAYING)
+03:06:53 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-27-v1-a1.m4s
+03:06:55 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-28-v1-a1.m4s
+03:06:58 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-29-v1-a1.m4s
+03:06:58 [19008] [DEBUG] [slc.cast] proxy: GET /p range=bytes=0- from 127.0.0.1 ua=Lavf/63.1.102
+03:07:00 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-30-v1-a1.m4s
+03:07:03 [19008] [DEBUG] [slc.cast] segment_cache: evicted LRU segment seg-31-v1-a1.m4s

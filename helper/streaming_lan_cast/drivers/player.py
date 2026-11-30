@@ -54,6 +54,18 @@ class BaseRemotePlayer(ABC):
         """Mute or unmute receiver audio."""
         pass
 
+    def next_track(self) -> ActionResponse:
+        """Skip to next track if supported."""
+        return ActionResponse(ok=False, reason="UNSUPPORTED_CAPABILITY")
+
+    def prev_track(self) -> ActionResponse:
+        """Skip to previous track if supported."""
+        return ActionResponse(ok=False, reason="UNSUPPORTED_CAPABILITY")
+
+    def set_next(self, url: str, title: str, meta: Optional[str] = None) -> ActionResponse:
+        """Stage next track URI on receiver."""
+        return ActionResponse(ok=False, reason="UNSUPPORTED_CAPABILITY")
+
     @abstractmethod
     def get_status(self) -> PlaybackStatus:
         """Return current status and capability snapshot."""
@@ -96,6 +108,15 @@ class NullPlayer(BaseRemotePlayer):
     def set_muted(self, muted: bool) -> ActionResponse:
         return ActionResponse(ok=True)
 
+    def next_track(self) -> ActionResponse:
+        return ActionResponse(ok=False, reason="NO_ACTIVE_SESSION")
+
+    def prev_track(self) -> ActionResponse:
+        return ActionResponse(ok=False, reason="NO_ACTIVE_SESSION")
+
+    def set_next(self, url: str, title: str, meta: Optional[str] = None) -> ActionResponse:
+        return ActionResponse(ok=False, reason="NO_ACTIVE_SESSION")
+
     def get_status(self) -> PlaybackStatus:
         return PlaybackStatus(
             state=TransportState.IDLE,
@@ -130,7 +151,15 @@ class DlnaPlayer(BaseRemotePlayer):
             TransportCapability.MUTE,
         }
         is_vod = (self.session.is_vod if self.session else False)
-        can_hls_vod = (self.caps.can_dlna_hls_vod if self.caps else False)
+        can_hls_vod = (self.caps.hls_vod if self.caps else False)
+        if not (is_vod or can_hls_vod) and self.session is None:
+            # The control server makes this player without the worker's session; the running cast's
+            # record says whether its timeline can be moved through ("seek": "vod" | "replay" | "none").
+            try:
+                from ..core.session_record import read_session
+                is_vod = (read_session() or {}).get("seek", "none") in ("vod", "replay")
+            except Exception:
+                pass
         if is_vod or can_hls_vod:
             caps.add(TransportCapability.PLAY_PAUSE)
             caps.add(TransportCapability.SEEK)
@@ -216,8 +245,32 @@ class DlnaPlayer(BaseRemotePlayer):
         except Exception as e:
             return ActionResponse(ok=False, reason="DLNA_ERROR", error_detail=str(e))
 
+    def next_track(self) -> ActionResponse:
+        from .dlna import next_track
+        try:
+            ok = next_track(self.driver.control_url)
+            return ActionResponse(ok=ok)
+        except Exception as e:
+            return ActionResponse(ok=False, reason="DLNA_ERROR", error_detail=str(e))
+
+    def prev_track(self) -> ActionResponse:
+        from .dlna import prev_track
+        try:
+            ok = prev_track(self.driver.control_url)
+            return ActionResponse(ok=ok)
+        except Exception as e:
+            return ActionResponse(ok=False, reason="DLNA_ERROR", error_detail=str(e))
+
+    def set_next(self, url: str, title: str, meta: Optional[str] = None) -> ActionResponse:
+        from .dlna import set_next
+        try:
+            ok = set_next(self.driver.control_url, url, title, meta=meta)
+            return ActionResponse(ok=ok)
+        except Exception as e:
+            return ActionResponse(ok=False, reason="DLNA_ERROR", error_detail=str(e))
+
     def get_status(self) -> PlaybackStatus:
-        from .dlna import transport_state
+        from .dlna import transport_state, position_info
         raw_st = transport_state(self.driver.control_url)
         st_clean = raw_st.upper().strip()
 
@@ -232,10 +285,31 @@ class DlnaPlayer(BaseRemotePlayer):
         else:
             state = TransportState.IDLE
 
+        cur_time = 0.0
+        dur_time = self.session.duration if self.session else 0.0
+        try:
+            pi = position_info(self.driver.control_url)
+            if pi:
+                rel, dur = pi
+                if rel and rel != "?":
+                    parts = rel.split(":")
+                    if len(parts) == 3:
+                        cur_time = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                    elif len(parts) == 2:
+                        cur_time = float(parts[0]) * 60 + float(parts[1])
+                if dur and dur != "?":
+                    dparts = dur.split(":")
+                    if len(dparts) == 3:
+                        dur_time = float(dparts[0]) * 3600 + float(dparts[1]) * 60 + float(dparts[2])
+                    elif len(dparts) == 2:
+                        dur_time = float(dparts[0]) * 60 + float(dparts[1])
+        except Exception:
+            pass
+
         return PlaybackStatus(
             state=state,
-            current_time=0.0,
-            duration=self.session.duration if self.session else 0.0,
+            current_time=cur_time,
+            duration=dur_time,
             volume=1.0,
             is_muted=False,
             capabilities=self.capabilities,

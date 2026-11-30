@@ -1,86 +1,162 @@
-"""HTTP server handler for direct file VOD with byte-range sliced streaming."""
+"""HTTP server handler for direct file VOD with byte-range sliced streaming and pacing."""
 
 import http.server
+import logging
 import re
+import time
 import urllib.error
 import urllib.request
+from typing import Optional
 
-from ..config import DLNA_VOD_CF
+from ..config import DLNA_VOD_CF, _PROXY_STATS
+from ..core.pacer import NullPacer, PacerBase
 from ..utils import log
+from ..utils.network import normalize_media_url
+from .fetch import FetchClient
 
 
-def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
-    """Serve a direct remote media file (mp4/webm) via HTTP range requests."""
+def make_file_vod_handler(
+    source_url,
+    headers=None,
+    tv="",
+    mime="video/mp4",
+    duration=0.0,
+    pacer: Optional[PacerBase] = None,
+    items=None,
+    candidates=None,
+):
+    """Serve direct remote media files (mp4/webm) via HTTP range requests with pacing,
+    with multi-track queue support (/track/{idx}/...) for DLNA renderers like 4XVR."""
     seen = {"n": 0}
     hdrs = dict(headers or {})
     hdrs.setdefault("User-Agent", "Mozilla/5.0")
-    meta = {"size": 0, "mime": mime or "video/mp4"}
+    said = {"off": False}
 
-    try:
-        import requests
-        _sess = requests.Session()
-    except ImportError:
-        _sess = None
-    _cffi_sess = None
-    try:
-        from curl_cffi import requests as cffi_requests
-        _cffi_sess = cffi_requests.Session()
-    except ImportError:
-        pass
+    track_store = {}
 
-    _IMPERSONATE_OWNS = ("user-agent", "accept", "accept-encoding", "accept-language",
-                         "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
+    def _get_track_entry(path: str):
+        m_tr = re.search(r"/track/(\d+)", path)
+        idx = int(m_tr.group(1)) if m_tr else 0
+        if idx in track_store:
+            return track_store[idx]
 
-    def _fetch(h, stream=True):
-        if _sess is not None:
-            r = _sess.get(source_url, headers=h, stream=stream, timeout=15)
-            if r.status_code in (403, 410) and _cffi_sess is not None:
-                r.close()
-                ch = {k: v for k, v in h.items() if k.lower() not in _IMPERSONATE_OWNS}
-                r = _cffi_sess.get(source_url, headers=ch, stream=stream, timeout=15, impersonate="chrome")
-            return r
-        req = urllib.request.Request(source_url, headers=h)
-        try:
-            return urllib.request.urlopen(req, timeout=15)
-        except urllib.error.HTTPError as e:
-            return e
+        t_url = source_url
+        t_hdrs = dict(hdrs)
+        t_dur = float(duration or 0.0)
+        t_mime = mime or "video/mp4"
+        t_cands = [normalize_media_url(c) for c in (candidates or []) if isinstance(c, str) and c.startswith(("http://", "https://"))]
 
-    def _probe_meta():
+        if idx > 0:
+            it = None
+            if items and idx < len(items):
+                it = items[idx]
+            else:
+                try:
+                    from ..control.state import state_mgr
+                    if state_mgr and state_mgr.playlist and idx < len(state_mgr.playlist.items):
+                        it = state_mgr.playlist.items[idx]
+                except Exception:
+                    pass
+                if not it:
+                    try:
+                        import json
+                        from ..config import PLAYLIST_FILE
+                        with open(PLAYLIST_FILE, "r", encoding="utf-8") as pf:
+                            p_data = json.load(pf)
+                            p_items = p_data.get("items", [])
+                            if idx < len(p_items):
+                                it = p_items[idx]
+                    except Exception:
+                        pass
+            if it:
+                if hasattr(it, "media_url"):
+                    t_url = it.media_url or it.url or t_url
+                    t_hdrs = dict(getattr(it, "headers", None) or hdrs)
+                    t_dur = float(getattr(it, "duration", 0.0) or 0.0)
+                    if getattr(it, "medias", None):
+                        t_cands = [normalize_media_url(c) for c in it.medias if isinstance(c, str)]
+                elif isinstance(it, dict):
+                    t_url = it.get("media") or it.get("url") or t_url
+                    t_hdrs = dict(it.get("headers") or hdrs)
+                    t_dur = float(it.get("duration", 0.0) or 0.0)
+                    if it.get("medias"):
+                        t_cands = [normalize_media_url(c) for c in it.get("medias") if isinstance(c, str)]
+
+        t_hdrs.setdefault("User-Agent", "Mozilla/5.0")
+        t_meta = {"size": 0, "mime": t_mime}
+        t_client = FetchClient(pacer=pacer or NullPacer(), default_headers=t_hdrs)
+        t_bps = [0.0]
+
+        entry = {
+            "idx": idx,
+            "url": t_url,
+            "headers": t_hdrs,
+            "meta": t_meta,
+            "client": t_client,
+            "duration": t_dur,
+            "bps": t_bps,
+            "candidates": t_cands,
+        }
+        track_store[idx] = entry
+        return entry
+
+    # Initialize track 0
+    _get_track_entry("/track/0/video.mp4")
+
+    def _rate(entry) -> float:
+        bps = entry["bps"]
+        if bps[0] > 0:
+            return bps[0]
+        dur = float(entry["duration"] or 0.0) or float(getattr(getattr(pacer, "clock", None), "duration", 0.0) or 0.0)
+        sz = entry["meta"]["size"]
+        if dur > 0 and sz > 0:
+            bps[0] = sz / dur
+            log(f"file_vod [track {entry['idx']}]: pacing on: {sz / 1e6:.0f} MB over {dur:.0f}s "
+                f"= {bps[0] * 8 / 1e6:.1f} Mbit/s; window {getattr(pacer, 'max_ahead_s', 0):.0f}s ahead")
+        elif pacer is not None and not getattr(pacer, "is_null", False) and not said["off"]:
+            said["off"] = True
+            log(f"file_vod [track {entry['idx']}]: duration unknown yet; not paced until renderer reports it", logging.DEBUG)
+        return bps[0]
+
+    def _probe_meta(entry):
+        meta = entry["meta"]
         if meta["size"] > 0:
             return meta["size"], meta["mime"]
-        try:
-            h = dict(hdrs)
-            h["Range"] = "bytes=0-0"
-            r = _fetch(h, stream=True)
-            status = getattr(r, "status_code", getattr(r, "code", getattr(r, "status", 0)))
-            if r is not None and status in (200, 206):
-                cr = getattr(r, "headers", {}).get("Content-Range") or getattr(r, "headers", {}).get("content-range") or ""
-                m = re.match(r"bytes\s+\d+-\d+/(\d+)", cr)
-                if m:
-                    meta["size"] = int(m.group(1))
-                elif (getattr(r, "headers", {}).get("Content-Length") or getattr(r, "headers", {}).get("content-length") or "").isdigit():
-                    meta["size"] = int(getattr(r, "headers", {}).get("Content-Length") or getattr(r, "headers", {}).get("content-length"))
-                ct = getattr(r, "headers", {}).get("Content-Type") or getattr(r, "headers", {}).get("content-type")
-                if ct and ct.startswith("video/"):
-                    meta["mime"] = ct
-            if hasattr(r, "close"):
+        from ..media.deobfuscate import is_astala_url, deobfuscate_astala_url
+        raw_cands = [entry["url"]] + [u for u in entry.get("candidates", []) if u and u != entry["url"]]
+        urls_to_try = []
+        for u in raw_cands:
+            urls_to_try.append(u)
+            if is_astala_url(u):
+                deob = deobfuscate_astala_url(u)
+                if deob != u and deob not in urls_to_try:
+                    urls_to_try.append(deob)
+        for u in urls_to_try:
+            try:
+                r = entry["client"].fetch(u, range_header="bytes=0-0")
+                if r is None:
+                    continue
+                status = r.status_code
+                if status in (200, 206):
+                    cr = r.headers.get("Content-Range") or r.headers.get("content-range") or ""
+                    m = re.match(r"bytes\s+\d+-\d+/(\d+)", cr)
+                    if m:
+                        meta["size"] = int(m.group(1))
+                    elif (r.headers.get("Content-Length") or r.headers.get("content-length") or "").isdigit():
+                        meta["size"] = int(r.headers.get("Content-Length") or r.headers.get("content-length"))
+                    ct = r.headers.get("Content-Type") or r.headers.get("content-type")
+                    if ct and ct.startswith("video/"):
+                        meta["mime"] = ct
+                    if u != entry["url"]:
+                        log(f"file_vod: track {entry['idx']} primary URL rejected, switched to working candidate {u}")
+                        entry["url"] = u
+                    r.close()
+                    break
+                else:
+                    log(f"file_vod: track {entry['idx']} candidate {u[:50]} returned HTTP {status}")
                 r.close()
-            if meta["size"] == 0:
-                h2 = {k: v for k, v in hdrs.items() if k.lower() != "range"}
-                r2 = _fetch(h2, stream=True)
-                if r2 is not None:
-                    status2 = getattr(r2, "status_code", getattr(r2, "code", getattr(r2, "status", 0)))
-                    if status2 in (200, 206):
-                        clen = getattr(r2, "headers", {}).get("Content-Length") or getattr(r2, "headers", {}).get("content-length") or ""
-                        if clen.isdigit():
-                            meta["size"] = int(clen)
-                        ct = getattr(r2, "headers", {}).get("Content-Type") or getattr(r2, "headers", {}).get("content-type")
-                        if ct and ct.startswith("video/"):
-                            meta["mime"] = ct
-                    if hasattr(r2, "close"):
-                        r2.close()
-        except Exception as e:
-            log(f"vod file probe failed: {e}")
+            except Exception as e:
+                log(f"file_vod: probe failed for track {entry['idx']} on {u[:50]}: {e}")
         return meta["size"], meta["mime"]
 
     class FileVodHandler(http.server.BaseHTTPRequestHandler):
@@ -96,7 +172,8 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
             pass
 
         def _foreign(self):
-            return self.client_address[0] not in (tv, "127.0.0.1")
+            bound_ip = getattr(getattr(self, "server", None), "server_address", ("",))[0]
+            return self.client_address[0] not in (tv, "127.0.0.1", bound_ip)
 
         def do_HEAD(self):
             self._serve(head=True)
@@ -108,13 +185,14 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
             if self._foreign():
                 self.send_error(403)
                 return
+            entry = _get_track_entry(self.path)
             req_range = self.headers.get("Range")
-            total_size, ct = _probe_meta()
+            total_size, ct = _probe_meta(entry)
             m = re.match(r"bytes=(\d*)-(\d*)$", req_range.strip()) if req_range else None
 
             if seen["n"] < 40:
                 seen["n"] += 1
-                log(f"vod file: {self.command} {req_range or 'whole file'} ({total_size // 1024}KB, {ct})")
+                log(f"vod file [track {entry['idx']}]: {self.command} {req_range or 'whole file'} ({total_size // 1024}KB, {ct})")
 
             try:
                 if not m or (not m.group(1) and not m.group(2)):
@@ -128,7 +206,7 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
                     self.send_header("Connection", "keep-alive" if total_size > 0 else "close")
                     self.end_headers()
                     if not head:
-                        self._stream_slices(0, total_size - 1 if total_size > 0 else None)
+                        self._stream_slices(entry, 0, total_size - 1 if total_size > 0 else None)
                     return
 
                 a, b = m.group(1), m.group(2)
@@ -162,31 +240,72 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
                 self.end_headers()
 
                 if not head:
-                    self._stream_slices(start, end)
+                    self._stream_slices(entry, start, end)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-        def _stream_slices(self, start, end):
+        def _stream_slices(self, entry, start, end):
             pos = start
-            SLICE_MAX = 5 * 1024 * 1024
+            # Each slice is one upstream range request. A browser's player reads an MP4 as one long
+            # range; 5 MB slices meant a new request every ~1.5 s of a 30 Mbit/s VR file (a
+            # downloader's pattern, and a first-byte wait each time). 32 MB keeps requests rare while
+            # a dropped connection still resumes from the slice.
+            SLICE_MAX = 32 * 1024 * 1024
+            n_slice = 0
             while end is None or pos <= end:
                 want_end = min(end, pos + SLICE_MAX - 1) if end is not None else (pos + SLICE_MAX - 1)
-                h = dict(hdrs)
-                h["Range"] = f"bytes={pos}-{want_end}"
-                up = _fetch(h, stream=True)
+                rng = f"bytes={pos}-{want_end}"
+                rate = _rate(entry)
+                media_t = (pos / rate) if rate > 0 else None
+                t_req = time.monotonic()
+                try:
+                    up = entry["client"].fetch(
+                        entry["url"],
+                        range_header=rng,
+                        media_t=media_t,
+                        bitrate_bps=(rate * 8.0) if rate > 0 else None,
+                    )
+                except Exception:
+                    break
                 if up is None:
                     break
-                status = getattr(up, "status_code", getattr(up, "code", getattr(up, "status", 0)))
+                status = up.status_code
                 if status not in (200, 206):
-                    if hasattr(up, "close"):
-                        up.close()
-                    break
+                    up.close()
+                    switched = False
+                    all_alts = list(entry.get("candidates", []))
+                    if is_astala_url(entry["url"]):
+                        deob_cur = deobfuscate_astala_url(entry["url"])
+                        if deob_cur != entry["url"] and deob_cur not in all_alts:
+                            all_alts.insert(0, deob_cur)
+                    for alt_u in all_alts:
+                        if alt_u and alt_u != entry["url"]:
+                            try:
+                                alt_up = entry["client"].fetch(
+                                    alt_u,
+                                    range_header=rng,
+                                    media_t=media_t,
+                                    bitrate_bps=(rate * 8.0) if rate > 0 else None,
+                                )
+                                if alt_up and alt_up.status_code in (200, 206):
+                                    log(f"file_vod: track {entry['idx']} slice stream switched to candidate {alt_u}")
+                                    entry["url"] = alt_u
+                                    up = alt_up
+                                    status = alt_up.status_code
+                                    switched = True
+                                    break
+                                elif alt_up:
+                                    alt_up.close()
+                            except Exception:
+                                pass
+                    if not switched:
+                        break
                 if status == 200 and pos != 0:
-                    if hasattr(up, "close"):
-                        up.close()
+                    up.close()
                     break
                 bytes_in_slice = 0
-                if hasattr(up, "iter_content"):
+                t_first = time.monotonic()
+                try:
                     for chunk in up.iter_content(262144):
                         if not chunk:
                             continue
@@ -195,34 +314,29 @@ def make_file_vod_handler(source_url, headers=None, tv="", mime="video/mp4"):
                         if not chunk:
                             break
                         self.wfile.write(chunk)
+                        _PROXY_STATS["bytes_served"] += len(chunk)
                         pos += len(chunk)
                         bytes_in_slice += len(chunk)
                         if end is not None and pos > end:
                             break
-                else:
-                    while True:
-                        chunk = up.read(262144)
-                        if not chunk:
-                            break
-                        if end is not None and pos + len(chunk) > end + 1:
-                            chunk = chunk[:(end + 1 - pos)]
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        pos += len(chunk)
-                        bytes_in_slice += len(chunk)
-                        if end is not None and pos > end:
-                            break
-                if hasattr(up, "close"):
+                finally:
                     up.close()
-                if status == 200:
-                    break
+                    n_slice += 1
+                    took = time.monotonic() - t_first
+                    if bytes_in_slice and took > 0:
+                        # where the time goes: the site's first-byte wait vs. its delivery rate
+                        log(f"file_vod [track {entry['idx']}]: slice {n_slice} {bytes_in_slice / 1e6:.1f} MB at "
+                            f"{(pos - bytes_in_slice) / 1e6:.0f} MB: first byte {t_first - t_req:.2f}s, "
+                            f"{bytes_in_slice * 8 / took / 1e6:.1f} Mbit/s"
+                            + (f" (needs {rate * 8 / 1e6:.1f})" if rate > 0 else ""), logging.DEBUG)
                 if bytes_in_slice == 0:
+                    break
+                if status == 200:
                     break
                 cr = getattr(up, "headers", {}).get("Content-Range") or getattr(up, "headers", {}).get("content-range") or ""
                 m_tot = re.match(r"bytes\s+\d+-\d+/(\d+)", cr)
-                if m_tot and meta["size"] == 0:
-                    meta["size"] = int(m_tot.group(1))
+                if m_tot and entry["meta"]["size"] == 0:
+                    entry["meta"]["size"] = int(m_tot.group(1))
                 if end is None and m_tot and pos >= int(m_tot.group(1)):
                     break
 

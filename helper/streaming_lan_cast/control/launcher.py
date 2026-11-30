@@ -10,9 +10,11 @@ from typing import Any, Dict, List, Optional
 from ..config import (
     FROZEN,
     PIDFILE,
+    PROXY_ERR_FILE,
     PROXY_LOG,
 )
 from ..core.platform import PLATFORM
+from ..core.session_record import clear_session
 from ..drivers.cast import cast_quit
 from ..drivers.dlna import _dlna_control_for, soap
 from ..utils import (
@@ -38,17 +40,19 @@ def build_cast_args(
     dvr_urls: Optional[List[str]] = None,
     dvr_start: Optional[float] = None,
     start_at: Optional[float] = None,
-    dvr_back: float = 0.0,
-    dvr_window: float = 0.0,
-    src_kind: str = "",
-    src_vod: bool = False,
-    src_ll: bool = False,
+    source_file: str = "",
     thumb: str = "",
     others: bool = False,
     awake: bool = True,
     meta: bool = True,
     profile: str = "",
     force_hls: bool = False,
+    strategy: str = "",
+    params: Optional[Dict[str, Any]] = None,
+    pinned_by: str = "",
+    hold: bool = False,
+    queue_mode: str = "",
+    fallback_media: str = "",
 ) -> List[str]:
     """Construct argument list for the detached cast worker process."""
     extra = ["--managed", url]
@@ -59,16 +63,16 @@ def build_cast_args(
     else:
         extra += ["--proxy"]
 
+    if queue_mode:
+        extra += ["--queue-mode", queue_mode]
+
     if quality and quality != "best":
         extra += ["--quality", quality]
     if media:
         extra += ["--media-url", media]
+    if fallback_media:
+        extra += ["--fallback-media", fallback_media]
 
-    if not dvr_urls:
-        if dvr_back and dvr_back > 0:
-            extra += ["--dvr-back", str(dvr_back)]
-        if dvr_window and dvr_window > 0:
-            extra += ["--dvr-window", str(dvr_window)]
     if dvr_urls:
         extra += ["--dvr-media", json.dumps(dvr_urls[:4])]
         if dvr_start is not None and dvr_start >= 0:
@@ -76,12 +80,9 @@ def build_cast_args(
     elif start_at is not None and start_at >= 0:
         extra += ["--start-at", str(start_at)]
 
-    if src_kind:
-        extra += ["--src-kind", src_kind]
-        if src_vod:
-            extra += ["--src-vod"]
-        if src_ll:
-            extra += ["--src-ll"]
+    if source_file:
+        # the Source the control server probed and chose from (core/source.py JSON + the target)
+        extra += ["--source", source_file]
 
     if title:
         extra += ["--title", title]
@@ -97,6 +98,14 @@ def build_cast_args(
         extra += ["--profile", profile]
     if force_hls:
         extra += ["--force-hls"]
+    if strategy:
+        extra += ["--strategy", strategy]
+    if params:
+        extra += ["--params", json.dumps(params)]
+    if pinned_by:
+        extra += ["--pinned-by", pinned_by]
+    if hold:
+        extra += ["--hold-quality"]
 
     cast_info = cast_info or {}
     if kind == "cast" and cast_info:
@@ -156,6 +165,9 @@ def spawn_proxy(
 ) -> int:
     """Stop previous proxy and synchronously launch the new one, recording PID immediately."""
     kill_previous_proxy()
+    # The previous cast's notices and session record describe that cast, not this one.
+    _safe_unlink(PROXY_ERR_FILE)
+    clear_session()
     proc = launch_proxy(extra, headers=headers, self_script=self_script)
     _write_pidfile(proc.pid)
     time.sleep(0.15)
