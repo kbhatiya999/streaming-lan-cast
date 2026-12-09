@@ -2,11 +2,13 @@
 
 from collections import OrderedDict
 import json
+import logging
 import re
 import subprocess
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import urllib.parse
 
 from ..config import (
     NO_WINDOW,
@@ -35,6 +37,134 @@ from ..utils import (
 _meta_cache = OrderedDict()
 _META_CACHE_MAX = 64
 _meta_lock = threading.Lock()
+_url_check_cache: OrderedDict[Tuple[str, str], Tuple[float, bool]] = OrderedDict()
+_ytdlp_fmt_cache: OrderedDict[str, Tuple[float, List[Rendition]]] = OrderedDict()
+
+
+def _url_group_key(u: str) -> Tuple[str, str, str]:
+    try:
+        sp = urllib.parse.urlsplit(u)
+        segs = [s for s in sp.path.split("/") if s]
+        prefix = f"/{segs[0]}" if segs else "/"
+        return (sp.scheme.lower(), sp.netloc.lower(), prefix.lower())
+    except Exception:
+        return ("", "", u)
+
+
+def _check_media_url(url: str, hmap: Dict[str, str]) -> bool:
+    """Fast Range: bytes=0-0 check via FetchClient; rejects HTML/login redirects and 4xx/5xx."""
+    ref = ""
+    for k, v in (hmap or {}).items():
+        if k.lower() == "referer":
+            ref = str(v or "")
+            break
+    key = (url, ref)
+    now = time.time()
+    with _meta_lock:
+        hit = _url_check_cache.get(key)
+        if hit and now - hit[0] < 120:
+            _url_check_cache.move_to_end(key)
+            return hit[1]
+
+    ok = False
+    try:
+        from ..servers.fetch import FetchClient, NullPacer
+        hdrs = dict(hmap or {})
+        hdrs.setdefault("User-Agent", "Mozilla/5.0")
+        client = FetchClient(pacer=NullPacer(max_bytes=65536), default_headers=hdrs)
+        r = client.fetch(url, timeout=4.5, range_header="bytes=0-0")
+        try:
+            ct = (r.headers.get("Content-Type") or "").lower()
+            ok = r.status_code in (200, 206) and "text/html" not in ct and "application/xhtml" not in ct
+        finally:
+            r.close()
+    except Exception:
+        ok = False
+
+    with _meta_lock:
+        _url_check_cache[key] = (now, ok)
+        _url_check_cache.move_to_end(key)
+        while len(_url_check_cache) > 128:
+            _url_check_cache.popitem(last=False)
+    return ok
+
+
+def _ytdlp_formats(page_url: str, hmap: Dict[str, str]) -> List[Rendition]:
+    """Extract combined video+audio formats for a generic watch page using yt-dlp -J."""
+    cmd = _ytdlp_cmd()
+    if not cmd or not page_url or not page_url.startswith(("http://", "https://")):
+        return []
+    now = time.time()
+    with _meta_lock:
+        hit = _ytdlp_fmt_cache.get(page_url)
+        if hit and now - hit[0] < 120:
+            _ytdlp_fmt_cache.move_to_end(page_url)
+            return list(hit[1])
+
+    ua = ""
+    for k, v in (hmap or {}).items():
+        if k.lower() == "user-agent" and v:
+            ua = str(v)
+            break
+    run_cmd = cmd + ["-J", "--no-warnings", "--no-playlist"]
+    if ua:
+        run_cmd += ["--user-agent", ua]
+    run_cmd += ["--", page_url]
+
+    rends: List[Rendition] = []
+    try:
+        out = subprocess.run(
+            run_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=18,
+            creationflags=NO_WINDOW,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            info = json.loads(out.stdout)
+            fmts = info.get("formats") or []
+            seen_h: Dict[int, Tuple[int, Rendition]] = {}
+            for f in fmts:
+                u = (f.get("url") or "").strip()
+                if not u.startswith(("http://", "https://")):
+                    continue
+                vcodec = (f.get("vcodec") or "").lower()
+                acodec = (f.get("acodec") or "").lower()
+                # Skip video-only / audio-only elementary tracks for direct generic playback
+                if vcodec == "none" or acodec == "none":
+                    continue
+                h = int(f.get("height") or 0)
+                if h < 144:
+                    continue
+                ext = (f.get("ext") or "").lower()
+                proto = (f.get("protocol") or "").lower()
+                score = (2 if ext == "mp4" else 1) * 10 + (1 if proto in ("https", "http") else 0)
+                prev = seen_h.get(h)
+                if prev is None or score > prev[0]:
+                    seen_h[h] = (
+                        score,
+                        Rendition(
+                            url=u,
+                            height=h,
+                            container=ext or "mp4",
+                            vcodec="" if vcodec in ("", "unknown") else vcodec,
+                            id=f"{h}p",
+                        ),
+                    )
+            rends = [pair[1] for _, pair in sorted(seen_h.items(), key=lambda kv: kv[0], reverse=True)]
+        elif out.returncode != 0:
+            err = (out.stderr or "").strip().replace("\n", " ")[:180]
+            log(f"qualities: yt-dlp exit={out.returncode} for {page_url[:60]}: {err}", logging.DEBUG)
+    except Exception as e:
+        log(f"qualities: yt-dlp failed for {page_url[:60]}: {e}", logging.DEBUG)
+
+    with _meta_lock:
+        _ytdlp_fmt_cache[page_url] = (now, rends)
+        _ytdlp_fmt_cache.move_to_end(page_url)
+        while len(_ytdlp_fmt_cache) > 48:
+            _ytdlp_fmt_cache.popitem(last=False)
+    return list(rends)
 
 
 def _youtube_meta(url: str) -> Optional[Dict[str, Any]]:
@@ -46,6 +176,7 @@ def _youtube_meta(url: str) -> Optional[Dict[str, Any]]:
     try:
         out = subprocess.run(
             cmd + ["-J", "--no-warnings", "--no-playlist", "--", url],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=45,
@@ -122,6 +253,7 @@ def stream_meta(url: str) -> Dict[str, Any]:
             raise LookupError("no streamlink plugin")   # it would visit the page itself; skip
         out = subprocess.run(
             _streamlink_cmd("--json", "--", url),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             creationflags=NO_WINDOW,
@@ -182,10 +314,14 @@ def resolve_qualities(
     raw_lad: str = "",
     ldiag: str = "",
     caps=None,
+    page_url: str = "",
+    validate: bool = False,
+    ladder_download: bool = False,
+    has_video: bool = False,
 ) -> Dict[str, Any]:
     """Resolve quality options for sniffed URLs or page URL. With caps (the target device), every option
     says whether that device can play it; unplayable ones stay listed so they can still be forced."""
-    if raw_h or raw_urls or raw_lad:
+    if raw_h or raw_urls or raw_lad or page_url:
         try:
             hmap = json.loads(raw_h) if raw_h else {}
         except Exception:
@@ -201,24 +337,75 @@ def resolve_qualities(
         if not urls and qurl:
             urls = [qurl]
 
+        filter_ref = page_url or qurl
+        from ..media.candidates import filter_candidate_urls
+        urls = filter_candidate_urls(urls, page_url=filter_ref)
+
         log("qualities: names=" + ", ".join(u.split("?")[0].rsplit("/", 1)[-1][:44] for u in urls[:24]))
 
         try:
             ladder = {int(k): v for k, v in (json.loads(raw_lad) or {}).items()} if raw_lad else {}
         except Exception:
             ladder = {}
+        if ladder:
+            allowed_lad = set(filter_candidate_urls(list(ladder.values()), page_url=filter_ref))
+            ladder = {h: u for h, u in ladder.items() if u in allowed_lad}
+
+        had_invalid = False
+        dead_groups = set()
+        if validate and ladder:
+            # Verify one highest-height sample per host+prefix group so auth-walled download links or
+            # 403 canonical URLs do not masquerade as playable rungs.
+            groups: Dict[Tuple[str, str, str], Tuple[int, str]] = {}
+            for lh, lu in sorted(ladder.items(), reverse=True):
+                gk = _url_group_key(lu)
+                if gk not in groups:
+                    groups[gk] = (lh, lu)
+            valid_groups = set()
+            for gk, (_lh, sample_u) in list(groups.items())[:3]:
+                if _check_media_url(sample_u, hmap):
+                    valid_groups.add(gk)
+                else:
+                    dead_groups.add(gk)
+                    had_invalid = True
+            ladder = {lh: lu for lh, lu in ladder.items() if _url_group_key(lu) in valid_groups}
+            if dead_groups:
+                urls = [u for u in urls if _url_group_key(u) not in dead_groups]
+                log(f"qualities: discarded {len(dead_groups)} unplayable ladder group(s)", logging.INFO)
 
         if ladder:
             # the page's own player lists one stream per height
-            src = Source(renditions=[Rendition(url=u, height=h, id=f"{h}p") for h, u in ladder.items()])
+            src = Source(renditions=[Rendition(url=u, height=h, id=f"{h}p") for h, u in sorted(ladder.items(), reverse=True)])
             n_found = len(src.renditions)
         else:
+            if validate and urls:
+                # Filter out non-manifest file URLs that return HTML or 4xx before falling into probe()'s filename guesser
+                kept_urls = []
+                checked_groups: Dict[Tuple[str, str, str], bool] = {}
+                for u in urls:
+                    pl = urllib.parse.urlsplit(u).path.lower()
+                    if pl.endswith((".m3u8", ".m3u", ".mpd")):
+                        kept_urls.append(u)
+                        continue
+                    gk = _url_group_key(u)
+                    if gk not in checked_groups:
+                        if len(checked_groups) < 3:
+                            ok = _check_media_url(u, hmap)
+                            checked_groups[gk] = ok
+                            if not ok:
+                                had_invalid = True
+                        else:
+                            checked_groups[gk] = True
+                    if checked_groups[gk]:
+                        kept_urls.append(u)
+                urls = kept_urls
+
             # The same probe the cast uses (one fetcher, master discovery, DASH heights); media playlists
             # aren't fetched, since only the ladder matters here and a signed one may be single-use.
-            src = probe(urls, hmap, probe_media=False)
+            src = probe(urls, hmap, probe_media=False) if urls else Source()
             has_heights = any(r.height for r in src.renditions)
             n_found = len(src.renditions) if src.is_master or src.protocol == "dash" or (src.protocol == "file" and has_heights) else 0
-            if not n_found:
+            if not n_found and urls:
                 inferred = []
                 seen_h = set()
                 for u in urls:
@@ -235,9 +422,33 @@ def resolve_qualities(
                     inferred.sort(key=lambda r: r.height, reverse=True)
                     src = Source(protocol="file", renditions=inferred)
                     n_found = len(inferred)
-                else:
-                    src = Source()
+
+            if validate and (had_invalid or not n_found):
+                resolve_page = page_url if page_url.startswith(("http://", "https://")) else (
+                    qurl if qurl.startswith(("http://", "https://")) and not re.search(r"\.(?:mp4|m3u8|webm|mpd)(?:\?|$)", qurl, re.I) else ""
+                )
+                if resolve_page and (had_invalid or has_video or urls or ladder_download):
+                    yt_rends = _ytdlp_formats(resolve_page, hmap)
+                    if yt_rends:
+                        # Prefer direct progressive MP4 formats when available (seekable + exact duration)
+                        has_prog = any(r.container == "mp4" and ".m3u8" not in (r.url or "").lower() for r in yt_rends)
+                        if not n_found or (has_prog and src.protocol == "hls"):
+                            src = Source(protocol="file", renditions=yt_rends)
+                            n_found = len(yt_rends)
+                            log(f"qualities: yt-dlp resolved {n_found} rendition(s) for {resolve_page[:60]}", logging.INFO)
+
         rungs = ladder_for(src, caps)
+        url_by_q: Dict[str, str] = {}
+        resolved_ladder: Dict[str, str] = {}
+        for r in src.renditions:
+            if r.height and r.url and r.url.startswith(("http://", "https://")):
+                url_by_q.setdefault(r.quality, r.url)
+                resolved_ladder.setdefault(str(r.height), r.url)
+        for e in rungs:
+            ru = url_by_q.get(e["quality"])
+            if ru:
+                e["url"] = ru
+
         quals = [e["quality"] for e in rungs]
         quals.sort(key=_quality_rank, reverse=True)
         log(
@@ -247,7 +458,7 @@ def resolve_qualities(
         )
         if caps is not None and rungs:
             log("qualities: " + ", ".join(e["quality"] + ("" if e["playable"] else f" (no: {e['why']})") for e in rungs))
-        return {"ok": True, "qualities": quals, "matrix": [], "renditions": rungs}
+        return {"ok": True, "qualities": quals, "matrix": [], "renditions": rungs, "ladder": resolved_ladder}
 
     m = stream_meta(qurl) if qurl else {"qualities": []}
     matrix = m.get("matrix", [])
@@ -273,10 +484,12 @@ def resolve_recording(
     urls = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))][:6]
 
     clean_quality = _safe_quality(quality)
+    from ..sites import SiteRegistry
+    site_plugin = SiteRegistry.resolve(page)
 
     if not urls:
-        rec = _kick_recording(page, clean_quality) if "kick.com" in page else ""
-        return {"ok": True, "rec": rec, "live": _kick_live(page)}
+        lookup = site_plugin.resolve_live_or_recording(page, clean_quality)
+        return {"ok": True, "rec": lookup.get("rec") or "", "live": lookup.get("live")}
 
     try:
         hmap = json.loads(raw_h or "{}")
@@ -288,18 +501,20 @@ def resolve_recording(
     key = clean_quality + "\n" + "\n".join(sorted(urls))
     hit = rec_cache.get(key)
     if hit and time.time() - hit[1] < 300:
-        return {"ok": True, "rec": hit[0], "live": _kick_live(page)}
+        lookup = site_plugin.resolve_live_or_recording(page, clean_quality)
+        return {"ok": True, "rec": hit[0], "live": lookup.get("live")}
 
     rec = _recording_among(urls, lambda u: _fetch_playlist(u, hmap), clean_quality)
-    if not rec and "kick.com" in page:
-        rec = _kick_recording(page, clean_quality)
+    if not rec:
+        rec = site_plugin.resolve_live_or_recording(page, clean_quality).get("rec") or ""
 
     rec_cache[key] = (rec, time.time())
     while len(rec_cache) > 24:
         rec_cache.pop(next(iter(rec_cache)))
 
     log(f"recording: {'resolved' if rec else 'none'} among {len(urls)} sniffed playlist(s)")
-    return {"ok": True, "rec": rec, "live": _kick_live(page)}
+    lookup = site_plugin.resolve_live_or_recording(page, clean_quality)
+    return {"ok": True, "rec": rec, "live": lookup.get("live")}
 
 
 def describe_stream(media: str, hmap: Optional[Dict[str, str]] = None) -> Dict[str, Any]:

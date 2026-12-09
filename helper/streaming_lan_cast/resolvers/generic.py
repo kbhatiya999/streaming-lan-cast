@@ -1,6 +1,7 @@
 """Generic Resolver for sniffed media streams and direct URLs."""
 
 import json
+import logging
 from typing import Dict, List, Optional
 
 from ..core.session import DeviceCaps
@@ -45,22 +46,45 @@ class GenericResolver(BaseResolver):
             ytdlp = _ytdlp_cmd()
             if ytdlp:
                 import subprocess
+                ua = ""
+                for k, v in (hmap or {}).items():
+                    if k.lower() == "user-agent" and v:
+                        ua = str(v)
+                        break
+                cmd = ytdlp + ["-f", "b[ext=mp4]/b", "-g", "--no-warnings", "--no-playlist"]
+                if ua:
+                    cmd += ["--user-agent", ua]
+                cmd.append(url)
                 try:
                     res = subprocess.run(
-                        ytdlp + ["-g", "--no-warnings", url],
+                        cmd,
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
                         timeout=15,
                     )
                     if res.returncode == 0 and res.stdout.strip():
                         y_urls = [u.strip() for u in res.stdout.strip().splitlines() if u.strip().startswith("http")]
-                        if y_urls:
-                            y_src = probe([y_urls[0]], hmap, guess=False)
+                        for yu in y_urls:
+                            y_src = probe([yu], hmap, guess=False)
                             if y_src.castable:
                                 y_src.resolver = "generic-ytdlp"
+                                log(f"resolver: yt-dlp resolved {url[:60]} -> {yu[:80]}", logging.INFO)
                                 return [y_src]
+                        log(
+                            f"resolver: yt-dlp returned {len(y_urls)} non-castable url(s) for {url[:60]}",
+                            logging.INFO,
+                        )
+                    else:
+                        err = (res.stderr or res.stdout or "").strip().replace("\n", " ")[:200]
+                        log(
+                            f"resolver: yt-dlp exit={res.returncode} for {url[:60]}: {err}",
+                            logging.INFO,
+                        )
                 except Exception as e:
-                    log(f"resolver: yt-dlp fallback failed for {url[:60]}: {e}", logging.DEBUG)
+                    log(f"resolver: yt-dlp fallback failed for {url[:60]}: {e}", logging.INFO)
+            else:
+                log("resolver: yt-dlp binary not found", logging.INFO)
             return []
         src.resolver = "generic"
 

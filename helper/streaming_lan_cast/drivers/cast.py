@@ -69,29 +69,14 @@ def _cast_card(page_url, title, thumb=""):
         host = urllib.parse.urlsplit(page_url or "").netloc.lower()
     except ValueError:
         host = ""
-    m = re.match(r"https?://(?:www\.)?kick\.com/([A-Za-z0-9_.-]+)/?$", page_url or "")
-    if m:
-        try:
-            st, body = _cf_get(f"https://kick.com/api/v2/channels/{m.group(1)}")
-            j = json.loads(body) if st == 200 else {}
-            ls, user = j.get("livestream") or {}, j.get("user") or {}
-            title = ls.get("session_title") or title
-            cat = ((ls.get("categories") or [{}])[0] or {}).get("name") or ""
-            sub = " · ".join(x for x in (user.get("username") or m.group(1), cat) if x)
-            img = user.get("profile_pic") or img
-        except Exception:
-            pass
-    elif "youtube.com" in host or "youtu.be" in host:
-        vid = re.search(r"(?:v=|youtu\.be/|/live/|/shorts/)([A-Za-z0-9_-]{11})", page_url or "")
-        if vid:
-            img = f"https://i.ytimg.com/vi/{vid.group(1)}/hqdefault.jpg"
-        try:
-            meta = stream_meta(page_url)
-            title, sub = meta.get("title") or title, meta.get("author") or ""
-        except Exception:
-            pass
-    else:
-        sub = host.replace("www.", "")
+    from ..sites import SiteRegistry
+    site_plugin = SiteRegistry.resolve(page_url or "")
+    smeta = site_plugin.extract_metadata(page_url or "")
+    if smeta.get("title"):
+        title = smeta["title"]
+    sub = smeta.get("sub") or host.replace("www.", "")
+    if smeta.get("img"):
+        img = smeta["img"]
     card = {"metadataType": 0, "title": (title or "")[:120]}
     if sub:
         card["subtitle"] = sub[:120]

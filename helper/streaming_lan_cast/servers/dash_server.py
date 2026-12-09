@@ -16,20 +16,9 @@ from .fetch import FetchClient, FetchError
 
 
 def _youtube_format_urls(page_url, format_ids):
-    """Fetch newly issued source URLs for YouTube format IDs."""
-    cmd = _ytdlp_cmd()
-    if not cmd:
-        return {}
-    try:
-        out = subprocess.run(cmd + ["-J", "--no-warnings", "--no-playlist", "--", page_url],
-                             capture_output=True, text=True, timeout=45, creationflags=NO_WINDOW)
-        fmts = json.loads(out.stdout or "").get("formats") or []
-    except Exception as e:
-        log(f"cast: yt-dlp re-resolve failed: {type(e).__name__}: {str(e)[:80]}")
-        return {}
-    want = {str(i) for i in format_ids}
-    return {str(f["format_id"]): f["url"] for f in fmts
-            if str(f.get("format_id")) in want and f.get("url") and f.get("protocol") == "https"}
+    """Fetch newly issued source URLs for YouTube format IDs via SiteRegistry."""
+    from ..sites import SiteRegistry
+    return SiteRegistry.resolve(page_url).refresh_stream_urls(page_url, list(format_ids))
 
 
 def _dash_url_refresher(page_url, format_ids, upstreams, min_gap=10.0):

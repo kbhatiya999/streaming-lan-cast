@@ -90,6 +90,36 @@
   "queueCleared": {
     "message": "Queue cleared"
   },
+  "playInExtension": {
+    "message": "Play in Extension"
+  },
+  "savedPlaylistsTitle": {
+    "message": "Saved Playlists"
+  },
+  "playlistSaveBtn": {
+    "message": "Save"
+  },
+  "playlistNewBtn": {
+    "message": "New"
+  },
+  "playlistLoadBtn": {
+    "message": "Load"
+  },
+  "playlistRenameBtn": {
+    "message": "Rename"
+  },
+  "playlistDeleteBtn": {
+    "message": "Delete"
+  },
+  "playlistImportBtn": {
+    "message": "Import"
+  },
+  "playlistExportJson": {
+    "message": "JSON"
+  },
+  "playlistExportM3u": {
+    "message": "M3U8"
+  },
   "rewindStart": {
     "message": "Start"
   },

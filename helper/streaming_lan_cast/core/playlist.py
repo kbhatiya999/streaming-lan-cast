@@ -140,6 +140,8 @@ class AppendedPlaylist:
         target_duration = 6
         for item in items_snapshot:
             for s in item.segments:
+                if getattr(s, "url", "").startswith("vseg://"):
+                    target_duration = max(target_duration, 16)
                 try:
                     sd = float(s.duration)
                     if sd > target_duration:

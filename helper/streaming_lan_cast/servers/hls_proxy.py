@@ -24,6 +24,7 @@ from xml.sax.saxutils import escape, unescape
 from ..config import PLAYLIST_FILE, PROXY_ERR_FILE, _PROXY_STATS, _REPLAY, _SEG_SERVED
 from ..utils import _pid_is_proxy, _redact_url, _safe_unlink, log
 from ..utils.network import _await_drain, _link_sample
+from .mp4_hls_slicer import Mp4HlsSlicer, slice_grid
 from .segment_cache import SegmentCache
 from .manifest import (
     ManifestAST,
@@ -284,76 +285,14 @@ _KICK_LIVE = {}
 
 def _kick_live(page_url):
     """True when the Kick channel a page shows is live as of its last recording lookup."""
-    m = re.match(r"https?://(?:www\.)?kick\.com/([A-Za-z0-9_.-]+)", page_url or "")
-    return bool(m and _KICK_LIVE.get(m.group(1)))
-
-
-def _window_master(rec):
-    """A master playlist with one variant, the window's media playlist, carrying the codecs. Told the
-    codecs up front, the player loads straight from the listing. Left to find them out, it reads a
-    whole segment from the middle of the listing first, and on a window hours deep that is one of the
-    recording's long segments: the read takes seconds, the player anchors its live edge to a listing
-    that old, and a read that runs long has the load given up as unsupported."""
-    inf = _REC_INF.get(rec, "")
-    attrs = []
-    for key in ("BANDWIDTH", "RESOLUTION", "FRAME-RATE"):
-        m = re.search(key + r"=([^,\s]+)", inf)
-        if m:
-            attrs.append(f"{key}={m.group(1)}")
-    m = re.search(r'CODECS="([^"]+)"', inf)
-    attrs.append(f'CODECS="{m.group(1) if m else "avc1.4D402A,mp4a.40.2"}"')
-    if not any(a.startswith("BANDWIDTH=") for a in attrs):
-        attrs.insert(0, "BANDWIDTH=7000000")
-    attrs.append("CLOSED-CAPTIONS=NONE")
-    return "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:" + ",".join(attrs) + "\n/win.m3u8\n"
-
-
+    from ..sites import SiteRegistry
+    return SiteRegistry.get("kick").resolve_live_or_recording(page_url).get("live")
 
 
 def _kick_recording(page_url, quality=""):
-    """The media playlist of the recording Kick keeps of a channel's running broadcast, or ''. The
-    channel's current livestream names a video, and that video's source is the master playlist of
-    a recording that grows for as long as the broadcast runs. The rendition is picked as the cast
-    asked (a height, else the highest). Answers are kept for a minute per channel."""
-    m = re.match(r"https?://(?:www\.)?kick\.com/([A-Za-z0-9_.-]+)", page_url or "")
-    if not m:
-        return ""
-    slug = m.group(1)
-    hit = _KICK_REC.get(slug)
-    if hit and time.time() - hit[1] < 60:
-        return hit[0]
-    rec = ""
-    try:
-        st, body = _cf_get(f"https://kick.com/api/v2/channels/{slug}")
-        live_id = (json.loads(body).get("livestream") or {}).get("id") if st == 200 else None
-        if st == 200:
-            _KICK_LIVE[slug] = bool(live_id)
-        uuid = ""
-        if live_id:
-            st, body = _cf_get(f"https://kick.com/api/v1/channels/{slug}")
-            for ls in (json.loads(body).get("previous_livestreams") or []) if st == 200 else []:
-                if ls.get("id") == live_id:
-                    uuid = (ls.get("video") or {}).get("uuid") or ""
-                    break
-        if uuid:
-            st, body = _cf_get(f"https://kick.com/api/v1/video/{uuid}")
-            master = json.loads(body).get("source") if st == 200 else ""
-            if master:
-                st, text = _cf_get(master)
-                variants = _parse_master_variants(master, text) if st == 200 else []
-                if variants:
-                    want = re.match(r"(\d+)", quality or "")
-                    pick = next((v for v in variants if want and int(v.get("height") or 0) == int(want.group(1))), None)
-                    pick = pick or variants[0]
-                    rec = pick["url"]
-                    _REC_INF[rec] = pick.get("inf", "")
-                    log(f"recording: kick keeps one of this broadcast ({pick['quality']} of {len(variants)} offered)")
-        if not rec:
-            log("recording: kick keeps none of this broadcast" + ("" if live_id else " (not live)"))
-    except Exception as e:
-        log(f"recording: kick lookup failed: {type(e).__name__}: {str(e)[:60]}")
-    _KICK_REC[slug] = (rec, time.time())
-    return rec
+    """The media playlist of the recording Kick keeps of a channel's running broadcast, or ''."""
+    from ..sites import SiteRegistry
+    return SiteRegistry.get("kick").resolve_live_or_recording(page_url, quality).get("rec") or ""
 
 
 def _window_playlist(text, base):
@@ -687,6 +626,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
 
     _pacer = pacer or NullPacer()
     client = FetchClient(pacer=_pacer, default_headers=HDRS)
+    _mp4_slicer = Mp4HlsSlicer()
 
     _playlist = AppendedPlaylist()
     _loaded_from_queue = False
@@ -756,25 +696,35 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                 except Exception as e:
                     log(f"proxy: queue manifest parse failed: {e}", logging.DEBUG)
             else:
-                # Direct media file (e.g. mp4): remux into fast TS HLS segments via ffmpeg
-                try:
-                    from ..strategies.file_remux import _start_file_remux
-                    tmp_dir = tempfile.mkdtemp(prefix="slc-item-remux-")
-                    proc = _start_file_remux(it_url, it_hdrs, tmp_dir)
-                    if proc:
-                        remux_proc = proc
-                        remux_tmpdir = tmp_dir
-                        m3u8_path = os.path.join(tmp_dir, "index.m3u8")
-                        remux_m3u8 = m3u8_path
-                        for _ in range(50):
-                            if os.path.exists(m3u8_path) and os.path.getsize(m3u8_path) > 0:
-                                break
-                            time.sleep(0.1)
-                        if os.path.exists(m3u8_path):
-                            m_text = open(m3u8_path, "r", encoding="utf-8", errors="replace").read()
-                            it_init, it_segs = parse_hls_manifest_segments(m_text, f"file://{tmp_dir}/")
-                except Exception as e:
-                    log(f"proxy: queue file remux failed: {e}", logging.DEBUG)
+                # Direct media file (e.g. mp4): expose virtual seekable TS segments via Mp4HlsSlicer
+                if it_dur <= 0:
+                    it_dur = _mp4_slicer.probe_duration(it_url, headers=it_hdrs)
+                if it_dur > 0:
+                    for k, _, _, s_dur in slice_grid(it_dur):
+                        it_segs.append(PlaylistSegment(
+                            url=f"vseg://{idx}/{k}",
+                            duration=s_dur,
+                        ))
+                else:
+                    # Fallback for unknown-duration streams: remux from 0 via ffmpeg
+                    try:
+                        from ..strategies.file_remux import _start_file_remux
+                        tmp_dir = tempfile.mkdtemp(prefix="slc-item-remux-")
+                        proc = _start_file_remux(it_url, it_hdrs, tmp_dir)
+                        if proc:
+                            remux_proc = proc
+                            remux_tmpdir = tmp_dir
+                            m3u8_path = os.path.join(tmp_dir, "index.m3u8")
+                            remux_m3u8 = m3u8_path
+                            for _ in range(50):
+                                if os.path.exists(m3u8_path) and os.path.getsize(m3u8_path) > 0:
+                                    break
+                                time.sleep(0.1)
+                            if os.path.exists(m3u8_path):
+                                m_text = open(m3u8_path, "r", encoding="utf-8", errors="replace").read()
+                                it_init, it_segs = parse_hls_manifest_segments(m_text, f"file://{tmp_dir}/")
+                    except Exception as e:
+                        log(f"proxy: queue file remux failed: {e}", logging.DEBUG)
         if it_segs and it_dur <= 0:
             calc_dur = sum(s.duration for s in it_segs)
             if calc_dur > 0:
@@ -828,25 +778,39 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                 _loaded_from_queue = True
                 log(f"proxy: item 0 ready immediately ({len(item0.segments)} segs, {item0.duration:.1f}s); queue has {len(q_items)} total videos")
 
-                # Asynchronously resolve, remux, and append remaining items in background thread
+                def _is_fast_virtual_mp4(item_dict):
+                    mu = str(item_dict.get("media") or item_dict.get("url") or "").split("?", 1)[0].lower()
+                    du = float(item_dict.get("duration") or 0.0)
+                    return bool(du > 0 and mu and not item_dict.get("segments")
+                                and ".m3u8" not in mu and "playlist" not in mu and "manifest" not in mu
+                                and any(mu.endswith(ext) for ext in (".mp4", ".mov", ".m4v", ".webm", ".mkv")))
+
                 remaining_items = list(q_items[1:])
-                _preload_status["finished"] = False
-
-                def _bg_queue_loader():
-                    from ..core.session_record import write_session
+                if remaining_items and all(_is_fast_virtual_mp4(it) for it in remaining_items):
                     for r_idx, it in enumerate(remaining_items, start=1):
-                        try:
-                            bg_item = _process_queue_item(r_idx, it, client)
-                            _playlist.append(bg_item)
-                            write_session(playlist_count=_playlist.count)
-                            log(f"proxy: [queue bg] loaded #{r_idx} '{bg_item.title}' ({bg_item.duration:.1f}s) -> total {_playlist.total_duration:.1f}s ({_playlist.count} videos)")
-                        except Exception as e:
-                            log(f"proxy: [queue bg] error loading item #{r_idx}: {e}", logging.WARNING)
+                        bg_item = _process_queue_item(r_idx, it, client)
+                        _playlist.append(bg_item)
                     _preload_status["finished"] = True
-                    write_session(playlist_count=_playlist.count)
-                    log(f"proxy: [queue bg] completed preloading all {_playlist.count} queue items")
+                    log(f"proxy: prepared all {_playlist.count} virtual MP4 queue items immediately ({_playlist.total_duration:.1f}s)")
+                else:
+                    # Asynchronously resolve, remux, and append remaining items in background thread
+                    _preload_status["finished"] = False
 
-                threading.Thread(target=_bg_queue_loader, name="QueuePreloader", daemon=True).start()
+                    def _bg_queue_loader():
+                        from ..core.session_record import write_session
+                        for r_idx, it in enumerate(remaining_items, start=1):
+                            try:
+                                bg_item = _process_queue_item(r_idx, it, client)
+                                _playlist.append(bg_item)
+                                write_session(playlist_count=_playlist.count)
+                                log(f"proxy: [queue bg] loaded #{r_idx} '{bg_item.title}' ({bg_item.duration:.1f}s) -> total {_playlist.total_duration:.1f}s ({_playlist.count} videos)")
+                            except Exception as e:
+                                log(f"proxy: [queue bg] error loading item #{r_idx}: {e}", logging.WARNING)
+                        _preload_status["finished"] = True
+                        write_session(playlist_count=_playlist.count)
+                        log(f"proxy: [queue bg] completed preloading all {_playlist.count} queue items")
+
+                    threading.Thread(target=_bg_queue_loader, name="QueuePreloader", daemon=True).start()
         except Exception as e:
             log(f"proxy: failed loading PLAYLIST_FILE: {e}", logging.WARNING)
 
@@ -1406,6 +1370,24 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                     target_seg = target_item.segments[seg_idx]
                     _seg_t0 = time.monotonic()
                     _SEG_SERVED["at"] = _seg_t0
+                    if target_seg.url.startswith("vseg://"):
+                        req_range = self.headers.get("Range")
+                        media_u = target_item.media_url or target_item.url
+                        st, hlist, body_bytes = _mp4_slicer.get_segment(
+                            item_key=f"proxy:{item_idx}:{media_u.split('?', 1)[0]}",
+                            url=media_u,
+                            seg_idx=seg_idx,
+                            duration=float(target_item.duration or 0.0),
+                            headers=target_item.headers,
+                            range_header=req_range,
+                            timeline_offset=float(target_item.start_time or 0.0),
+                        )
+                        self.send_response(st)
+                        self._cors(hlist)
+                        self.end_headers()
+                        if body_bytes:
+                            self.wfile.write(body_bytes)
+                        return
                     if target_seg.url.startswith("file://"):
                         local_fp = target_seg.url[7:]
                         for _ in range(50):
@@ -1987,6 +1969,7 @@ def make_hls_proxy(source_url, hdr_map, tv="", media_kind="hls", quality="", fal
                 except Exception:
                     pass
     HlsProxy._playlist = _playlist
+    HlsProxy._mp4_slicer = _mp4_slicer
     HlsProxy.playlist_items = q_items if _loaded_from_queue else []
     return HlsProxy
 

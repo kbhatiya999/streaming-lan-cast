@@ -22,8 +22,12 @@ def _streamlink_flags(args):
     return sl, extra
 
 
-def _is_youtube(url):
-    return any(h in (url or "") for h in ("youtube.com", "youtu.be"))
+def _needs_clock_remux(src, url):
+    """Determines if a streamlink MPEG-TS live pipe needs FFmpeg PCR clock remuxing."""
+    if src and getattr(src, "needs_clock", False):
+        return True
+    from ..sites import SiteRegistry
+    return SiteRegistry.resolve(url or "").id == "youtube"
 
 
 class LivePipe(Strategy):
@@ -44,7 +48,7 @@ class LivePipe(Strategy):
         from ..core.engine import _proto_target
         args = ctx.args
         sl, extra = _streamlink_flags(args)
-        remux = _ffmpeg_bin() if _is_youtube(args.url) else None
+        remux = _ffmpeg_bin() if _needs_clock_remux(ctx.src, args.url) else None
         target = _proto_target(ctx.target)
         handler = make_handler(target, args.quality, sl, extra, tv=ctx.tv, remux=remux or "")
         httpd, port = bind_server_with_fallback(ctx.ip, args.port, handler)

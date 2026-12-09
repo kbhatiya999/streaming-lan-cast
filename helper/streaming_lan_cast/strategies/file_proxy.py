@@ -1,6 +1,7 @@
 """file-proxy: a progressive file served through us with byte ranges, so the renderer can seek and the
 site's headers are replayed."""
 
+import json
 import threading
 
 from ..core.session import MediaSession

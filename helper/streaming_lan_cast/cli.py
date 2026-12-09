@@ -332,6 +332,14 @@ def main():
         return
 
     if args.serve:
+        if os.name != "nt":
+            try:
+                fd_in = os.open(os.devnull, os.O_RDONLY)
+                os.dup2(fd_in, 0)
+                if fd_in > 2:
+                    os.close(fd_in)
+            except Exception:
+                pass
         serve_control(args.control_port)
     elif args.append:
         from .utils import load_or_create_token

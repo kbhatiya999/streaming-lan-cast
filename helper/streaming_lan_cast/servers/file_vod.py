@@ -137,7 +137,8 @@ def make_file_vod_handler(
                 if r is None:
                     continue
                 status = r.status_code
-                if status in (200, 206):
+                ct = (r.headers.get("Content-Type") or r.headers.get("content-type") or "").lower()
+                if status in (200, 206) and "text/html" not in ct:
                     cr = r.headers.get("Content-Range") or r.headers.get("content-range") or ""
                     m = re.match(r"bytes\s+\d+-\d+/(\d+)", cr)
                     if m:

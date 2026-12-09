@@ -103,7 +103,7 @@ def probe_stream(target, header_cfg="", headers=None):
             opts += ["--config", header_cfg]
         try:
             out = subprocess.run(_streamlink_cmd(*opts, "--", target),
-                                 capture_output=True, text=True, creationflags=NO_WINDOW, timeout=25)
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, creationflags=NO_WINDOW, timeout=25)
             data = json.loads(out.stdout or "{}")
         except Exception:
             return ProbeResult(True, "", "")          # couldn't probe -> don't block the cast
@@ -253,7 +253,7 @@ def _resolve_hls_url(page_url, quality, hdr_map, caps=None):
         opts += ["--config", cfg]
     try:
         out = subprocess.run(_streamlink_cmd(*opts, "--", page_url, spec),
-                             capture_output=True, text=True, timeout=25, creationflags=NO_WINDOW)
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25, creationflags=NO_WINDOW)
         url = ""
         for ln in (out.stdout or "").splitlines():   # --stream-url prints the resolved URL on stdout
             ln = ln.strip()

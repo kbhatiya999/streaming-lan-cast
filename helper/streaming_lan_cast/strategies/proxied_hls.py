@@ -84,4 +84,7 @@ class ProxiedHls(Strategy):
                             cleanups=ctx.cleanups,
                             watch_policy=caps.watch_policy or (WatchPolicy.RELAXED_SEEKABLE if vod else WatchPolicy.STRICT_LIVE))
         session.playlist_items = getattr(handler, "playlist_items", [])
+        slicer = getattr(handler, "_mp4_slicer", None)
+        if slicer is not None:
+            session.add_cleanup(slicer.close)
         return session

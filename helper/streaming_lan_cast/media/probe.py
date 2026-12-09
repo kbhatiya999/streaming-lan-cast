@@ -551,6 +551,9 @@ def classify_url(url, hdr_map):
     # static one (the default) is a seekable VOD.
     if "dash+xml" in ct or u.endswith(".mpd") or (head.lstrip()[:1] == b"<" and b"<MPD" in head):
         return ("dash", b'type="dynamic"' not in head, "mpd", False)
+    head_low = head.lstrip()[:15].lower()
+    if "text/html" in ct or head_low.startswith((b"<!doctype", b"<html")):
+        return ("page", False, "", False)
     if ct.startswith(("video/", "audio/")) or u.endswith((".mp4", ".webm", ".m4v", ".mov", ".mkv")):
         return ("file", True, "webm" if ("webm" in ct or u.endswith(".webm")) else "mp4", False)
     return ("page", False, "", False)

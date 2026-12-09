@@ -52,6 +52,7 @@ ATTEMPTS_FILE = os.path.join(TOKEN_DIR, "attempts.json")
 LAST_CAST_FILE = os.path.join(TOKEN_DIR, "last_cast.json")
 FAILED_CAST_FILE = os.path.join(TOKEN_DIR, "failed_cast.json")
 QUEUE_CACHE_FILE = os.path.join(TOKEN_DIR, "queue.json")
+SAVED_PLAYLISTS_FILE = os.path.join(TOKEN_DIR, "playlists.json")
 MEDIA_SERVER_PORT = 43905
 
 # Log directories and files (split by process to prevent multi-process lock contention)

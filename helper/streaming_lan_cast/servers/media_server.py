@@ -21,7 +21,12 @@ import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import DLNA_VOD_CF, PLAYLIST_FILE, QUEUE_CACHE_FILE
+from ..core.playlist import parse_hls_manifest_segments
 from ..servers.fetch import FetchClient, NullPacer
+from .combined_ts import CombinedByteStream
+from .hls_file import pick_variant
+from .mp4_hls_slicer import Mp4HlsSlicer, slice_grid
+from .segment_cache import SegmentCache
 from ..utils.network import extract_page_media_sources, lan_ip, normalize_media_url
 from ..utils import log
 
@@ -236,6 +241,11 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         # Quiet standard HTTP logging
         pass
 
+    def _log_req(self):
+        rng = self.headers.get("Range")
+        ua = (self.headers.get("User-Agent") or "")[:40]
+        log(f"media_server: {self.command} {self.path} range={rng} from={self.client_address[0]} ua={ua}", logging.INFO)
+
     def _cors_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
@@ -247,6 +257,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        self._log_req()
         clean_path = self.path.split("?", 1)[0]
         if clean_path in ("/desc.xml", "/description.xml"):
             self._serve_desc()
@@ -254,19 +265,44 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
             self._serve_xml(CDS_SCPD_XML)
         elif clean_path == "/cm.xml":
             self._serve_xml(CMS_SCPD_XML)
+        elif clean_path in ("/queue/combined.ts", "/media/combined.ts"):
+            self._serve_combined_ts(head_only=False)
+        elif clean_path.startswith("/playlist/") and clean_path.endswith("/combined.ts"):
+            self._serve_saved_playlist_combined_ts(clean_path, head_only=False)
         elif clean_path in ("/queue/combined.m3u8", "/media/combined.m3u8"):
             self._serve_combined_m3u8(head_only=False)
+        elif clean_path.startswith("/playlist/") and clean_path.endswith("/combined.m3u8"):
+            self._serve_saved_playlist_combined_m3u8(clean_path, head_only=False)
+        elif re.match(r"^/playlist/[^/]+/\d+/(?:seg/\d+\.ts|hseg/\d+\.ts|hkey)$", clean_path):
+            self._serve_saved_playlist_segment(clean_path, head_only=False)
+        elif re.match(r"^/media/\d+/(?:seg/\d+\.ts|hseg/\d+\.ts|hkey)$", clean_path):
+            self._serve_queue_segment(clean_path, head_only=False)
+        elif clean_path.startswith("/playlist/"):
+            self._serve_saved_playlist_media(clean_path, head_only=False)
         elif clean_path.startswith("/media/"):
             self._serve_media(clean_path, head_only=False)
         else:
             self.send_error(404, "Not Found")
 
     def do_HEAD(self):
+        self._log_req()
         clean_path = self.path.split("?", 1)[0]
         if clean_path in ("/desc.xml", "/description.xml"):
             self._serve_desc(head_only=True)
+        elif clean_path in ("/queue/combined.ts", "/media/combined.ts"):
+            self._serve_combined_ts(head_only=True)
+        elif clean_path.startswith("/playlist/") and clean_path.endswith("/combined.ts"):
+            self._serve_saved_playlist_combined_ts(clean_path, head_only=True)
         elif clean_path in ("/queue/combined.m3u8", "/media/combined.m3u8"):
             self._serve_combined_m3u8(head_only=True)
+        elif clean_path.startswith("/playlist/") and clean_path.endswith("/combined.m3u8"):
+            self._serve_saved_playlist_combined_m3u8(clean_path, head_only=True)
+        elif re.match(r"^/playlist/[^/]+/\d+/(?:seg/\d+\.ts|hseg/\d+\.ts|hkey)$", clean_path):
+            self._serve_saved_playlist_segment(clean_path, head_only=True)
+        elif re.match(r"^/media/\d+/(?:seg/\d+\.ts|hseg/\d+\.ts|hkey)$", clean_path):
+            self._serve_queue_segment(clean_path, head_only=True)
+        elif clean_path.startswith("/playlist/"):
+            self._serve_saved_playlist_media(clean_path, head_only=True)
         elif clean_path.startswith("/media/"):
             self._serve_media(clean_path, head_only=True)
         else:
@@ -294,26 +330,226 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
 
+    def _get_slicer(self) -> Mp4HlsSlicer:
+        slicer = getattr(self.server, "mp4_slicer", None)
+        if slicer is None:
+            slicer = Mp4HlsSlicer()
+            self.server.mp4_slicer = slicer
+        return slicer
+
+    def _get_hls_caches(self):
+        cache = getattr(self.server, "_hls_item_cache", None)
+        if cache is None:
+            cache = {}
+            self.server._hls_item_cache = cache
+        seg_cache = getattr(self.server, "_hls_seg_cache", None)
+        if seg_cache is None:
+            seg_cache = SegmentCache(max_segments=24)
+            self.server._hls_seg_cache = seg_cache
+        return cache, seg_cache
+
+    def _item_source_info(self, it: Dict[str, Any]) -> Tuple[str, str, Dict[str, str]]:
+        raw_media = normalize_media_url(it.get("media") or it.get("url") or "")
+        page_url = normalize_media_url(it.get("url") or "")
+        hdrs = dict(it.get("headers") or {})
+        hdrs.setdefault("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        if page_url and not any(k.lower() == "referer" for k in hdrs):
+            hdrs["Referer"] = page_url
+        return raw_media, page_url, hdrs
+
+    def _make_item_refresh_fn(self, it: Dict[str, Any]):
+        page_url = normalize_media_url(it.get("url") or "")
+        hdrs = dict(it.get("headers") or {})
+        if not page_url.startswith(("http://", "https://")):
+            return None
+
+        def _refresh(expired_url: str) -> Optional[Tuple[str, Dict[str, str]]]:
+            try:
+                cands, fresh_hdrs = extract_page_media_sources(page_url, current_headers=hdrs)
+                if not cands:
+                    return None
+                merged_hdrs = dict(hdrs)
+                if fresh_hdrs:
+                    merged_hdrs.update(fresh_hdrs)
+                from ..media.candidates import filter_preview_candidates, is_preview_candidate
+                cands = filter_preview_candidates(cands)
+                fresh = next((u for u in cands if not is_preview_candidate(u)), "")
+                if fresh and fresh != expired_url:
+                    it["media"] = fresh
+                    it["headers"] = merged_hdrs
+                    return fresh, merged_hdrs
+            except Exception as e:
+                log(f"media_server: URL refresh error: {e}", logging.DEBUG)
+            return None
+
+        return _refresh
+
+    def _resolve_hls_subsegments(self, it_url: str, hdrs: Dict[str, str]):
+        hls_cache, _ = self._get_hls_caches()
+        cached = hls_cache.get(it_url)
+        if cached is not None:
+            return cached
+        client = FetchClient(pacer=NullPacer(max_bytes=0), default_headers=hdrs)
+        try:
+            resp = client.fetch(it_url, headers=hdrs, timeout=10)
+            text = resp.read().decode("utf-8", "replace")
+            resp.close()
+            if "#EXT-X-STREAM-INF" in text and "#EXTINF" not in text:
+                var_url = pick_variant(text, it_url)
+                if var_url:
+                    r2 = client.fetch(var_url, headers=hdrs, timeout=10)
+                    text = r2.read().decode("utf-8", "replace")
+                    r2.close()
+                    it_url = var_url
+            init_url, segs = parse_hls_manifest_segments(text, it_url)
+            res = (init_url, segs)
+            if segs:
+                hls_cache[it_url] = res
+            return res
+        except Exception as e:
+            log(f"media_server: failed to resolve HLS sub-manifest {it_url[:60]}: {e}", logging.DEBUG)
+            return "", []
+
+    def _get_combined_ts(self) -> CombinedByteStream:
+        cts = getattr(self.server, "combined_ts", None)
+        if cts is None:
+            cts = CombinedByteStream(self._get_slicer())
+            self.server.combined_ts = cts
+        return cts
+
+    def _serve_combined_ts(self, head_only: bool = False):
+        items = get_queue_items()
+        if not items:
+            self.send_error(404, "Queue is empty")
+            return
+        self._get_combined_ts().handle_http(
+            self,
+            items,
+            self._item_source_info,
+            refresh_factory=self._make_item_refresh_fn,
+            head_only=head_only,
+        )
+
+    def _serve_saved_playlist_combined_ts(self, clean_path: str, head_only: bool = False):
+        m = re.match(r"^/playlist/([^/]+)/combined\.ts$", clean_path)
+        if not m:
+            self.send_error(404, "Invalid playlist path")
+            return
+        pid = urllib.parse.unquote(m.group(1))
+        from ..core.playlists import get_playlist
+        pl = get_playlist(pid)
+        items = (pl or {}).get("items") or []
+        if not pl or not items:
+            self.send_error(404, "Playlist not found or empty")
+            return
+        self._get_combined_ts().handle_http(
+            self,
+            items,
+            self._item_source_info,
+            refresh_factory=self._make_item_refresh_fn,
+            head_only=head_only,
+        )
+
     def _serve_combined_m3u8(self, head_only: bool = False):
         items = get_queue_items()
-        lines = [
+        self._write_combined_m3u8(
+            items,
+            media_prefix_for_idx=lambda idx: f"/media/{idx}",
+            file_url_for_idx=lambda idx: f"/media/{idx}/stream.mp4",
+            head_only=head_only,
+        )
+
+    def _serve_saved_playlist_combined_m3u8(self, clean_path: str, head_only: bool = False):
+        m = re.match(r"^/playlist/([^/]+)/combined\.m3u8$", clean_path)
+        if not m:
+            self.send_error(404, "Invalid playlist path")
+            return
+        pid = urllib.parse.unquote(m.group(1))
+        from ..core.playlists import get_playlist
+        pl = get_playlist(pid)
+        if not pl:
+            self.send_error(404, "Playlist not found")
+            return
+        q_pid = urllib.parse.quote(pid, safe="")
+        self._write_combined_m3u8(
+            pl.get("items") or [],
+            media_prefix_for_idx=lambda idx: f"/playlist/{q_pid}/{idx}",
+            file_url_for_idx=lambda idx: f"/playlist/{q_pid}/{idx}/stream.mp4",
+            head_only=head_only,
+        )
+
+    def _write_combined_m3u8(self, items: List[Dict[str, Any]], media_prefix_for_idx, file_url_for_idx, head_only: bool = False):
+        host_ip = self.server.host_ip
+        port = self.server.port
+        slicer = self._get_slicer()
+
+        body_lines: List[str] = []
+        target_dur = 6
+        last_enc = "NONE"
+        total_segs = 0
+        total_dur = 0.0
+
+        for idx, it in enumerate(items):
+            if idx > 0:
+                body_lines.append("#EXT-X-DISCONTINUITY")
+            dur = float(it.get("duration") or 0.0)
+            media_url, _, hdrs = self._item_source_info(it)
+            clean_title = (it.get("title") or f"Video {idx + 1}").replace("\n", " ").replace(",", " ")
+            prefix = media_prefix_for_idx(idx)
+            is_hls = bool(media_url and ".m3u8" in media_url.split("?", 1)[0].lower())
+
+            if is_hls:
+                init_url, hls_segs = self._resolve_hls_subsegments(media_url, hdrs)
+                if hls_segs and not init_url:
+                    enc_seg = next((s for s in hls_segs if s.method == "AES-128" and s.key_url), None)
+                    if enc_seg:
+                        body_lines.append(f'#EXT-X-KEY:METHOD=AES-128,URI="http://{host_ip}:{port}{prefix}/hkey"')
+                        last_enc = "AES-128"
+                    elif last_enc != "NONE":
+                        body_lines.append("#EXT-X-KEY:METHOD=NONE")
+                        last_enc = "NONE"
+                    for s_i, seg in enumerate(hls_segs):
+                        sd = max(0.1, float(seg.duration or 0.0))
+                        target_dur = max(target_dur, int(sd) + 1)
+                        total_dur += sd
+                        if s_i == 0:
+                            body_lines.append(f"#EXTINF:{sd:.3f},{clean_title}")
+                        else:
+                            body_lines.append(f"#EXTINF:{sd:.3f},")
+                        body_lines.append(f"http://{host_ip}:{port}{prefix}/hseg/{s_i}.ts")
+                        total_segs += 1
+                    continue
+
+            if last_enc != "NONE":
+                body_lines.append("#EXT-X-KEY:METHOD=NONE")
+                last_enc = "NONE"
+
+            if dur <= 0 and media_url:
+                dur = slicer.probe_duration(media_url, headers=hdrs, refresh_fn=self._make_item_refresh_fn(it))
+            if dur > 0:
+                slices = slice_grid(dur)
+                target_dur = max(target_dur, 16)
+                total_dur += dur
+                for k, _, _, s_dur in slices:
+                    if k == 0:
+                        body_lines.append(f"#EXTINF:{s_dur:.3f},{clean_title}")
+                    else:
+                        body_lines.append(f"#EXTINF:{s_dur:.3f},")
+                    body_lines.append(f"http://{host_ip}:{port}{prefix}/seg/{k}.ts")
+                    total_segs += 1
+            else:
+                body_lines.append(f"#EXTINF:{dur:.3f},{clean_title}")
+                body_lines.append(f"http://{host_ip}:{port}{file_url_for_idx(idx)}")
+                total_segs += 1
+
+        header_lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:3",
-            "#EXT-X-TARGETDURATION:6",
+            f"#EXT-X-TARGETDURATION:{target_dur}",
             "#EXT-X-MEDIA-SEQUENCE:0",
             "#EXT-X-PLAYLIST-TYPE:VOD",
         ]
-        host_ip = self.server.host_ip
-        port = self.server.port
-        for idx, it in enumerate(items):
-            if idx > 0:
-                lines.append("#EXT-X-DISCONTINUITY")
-            dur = float(it.get("duration") or 0.0)
-            clean_title = (it.get("title") or f"Video {idx+1}").replace("\n", " ").replace(",", " ")
-            lines.append(f"#EXTINF:{dur:.3f},{clean_title}")
-            lines.append(f"http://{host_ip}:{port}/media/{idx}/stream.mp4")
-        lines.append("#EXT-X-ENDLIST")
-        body = ("\n".join(lines) + "\n").encode("utf-8")
+        body = ("\n".join(header_lines + body_lines + ["#EXT-X-ENDLIST"]) + "\n").encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/vnd.apple.mpegurl")
         self.send_header("Content-Length", str(len(body)))
@@ -322,6 +558,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if not head_only:
             self.wfile.write(body)
+        log(f"media_server: served combined.m3u8 ({len(items)} items, {total_segs} segs, {total_dur:.1f}s) to {self.client_address[0]}", logging.INFO)
 
     def _serve_desc(self, head_only: bool = False):
         desc = DEVICE_DESC_TEMPLATE.format(
@@ -409,6 +646,9 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+        from ..core.playlists import get_playlist, list_playlists
+        saved_playlists = list_playlists()
+
         didl_items = []
         if browse_flag == "BrowseMetadata":
             if obj_id in ("0", "-1", "root"):
@@ -425,6 +665,41 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                     "<upnp:class>object.container.storageFolder</upnp:class>"
                     "</container>"
                 )
+            elif obj_id == "playlists":
+                didl_items.append(
+                    '<container id="playlists" parentID="0" restricted="1">'
+                    f"<dc:title>Saved Playlists ({len(saved_playlists)})</dc:title>"
+                    "<upnp:class>object.container.storageFolder</upnp:class>"
+                    "</container>"
+                )
+            elif obj_id.startswith("pl_"):
+                pl = get_playlist(obj_id[3:])
+                if pl:
+                    didl_items.append(
+                        f'<container id="{html.escape(obj_id)}" parentID="playlists" restricted="1">'
+                        f"<dc:title>{html.escape(pl['name'])} ({pl['item_count']})</dc:title>"
+                        "<upnp:class>object.container.storageFolder</upnp:class>"
+                        "</container>"
+                    )
+            elif obj_id.startswith("plitem_"):
+                parts = obj_id.split("_")
+                if len(parts) >= 3 and parts[-1].isdigit():
+                    idx = int(parts[-1])
+                    pid = "_".join(parts[1:-1])
+                    pl = get_playlist(pid)
+                    pl_items = (pl or {}).get("items") or []
+                    if 0 <= idx < len(pl_items):
+                        it = pl_items[idx]
+                        title = html.escape(it.get("title") or f"Video {idx + 1}")
+                        dur = _format_didl_duration(float(it.get("duration") or 0.0))
+                        ep_id = urllib.parse.quote(pid, safe="")
+                        didl_items.append(
+                            f'<item id="{html.escape(obj_id)}" parentID="pl_{html.escape(pid)}" restricted="1">'
+                            f"<dc:title>{idx + 1}. {title}</dc:title>"
+                            f"<upnp:class>object.item.videoItem</upnp:class>"
+                            f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/playlist/{ep_id}/{idx}/stream.mp4</res>'
+                            f"</item>"
+                        )
             elif obj_id == "item_combined":
                 tot_dur = sum(float(x.get("duration") or 0.0) for x in items)
                 tot_str = _format_didl_duration(tot_dur)
@@ -432,7 +707,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                     f'<item id="item_combined" parentID="queue" restricted="1">'
                     f"<dc:title>🔗 0. All Videos Combined (Append Mode)</dc:title>"
                     f"<upnp:class>object.item.videoItem</upnp:class>"
-                    f'<res protocolInfo="http-get:*:application/vnd.apple.mpegurl:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{tot_str}">http://{host_ip}:{port}/queue/combined.m3u8</res>'
+                    f'<res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{tot_str}">http://{host_ip}:{port}/queue/combined.ts</res>'
                     f"</item>"
                 )
             elif obj_id.startswith("item_") or (obj_id.isdigit() and obj_id != "0"):
@@ -460,6 +735,13 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                     "<upnp:class>object.container.storageFolder</upnp:class>"
                     "</container>"
                 )
+                if saved_playlists:
+                    didl_items.append(
+                        '<container id="playlists" parentID="0" restricted="1" searchable="0">'
+                        f"<dc:title>Saved Playlists ({len(saved_playlists)})</dc:title>"
+                        "<upnp:class>object.container.storageFolder</upnp:class>"
+                        "</container>"
+                    )
                 if queue_mode == "append" and len(items) > 1:
                     tot_dur = sum(float(x.get("duration") or 0.0) for x in items)
                     tot_str = _format_didl_duration(tot_dur)
@@ -467,7 +749,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                         f'<item id="item_combined" parentID="0" restricted="1">'
                         f"<dc:title>🔗 0. All Videos Combined (Append Mode)</dc:title>"
                         f"<upnp:class>object.item.videoItem</upnp:class>"
-                        f'<res protocolInfo="http-get:*:application/vnd.apple.mpegurl:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{tot_str}">http://{host_ip}:{port}/queue/combined.m3u8</res>'
+                        f'<res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{tot_str}">http://{host_ip}:{port}/queue/combined.ts</res>'
                         f"</item>"
                     )
                 for idx, it in enumerate(items):
@@ -480,6 +762,40 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                         f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/media/{idx}/stream.mp4</res>'
                         f"</item>"
                     )
+            elif obj_id == "playlists":
+                for pl in saved_playlists:
+                    didl_items.append(
+                        f'<container id="pl_{html.escape(pl["id"])}" parentID="playlists" restricted="1" searchable="0">'
+                        f"<dc:title>{html.escape(pl['name'])} ({pl['item_count']} videos)</dc:title>"
+                        "<upnp:class>object.container.storageFolder</upnp:class>"
+                        "</container>"
+                    )
+            elif obj_id.startswith("pl_"):
+                pid = obj_id[3:]
+                pl = get_playlist(pid)
+                if pl:
+                    pl_items = pl.get("items") or []
+                    ep_id = urllib.parse.quote(pid, safe="")
+                    if pl.get("mode") == "append" and len(pl_items) > 1:
+                        tot_dur = sum(float(x.get("duration") or 0.0) for x in pl_items)
+                        tot_str = _format_didl_duration(tot_dur)
+                        didl_items.append(
+                            f'<item id="plcombined_{html.escape(pid)}" parentID="{html.escape(obj_id)}" restricted="1">'
+                            f"<dc:title>🔗 0. All Videos Combined (Append Mode)</dc:title>"
+                            f"<upnp:class>object.item.videoItem</upnp:class>"
+                            f'<res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{tot_str}">http://{host_ip}:{port}/playlist/{ep_id}/combined.ts</res>'
+                            f"</item>"
+                        )
+                    for idx, it in enumerate(pl_items):
+                        title = html.escape(it.get("title") or f"Video {idx + 1}")
+                        dur = _format_didl_duration(float(it.get("duration") or 0.0))
+                        didl_items.append(
+                            f'<item id="plitem_{html.escape(pid)}_{idx}" parentID="{html.escape(obj_id)}" restricted="1">'
+                            f"<dc:title>{idx + 1}. {title}</dc:title>"
+                            f"<upnp:class>object.item.videoItem</upnp:class>"
+                            f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/playlist/{ep_id}/{idx}/stream.mp4</res>'
+                            f"</item>"
+                        )
             elif obj_id == "queue":
                 if queue_mode == "append" and len(items) > 1:
                     tot_dur = sum(float(x.get("duration") or 0.0) for x in items)
@@ -488,7 +804,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                         f'<item id="item_combined" parentID="queue" restricted="1">'
                         f"<dc:title>🔗 0. All Videos Combined (Append Mode)</dc:title>"
                         f"<upnp:class>object.item.videoItem</upnp:class>"
-                        f'<res protocolInfo="http-get:*:application/vnd.apple.mpegurl:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{tot_str}">http://{host_ip}:{port}/queue/combined.m3u8</res>'
+                        f'<res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{tot_str}">http://{host_ip}:{port}/queue/combined.ts</res>'
                         f"</item>"
                     )
                 for idx, it in enumerate(items):
@@ -532,6 +848,133 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         )
         self._serve_xml(envelope, is_soap=True)
 
+    def _serve_queue_segment(self, clean_path: str, head_only: bool = False):
+        m = re.match(r"^/media/(\d+)/(seg|hseg|hkey)(?:/(\d+)\.ts)?$", clean_path)
+        if not m:
+            self.send_error(404, "Invalid segment path")
+            return
+        idx = int(m.group(1))
+        kind = m.group(2)
+        seg_idx = int(m.group(3)) if m.group(3) is not None else 0
+        items = get_queue_items()
+        if idx < 0 or idx >= len(items):
+            self.send_error(404, "Queue item not found")
+            return
+        tl_offset = sum(max(0.0, float(items[i].get("duration") or 0.0)) for i in range(idx))
+        self._dispatch_item_segment(items[idx], f"q:{idx}", kind, seg_idx, head_only=head_only, timeline_offset=tl_offset)
+
+    def _serve_saved_playlist_segment(self, clean_path: str, head_only: bool = False):
+        m = re.match(r"^/playlist/([^/]+)/(\d+)/(seg|hseg|hkey)(?:/(\d+)\.ts)?$", clean_path)
+        if not m:
+            self.send_error(404, "Invalid playlist segment path")
+            return
+        pid = urllib.parse.unquote(m.group(1))
+        idx = int(m.group(2))
+        kind = m.group(3)
+        seg_idx = int(m.group(4)) if m.group(4) is not None else 0
+        from ..core.playlists import get_playlist
+        pl = get_playlist(pid)
+        items = (pl or {}).get("items") or []
+        if idx < 0 or idx >= len(items):
+            self.send_error(404, "Playlist item not found")
+            return
+        tl_offset = sum(max(0.0, float(items[i].get("duration") or 0.0)) for i in range(idx))
+        self._dispatch_item_segment(items[idx], f"pl:{pid}:{idx}", kind, seg_idx, head_only=head_only, timeline_offset=tl_offset)
+
+    def _dispatch_item_segment(self, it: Dict[str, Any], item_key: str, kind: str, seg_idx: int, head_only: bool = False, timeline_offset: float = 0.0):
+        media_url, _, hdrs = self._item_source_info(it)
+        if not media_url:
+            self.send_error(404, "Item media missing")
+            return
+        req_range = self.headers.get("Range")
+
+        if kind == "seg":
+            slicer = self._get_slicer()
+            dur = float(it.get("duration") or 0.0)
+            st, hdrs_list, data = slicer.get_segment(
+                item_key=f"{item_key}:{media_url.split('?', 1)[0]}",
+                url=media_url,
+                seg_idx=seg_idx,
+                duration=dur,
+                headers=hdrs,
+                refresh_fn=self._make_item_refresh_fn(it),
+                range_header=req_range,
+                timeline_offset=timeline_offset,
+            )
+            self.send_response(st)
+            for hk, hv in hdrs_list:
+                self.send_header(hk, hv)
+            self._cors_headers()
+            self.end_headers()
+            if not head_only and data:
+                self.wfile.write(data)
+            return
+
+        # HLS item sub-segment / key proxy
+        _, hls_segs = self._resolve_hls_subsegments(media_url, hdrs)
+        if not hls_segs:
+            self.send_error(404, "HLS manifest unavailable")
+            return
+        _, seg_cache = self._get_hls_caches()
+        client = FetchClient(pacer=NullPacer(max_bytes=0), default_headers=hdrs)
+        if kind == "hkey":
+            enc_seg = next((s for s in hls_segs if s.key_url), None)
+            if not enc_seg:
+                self.send_error(404, "Key missing")
+                return
+            resp = client.fetch(enc_seg.key_url, headers=hdrs, timeout=10)
+            key_bytes = resp.read()
+            resp.close()
+            self.send_response(resp.status_code)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(key_bytes)))
+            self._cors_headers()
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(key_bytes)
+            return
+
+        if seg_idx < 0 or seg_idx >= len(hls_segs):
+            self.send_error(404, "Segment index out of range")
+            return
+        target_seg = hls_segs[seg_idx]
+        try:
+            def _fetch_bytes(u: str) -> bytes:
+                r = client.fetch(u, headers=hdrs, timeout=15)
+                try:
+                    return r.read()
+                finally:
+                    r.close()
+
+            from .mp4_hls_slicer import format_range_response
+            seg_data = seg_cache.get_or_fetch(target_seg.url, _fetch_bytes)
+            st, hdrs_list, body_bytes = format_range_response(seg_data, req_range)
+            self.send_response(st)
+            for hk, hv in hdrs_list:
+                self.send_header(hk, hv)
+            self._cors_headers()
+            self.end_headers()
+            if not head_only and body_bytes:
+                self.wfile.write(body_bytes)
+        except Exception as e:
+            log(f"media_server: HLS subseg error {item_key}/{seg_idx}: {e}", logging.WARNING)
+            self.send_error(502, "Upstream HLS error")
+
+    def _serve_saved_playlist_media(self, path: str, head_only: bool = False):
+        m = re.match(r"^/playlist/([^/]+)/(\d+)/", path)
+        if not m:
+            self.send_error(404, "Invalid playlist media path")
+            return
+        pid = urllib.parse.unquote(m.group(1))
+        idx = int(m.group(2))
+        from ..core.playlists import get_playlist
+        pl = get_playlist(pid)
+        items = (pl or {}).get("items") or []
+        if idx < 0 or idx >= len(items):
+            self.send_error(404, "Playlist item not found")
+            return
+        self._serve_media_item(items, idx, head_only=head_only, persist_queue=False)
+
     def _serve_media(self, path: str, head_only: bool = False):
         """Stream a queued video over HTTP with DLNA streaming headers & Range support."""
         m = re.match(r"^/media/(\d+)/", path)
@@ -544,7 +987,9 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         if idx < 0 or idx >= len(items):
             self.send_error(404, "Queue item not found")
             return
+        self._serve_media_item(items, idx, head_only=head_only, persist_queue=True)
 
+    def _serve_media_item(self, items: List[Dict[str, Any]], idx: int, head_only: bool = False, persist_queue: bool = True):
         item = items[idx]
         media_url = normalize_media_url(item.get("media") or item.get("url") or "")
         if not media_url:
@@ -639,7 +1084,8 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                             item["medias"] = discovered
                             try:
                                 items[idx]["medias"] = discovered
-                                save_queue_items(items)
+                                if persist_queue:
+                                    save_queue_items(items)
                             except Exception:
                                 pass
                             break
@@ -659,7 +1105,8 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
             item["media"] = chosen_url
             try:
                 items[idx]["media"] = chosen_url
-                save_queue_items(items)
+                if persist_queue:
+                    save_queue_items(items)
             except Exception:
                 pass
 
@@ -729,6 +1176,18 @@ class DlnaMediaServer:
         self.ssdp_socks: List[socket.socket] = []
         self._stop_event = threading.Event()
         self._threads: List[threading.Thread] = []
+        self._serving = False
+        self.mp4_slicer = Mp4HlsSlicer()
+        self.combined_ts = CombinedByteStream(self.mp4_slicer)
+        self._hls_item_cache: Dict[str, Any] = {}
+        self._hls_seg_cache = SegmentCache(max_segments=24)
+
+    def _serve_http(self):
+        self._serving = True
+        try:
+            self.httpd.serve_forever()
+        finally:
+            self._serving = False
 
     def start(self):
         # 1. Bind HTTP Server
@@ -736,8 +1195,12 @@ class DlnaMediaServer:
         self.httpd = MediaHTTPServer(server_address, MediaServerHandler)
         self.httpd.host_ip = self.host_ip
         self.httpd.port = self.port
+        self.httpd.mp4_slicer = self.mp4_slicer
+        self.httpd.combined_ts = self.combined_ts
+        self.httpd._hls_item_cache = self._hls_item_cache
+        self.httpd._hls_seg_cache = self._hls_seg_cache
 
-        t_http = threading.Thread(target=self.httpd.serve_forever, daemon=True, name="DlnaMediaServerHTTP")
+        t_http = threading.Thread(target=self._serve_http, daemon=True, name="DlnaMediaServerHTTP")
         t_http.start()
         self._threads.append(t_http)
         log(f"media_server: DLNA MediaServer running at http://{self.host_ip}:{self.port}/desc.xml", logging.INFO)
@@ -750,9 +1213,18 @@ class DlnaMediaServer:
     def stop(self):
         self._stop_event.set()
         self._send_byebye()
+        try:
+            self.combined_ts.close()
+        except Exception:
+            pass
+        try:
+            self.mp4_slicer.close()
+        except Exception:
+            pass
         if self.httpd:
             try:
-                self.httpd.shutdown()
+                if self._serving:
+                    self.httpd.shutdown()
                 self.httpd.server_close()
             except Exception:
                 pass

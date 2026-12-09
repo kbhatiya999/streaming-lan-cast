@@ -3,7 +3,10 @@
 // Pages the helper resolves itself. Everything else goes through the sniffer, which is the general
 // path, so this list routes rather than restricts. Matched on the host: a page that carries another
 // address in its query string is not that host and must not be routed as if it were.
-const SUPPORTED = ["kick.com", "twitch.tv", "youtube.com", "youtu.be"];
+let SUPPORTED = ["kick.com", "twitch.tv", "youtube.com", "youtu.be"];
+function updateSupported(list) {
+  if (Array.isArray(list) && list.length) SUPPORTED = list;
+}
 function isSupported(u) {
   let h;
   try { h = new URL(u).hostname.toLowerCase(); } catch { return false; }
@@ -224,6 +227,7 @@ async function init() {
   lastStatus = status;
   lockInfo = status.lock || null;
   loadQueue();
+  loadSavedPlaylists();
   refreshShareStatus();
   if (status.casting) {
     showCasting(status.name || status.device || "", whatOf(status), status.url, status.quality, status.strategy, status.playlist);
@@ -654,12 +658,40 @@ async function refreshShare() {
   }
 }
 
+function heightToShortLabel(h) {
+  return h >= 3840 ? "8K" : h >= 3000 ? "6K" : h >= 2500 ? "5K" : h >= 2000 ? "4K" : h >= 1400 ? "2K" : `${h}p`;
+}
+
+function resolveQueueItemQuality(it) {
+  if (!it) return "";
+  const q = (it.quality || "").trim();
+  if (q && q.toLowerCase() !== "best" && q.toLowerCase() !== "auto") {
+    const h = qualityRank(q);
+    return h > 0 ? heightToShortLabel(h) : formatQualityTag(q);
+  }
+  if (it.res) {
+    const h = qualityRank(it.res);
+    return h > 0 ? heightToShortLabel(h) : it.res;
+  }
+  const lad = it.ladder || {};
+  const hs = Object.keys(lad).map(Number).filter(n => n > 0).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
+  if (hs.length) return heightToShortLabel(hs[0]);
+  const inferred = inferResBadge(0, 0, it.media || (it.medias && it.medias[0]) || "");
+  if (inferred) {
+    const h = qualityRank(inferred);
+    return h > 0 ? heightToShortLabel(h) : inferred;
+  }
+  return "";
+}
+
 function renderQueue() {
   const countEl = $("queueCount");
   const emptyEl = $("queueEmpty");
   const listEl = $("queueList");
   const clearBtn = $("clearQueueBtn");
   const castQueueBtn = $("castQueueBtn");
+  const playQueueBtn = $("playQueueBtn");
+  const playQueueLbl = $("playQueueBtnLabel");
   const vrHint = $("queueVrHint");
 
   if (!countEl) return;
@@ -670,6 +702,7 @@ function renderQueue() {
     if (listEl) { listEl.hidden = true; listEl.replaceChildren(); }
     if (clearBtn) clearBtn.hidden = true;
     if (castQueueBtn) castQueueBtn.hidden = true;
+    if (playQueueBtn) playQueueBtn.hidden = true;
     if (vrHint) vrHint.hidden = true;
     return;
   }
@@ -677,6 +710,14 @@ function renderQueue() {
   if (emptyEl) emptyEl.hidden = true;
   if (clearBtn) clearBtn.hidden = false;
   if (vrHint) vrHint.hidden = false;
+  if (playQueueBtn) {
+    playQueueBtn.hidden = false;
+    if (playQueueLbl) {
+      playQueueLbl.textContent = queueAppendMode && castQueue.length > 1
+        ? `Play Appended Video in Extension (${castQueue.length} parts)`
+        : "Play Queue in Extension";
+    }
+  }
   if (castQueueBtn) {
     castQueueBtn.hidden = false;
     const isAppend = queueAppendMode;
@@ -696,22 +737,90 @@ function renderQueue() {
       const infoEl = document.createElement("div");
       infoEl.className = "queue-item-info";
 
+      const qBadge = resolveQueueItemQuality(it);
+      const lad = it.ladder || {};
+      const ladHeights = Object.keys(lad).map(Number).filter(n => n > 0).sort((a, b) => b - a);
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "queue-item-title-row";
+
       const titleEl = document.createElement("div");
       titleEl.className = "queue-item-title";
       titleEl.textContent = `${idx + 1}. ${it.title || it.url}`;
+      titleRow.appendChild(titleEl);
+
+      if (qBadge) {
+        const qb = document.createElement("span");
+        qb.className = "badge-res";
+        qb.textContent = qBadge;
+        titleRow.appendChild(qb);
+      }
 
       const metaEl = document.createElement("div");
       metaEl.className = "queue-item-meta";
       const dur = Number(it.duration) || 0;
-      metaEl.textContent = dur > 0 ? clock(dur) : "VOD";
+      const isAuto = !it.quality || it.quality === "best" || it.quality === "auto";
+      const qualMeta = qBadge ? (isAuto ? `Auto (${qBadge})` : qBadge) : (isAuto ? "" : it.quality);
+      metaEl.textContent = [dur > 0 ? clock(dur) : "VOD", qualMeta].filter(Boolean).join(" · ");
 
-      infoEl.appendChild(titleEl);
+      infoEl.appendChild(titleRow);
       infoEl.appendChild(metaEl);
 
       const btnGroup = document.createElement("div");
       btnGroup.style.display = "flex";
-      btnGroup.style.gap = "4px";
+      btnGroup.style.gap = "3px";
       btnGroup.style.alignItems = "center";
+
+      if (ladHeights.length > 1) {
+        const qSel = document.createElement("select");
+        qSel.className = "queue-qsel";
+        qSel.setAttribute("aria-label", "Queued video quality");
+        const bestH = [...ladHeights].sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder))[0];
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "best";
+        autoOpt.textContent = `Auto (${heightToShortLabel(bestH)})`;
+        qSel.appendChild(autoOpt);
+        for (const h of ladHeights) {
+          const opt = document.createElement("option");
+          const lbl = heightToShortLabel(h);
+          opt.value = lbl;
+          opt.textContent = lbl;
+          qSel.appendChild(opt);
+        }
+        const curH = (it.quality && it.quality !== "best" && it.quality !== "auto") ? qualityRank(it.quality) : 0;
+        const curLbl = curH > 0 ? heightToShortLabel(curH) : "best";
+        qSel.value = [...qSel.options].some(o => o.value === curLbl) ? curLbl : "best";
+        qSel.addEventListener("change", async () => {
+          const picked = qSel.value || "best";
+          const pickedH = picked !== "best" ? qualityRank(picked) : bestH;
+          it.quality = picked;
+          if (pickedH && lad[pickedH]) {
+            it.media = normalizeMediaUrl(lad[pickedH]);
+            it.res = heightToShortLabel(pickedH);
+            const ordered = [it.media, ...ladHeights.map(h => normalizeMediaUrl(lad[h]))].filter(Boolean);
+            it.medias = [...new Set(ordered)];
+          }
+          await saveQueue();
+          renderQueue();
+        });
+        btnGroup.appendChild(qSel);
+      }
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "queue-item-move";
+      upBtn.textContent = "▲";
+      upBtn.title = "Move Up";
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener("click", () => moveQueueItem(idx, -1));
+
+      const downBtn = document.createElement("button");
+      downBtn.type = "button";
+      downBtn.className = "queue-item-move";
+      downBtn.textContent = "▼";
+      downBtn.title = "Move Down";
+      downBtn.disabled = idx === castQueue.length - 1;
+      downBtn.addEventListener("click", () => moveQueueItem(idx, 1));
 
       const playItemBtn = document.createElement("button");
       playItemBtn.type = "button";
@@ -719,7 +828,8 @@ function renderQueue() {
       playItemBtn.textContent = "▶";
       playItemBtn.title = "Play in Extension";
       playItemBtn.addEventListener("click", () => {
-        playInExtension(it.media || it.url, it.title, "", it.headers, it.medias);
+        const picked = pickPlayableExtensionUrl(it.media || it.url, it.medias);
+        playInExtension(picked, it.title, qBadge, it.headers, it.medias, it.url);
       });
 
       const delBtn = document.createElement("button");
@@ -729,6 +839,8 @@ function renderQueue() {
       delBtn.title = "Remove";
       delBtn.addEventListener("click", () => removeFromQueue(idx));
 
+      btnGroup.appendChild(upBtn);
+      btnGroup.appendChild(downBtn);
       btnGroup.appendChild(playItemBtn);
       btnGroup.appendChild(delBtn);
 
@@ -739,6 +851,15 @@ function renderQueue() {
   }
 }
 
+function queueAddedMsg(count) {
+  if (count === 1) return "Added to queue (1 video)";
+  const raw = t("queueAdded", [String(count)]);
+  if (raw && raw !== "queueAdded" && !/\(\s*videos\)/.test(raw)) {
+    return raw.replace("{0}", count).replace("$COUNT$", count);
+  }
+  return `Added to queue (${count} videos)`;
+}
+
 async function addToQueue() {
   const tb = await activeTab();
   const url = tb.url || "";
@@ -747,41 +868,49 @@ async function addToQueue() {
   const title = supplied ? tOr("manualTitle", "Stream") : ((tb.title || "").trim() || url);
 
   const det = await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null);
-  let ladderRungs = [];
+  let lr = null;
   try {
-    const lr = await readPageLadder(tb.id);
-    const lad = lr && lr.ladder;
-    if (lad) {
-      const hs = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
-      ladderRungs = hs.map(h => lad[h]).filter(Boolean);
-    }
+    lr = await readPageLadder(tb.id);
   } catch {}
+  const ladObj = effectivePageLadder(lr, url);
+  const hs = Object.keys(ladObj).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
+  const ladderRungs = hs.map(h => ladObj[h]).filter(Boolean);
 
   if (supplied) {
     media = supplied;
     const seen = (det && det.sources || []).find(s => s.headers && Object.keys(s.headers).length);
     headers = (seen && seen.headers) || {};
   } else if (!isSupported(url)) {
-    const hls = ((det && det.sources) || []).filter(s => s.type === "hls");
-    const src = hls[0] || (det && det.sources && det.sources[0]) || null;
-    if (ladderRungs.length) {
+    const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
+    const rawSources = mergePlayerSources((det && det.sources) || [], lr, url);
+    const nonPreviewSources = rawSources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
+    const cleanSources = nonPreviewSources.length ? nonPreviewSources : rawSources;
+    const hls = cleanSources.filter(s => s.type === "hls");
+    const src = hls[0] || cleanSources[0] || null;
+    const pickedQ = qCtx.quality.value;
+    const pickedH = pickedQ && pickedQ !== "best" ? qualityRank(pickedQ) : 0;
+    if (pickedH && ladObj[pickedH]) {
+      media = ladObj[pickedH];
+      if (src && src.headers) headers = src.headers;
+      if (src && src.duration) dur = Number(src.duration) || 0;
+    } else if (ladderRungs.length) {
       media = ladderRungs[0];
       if (src && src.headers) headers = src.headers;
       if (src && src.duration) dur = Number(src.duration) || 0;
-    } else if (src) {
+    } else if (src && !(src.type === "file" && isPreviewUrl(src.url) && !src.canonical)) {
       media = src.url;
       headers = src.headers || {};
       dur = Number(src.duration) || 0;
     } else {
       const el = await readPageMedia(tb.id);
-      media = el.url || "";
+      if (el.url && !isPreviewUrl(el.url)) media = el.url;
       dur = Number(el.duration) || 0;
     }
   }
 
   const pm = await readPageMedia(tb.id).catch(() => null);
   if (pm && pm.duration && !dur) dur = Number(pm.duration) || 0;
-  if (!media && pm && pm.url) media = pm.url;
+  if (!media && pm && pm.url && !isPreviewOrTrailer(pm.url)) media = pm.url;
 
   const effectiveUrl = (url && (url.startsWith("http://") || url.startsWith("https://"))) ? url : (media || url);
   if (!effectiveUrl) {
@@ -799,24 +928,37 @@ async function addToQueue() {
     } catch {}
   }
 
+  const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
   const candidateUrls = [];
   if (media) candidateUrls.push(normalizeMediaUrl(media));
-  for (const r of ladderRungs) {
-    const nr = normalizeMediaUrl(r);
-    if (nr && !candidateUrls.includes(nr)) candidateUrls.push(nr);
-  }
-  if (det && det.sources) {
-    for (const s of det.sources) {
+  if (ladderRungs.length > 0) {
+    for (const r of ladderRungs) {
+      const nr = normalizeMediaUrl(r);
+      if (nr && !candidateUrls.includes(nr)) candidateUrls.push(nr);
+    }
+  } else if (det && det.sources) {
+    const nonPrev = det.sources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
+    const fallbackSrcs = nonPrev.length ? nonPrev : det.sources;
+    for (const s of fallbackSrcs) {
       const ns = normalizeMediaUrl(s.url);
       if (ns && !candidateUrls.includes(ns)) candidateUrls.push(ns);
     }
   }
+
+  const pickedQueueQ = qCtx.quality.value || "best";
+  const pickedQueueH = pickedQueueQ !== "best" ? qualityRank(pickedQueueQ) : 0;
+  const inferredQueueRes = pickedQueueH > 0
+    ? heightToShortLabel(pickedQueueH)
+    : (inferResBadge(0, 0, media) || (ladderRungs.length ? inferResBadge(0, 0, ladderRungs[0]) : "") || (qCtx.quality.qualities && qCtx.quality.qualities[0]) || "");
 
   castQueue.push({
     id: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
     url: effectiveUrl,
     media: media || effectiveUrl,
     medias: candidateUrls,
+    ladder: Object.keys(ladObj).length ? ladObj : undefined,
+    quality: pickedQueueQ,
+    res: inferredQueueRes || undefined,
     title: title,
     duration: dur,
     headers: headers,
@@ -824,8 +966,7 @@ async function addToQueue() {
 
   await saveQueue();
   renderQueue();
-  const msg = (t("queueAdded") || "Added to queue ($COUNT$ videos)").replace("{0}", castQueue.length).replace("$COUNT$", castQueue.length);
-  notify(msg, "info");
+  notify(queueAddedMsg(castQueue.length), "info");
 }
 
 async function removeFromQueue(idx) {
@@ -836,11 +977,401 @@ async function removeFromQueue(idx) {
   }
 }
 
+async function moveQueueItem(idx, delta) {
+  const target = idx + delta;
+  if (idx < 0 || idx >= castQueue.length || target < 0 || target >= castQueue.length) return;
+  const [moved] = castQueue.splice(idx, 1);
+  castQueue.splice(target, 0, moved);
+  await saveQueue();
+  renderQueue();
+}
+
 async function clearQueue() {
   castQueue = [];
   await saveQueue();
   renderQueue();
   notify(t("queueCleared") || "Queue cleared", "info");
+}
+
+// ---- Saved Playlists & Multiple Playlist Management ----
+let savedPlaylists = [];
+let activePlaylistId = "";
+let playlistNamePromptMode = ""; // "save" | "new" | "rename"
+
+async function cacheSavedPlaylistsLocal() {
+  try {
+    await browser.storage.local.set({ savedPlaylists, activePlaylistId });
+  } catch {}
+}
+
+async function loadSavedPlaylists() {
+  try {
+    const cached = await browser.storage.local.get(["savedPlaylists", "activePlaylistId"]);
+    if (Array.isArray(cached.savedPlaylists)) savedPlaylists = cached.savedPlaylists;
+    if (typeof cached.activePlaylistId === "string") activePlaylistId = cached.activePlaylistId;
+  } catch {}
+  renderSavedPlaylists();
+  try {
+    const res = await call("/playlists");
+    if (res && res.ok && Array.isArray(res.playlists)) {
+      savedPlaylists = res.playlists;
+      if (activePlaylistId && !savedPlaylists.some(p => p.id === activePlaylistId)) {
+        activePlaylistId = "";
+      }
+      await cacheSavedPlaylistsLocal();
+      renderSavedPlaylists();
+    }
+  } catch {}
+}
+
+function renderSavedPlaylists() {
+  const countEl = $("savedPlaylistsCount");
+  const sel = $("savedPlaylistSelect");
+  const actions = $("savedPlaylistActions");
+  if (!sel) return;
+
+  if (countEl) countEl.textContent = String(savedPlaylists.length);
+
+  const prevVal = activePlaylistId || sel.value || "";
+  sel.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = savedPlaylists.length
+    ? "— Select saved playlist —"
+    : "— No saved playlists yet —";
+  sel.appendChild(placeholder);
+
+  for (const pl of savedPlaylists) {
+    const opt = document.createElement("option");
+    opt.value = pl.id;
+    const cnt = typeof pl.item_count === "number" ? pl.item_count : ((pl.items && pl.items.length) || 0);
+    const modeTag = (pl.mode || "append") === "append" ? "Append" : "Tracks";
+    opt.textContent = `${pl.name} (${cnt} · ${modeTag})`;
+    sel.appendChild(opt);
+  }
+
+  if (prevVal && savedPlaylists.some(p => p.id === prevVal)) {
+    sel.value = prevVal;
+    activePlaylistId = prevVal;
+  } else {
+    sel.value = "";
+    activePlaylistId = "";
+  }
+  if (actions) actions.hidden = !activePlaylistId;
+}
+
+function openPlaylistNamePrompt(mode) {
+  const panel = $("playlistNamePrompt");
+  const label = $("playlistNamePromptLabel");
+  const inp = $("playlistNameInput");
+  const overBtn = $("playlistNameOverwriteBtn");
+  const importPanel = $("playlistImportPanel");
+  if (!panel || !inp) return;
+  if (importPanel) importPanel.hidden = true;
+
+  playlistNamePromptMode = mode;
+  const activePl = savedPlaylists.find(p => p.id === activePlaylistId);
+  if (mode === "rename") {
+    if (!activePl) return;
+    if (label) label.textContent = `Rename "${activePl.name}"`;
+    inp.value = activePl.name;
+    if (overBtn) overBtn.hidden = true;
+  } else if (mode === "new") {
+    if (label) label.textContent = "Create New Playlist";
+    inp.value = "";
+    if (overBtn) overBtn.hidden = true;
+  } else {
+    if (label) label.textContent = "Save Current Queue as Playlist";
+    inp.value = activePl ? activePl.name : `Playlist ${savedPlaylists.length + 1}`;
+    if (overBtn) {
+      overBtn.hidden = !activePl;
+      if (activePl) overBtn.textContent = `Overwrite`;
+    }
+  }
+  panel.hidden = false;
+  inp.focus();
+  inp.select();
+}
+
+function closePlaylistNamePrompt() {
+  const panel = $("playlistNamePrompt");
+  if (panel) panel.hidden = true;
+  playlistNamePromptMode = "";
+}
+
+async function confirmPlaylistNamePrompt(overwriteExisting = false) {
+  const inp = $("playlistNameInput");
+  const name = ((inp && inp.value) || "").trim();
+  if (!name) {
+    notify("Please enter a playlist name.", "err");
+    return;
+  }
+
+  const mode = queueAppendMode ? "append" : "playlist";
+  if (playlistNamePromptMode === "rename") {
+    const pid = activePlaylistId;
+    if (!pid) return;
+    try {
+      const r = await call("/playlists/update", { method: "POST", json: { id: pid, name } });
+      if (r && r.ok) {
+        savedPlaylists = Array.isArray(r.playlists) ? r.playlists : savedPlaylists;
+        await cacheSavedPlaylistsLocal();
+        renderSavedPlaylists();
+        closePlaylistNamePrompt();
+        notify(`Renamed playlist to "${name}"`, "info");
+        return;
+      }
+      notify((r && r.error) || "Failed to rename playlist", "err");
+    } catch {
+      const target = savedPlaylists.find(p => p.id === pid);
+      if (target) {
+        target.name = name;
+        target.updated_at = Date.now() / 1000;
+        await cacheSavedPlaylistsLocal();
+        renderSavedPlaylists();
+        closePlaylistNamePrompt();
+        notify(`Renamed playlist locally to "${name}"`, "info");
+      }
+    }
+    return;
+  }
+
+  const isNewEmpty = playlistNamePromptMode === "new";
+  const itemsToSave = isNewEmpty ? [] : castQueue;
+  const targetId = overwriteExisting && activePlaylistId ? activePlaylistId : undefined;
+
+  try {
+    const r = await call("/playlists", {
+      method: "POST",
+      json: {
+        id: targetId,
+        name,
+        mode,
+        items: itemsToSave,
+        overwrite: !!overwriteExisting,
+      },
+    });
+    if (r && r.ok && r.playlist) {
+      savedPlaylists = Array.isArray(r.playlists) ? r.playlists : [...savedPlaylists, r.playlist];
+      activePlaylistId = r.playlist.id;
+      if (isNewEmpty) {
+        castQueue = [];
+        await saveQueue();
+        renderQueue();
+      }
+      await cacheSavedPlaylistsLocal();
+      renderSavedPlaylists();
+      closePlaylistNamePrompt();
+      notify(isNewEmpty ? `Created playlist "${r.playlist.name}"` : `Saved "${r.playlist.name}" (${itemsToSave.length} videos)`, "info");
+    } else {
+      notify((r && r.error) || "Failed to save playlist", "err");
+    }
+  } catch {
+    const now = Date.now() / 1000;
+    const localPl = {
+      id: targetId || (name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || ("pl-" + Date.now())),
+      name,
+      mode,
+      items: [...itemsToSave],
+      item_count: itemsToSave.length,
+      created_at: now,
+      updated_at: now,
+    };
+    if (overwriteExisting && targetId) {
+      const idx = savedPlaylists.findIndex(p => p.id === targetId);
+      if (idx >= 0) savedPlaylists[idx] = localPl;
+      else savedPlaylists.push(localPl);
+    } else {
+      savedPlaylists.push(localPl);
+    }
+    activePlaylistId = localPl.id;
+    if (isNewEmpty) {
+      castQueue = [];
+      await saveQueue();
+      renderQueue();
+    }
+    await cacheSavedPlaylistsLocal();
+    renderSavedPlaylists();
+    closePlaylistNamePrompt();
+    notify(`Saved "${name}" locally (helper offline)`, "info");
+  }
+}
+
+async function loadSavedPlaylistIntoQueue(pid, castAfter = false) {
+  if (!pid) return;
+  let pl = null;
+  try {
+    const r = await call("/playlists/load", { method: "POST", json: { id: pid } });
+    if (r && r.ok && r.playlist) {
+      pl = r.playlist;
+    }
+  } catch {
+    pl = savedPlaylists.find(p => p.id === pid) || null;
+  }
+  if (!pl) {
+    notify("Saved playlist not found", "err");
+    return;
+  }
+  activePlaylistId = pl.id;
+  castQueue = Array.isArray(pl.items) ? pl.items.map(it => ({ ...it })) : [];
+  queueAppendMode = (pl.mode || "append") === "append";
+  await browser.storage.local.set({ castQueue, queueAppendMode, activePlaylistId }).catch(() => null);
+  updateQueueModeDisplay();
+  renderQueue();
+  renderSavedPlaylists();
+  refreshShareStatus();
+  notify(`Loaded "${pl.name}" (${castQueue.length} ${castQueue.length === 1 ? "video" : "videos"})`, "info");
+  if (castAfter && castQueue.length > 0) {
+    await castQueueVideos();
+  }
+}
+
+async function deleteSelectedPlaylist() {
+  const pid = activePlaylistId;
+  if (!pid) return;
+  const pl = savedPlaylists.find(p => p.id === pid);
+  try {
+    const r = await call("/playlists/delete", { method: "POST", json: { id: pid } });
+    if (r && r.ok) {
+      savedPlaylists = Array.isArray(r.playlists) ? r.playlists : savedPlaylists.filter(p => p.id !== pid);
+      activePlaylistId = "";
+      await cacheSavedPlaylistsLocal();
+      renderSavedPlaylists();
+      notify(`Deleted "${(pl && pl.name) || pid}"`, "info");
+      return;
+    }
+    notify((r && r.error) || "Failed to delete playlist", "err");
+  } catch {
+    savedPlaylists = savedPlaylists.filter(p => p.id !== pid);
+    activePlaylistId = "";
+    await cacheSavedPlaylistsLocal();
+    renderSavedPlaylists();
+    notify(`Deleted "${(pl && pl.name) || pid}" locally`, "info");
+  }
+}
+
+function triggerFileDownload(content, filename, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+async function exportPlaylists(fmt) {
+  const pid = activePlaylistId || "";
+  const activePl = savedPlaylists.find(p => p.id === pid);
+  const baseName = activePl ? activePl.id : "slc-playlists";
+  const ext = fmt === "m3u" ? "m3u8" : "json";
+  try {
+    const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
+    const headers = tok ? { [TOKEN_HEADER]: tok } : {};
+    const qs = `?format=${encodeURIComponent(fmt)}` + (pid ? `&id=${encodeURIComponent(pid)}` : "");
+    const resp = await fetch(`${CONTROL}/playlists/export${qs}`, { cache: "no-store", headers });
+    if (resp.ok) {
+      if (fmt === "m3u") {
+        const text = await resp.text();
+        triggerFileDownload(text, `${baseName}.m3u8`, "audio/x-mpegurl;charset=utf-8");
+      } else {
+        const data = await resp.json();
+        const cleanBundle = { version: data.version || 1, exported_at: data.exported_at, playlists: data.playlists || [] };
+        triggerFileDownload(JSON.stringify(cleanBundle, null, 2), `${baseName}.json`, "application/json;charset=utf-8");
+      }
+      notify(`Exported ${activePl ? `"${activePl.name}"` : "all playlists"} as .${ext}`, "info");
+      return;
+    }
+  } catch {}
+
+  // Offline local fallback export
+  const list = activePl ? [activePl] : savedPlaylists;
+  if (!list.length) {
+    notify("No saved playlists to export", "err");
+    return;
+  }
+  if (fmt === "m3u") {
+    const lines = ["#EXTM3U"];
+    if (list.length === 1) lines.push(`#PLAYLIST:${list[0].name}`);
+    for (const pl of list) {
+      for (const it of (pl.items || [])) {
+        const dur = Math.max(0, Math.round(Number(it.duration) || 0));
+        const title = String(it.title || it.url || "Video").replace(/[\r\n,]+/g, " ");
+        if (list.length > 1) lines.push(`#EXTGRP:${pl.name}`);
+        lines.push(`#EXTINF:${dur},${title}`);
+        lines.push(it.media || it.url || "");
+      }
+    }
+    triggerFileDownload(lines.join("\n") + "\n", `${baseName}.m3u8`, "audio/x-mpegurl;charset=utf-8");
+  } else {
+    const bundle = { version: 1, exported_at: new Date().toISOString(), playlists: list };
+    triggerFileDownload(JSON.stringify(bundle, null, 2), `${baseName}.json`, "application/json;charset=utf-8");
+  }
+  notify(`Exported ${activePl ? `"${activePl.name}"` : "all playlists"} locally as .${ext}`, "info");
+}
+
+function toggleImportPanel(show) {
+  const panel = $("playlistImportPanel");
+  const namePrompt = $("playlistNamePrompt");
+  if (!panel) return;
+  if (namePrompt) namePrompt.hidden = true;
+  const shouldShow = typeof show === "boolean" ? show : panel.hidden;
+  panel.hidden = !shouldShow;
+  if (shouldShow && $("playlistImportText")) $("playlistImportText").focus();
+}
+
+async function importPlaylistsFromUI() {
+  const fileInp = $("playlistImportFile");
+  const textInp = $("playlistImportText");
+  const nameInp = $("playlistImportName");
+  const collSel = $("playlistImportCollision");
+
+  let rawData = ((textInp && textInp.value) || "").trim();
+  let fmt = "auto";
+  if (!rawData && fileInp && fileInp.files && fileInp.files[0]) {
+    const f = fileInp.files[0];
+    rawData = (await f.text()).trim();
+    if (/\.m3u8?$/i.test(f.name)) fmt = "m3u";
+    else if (/\.json$/i.test(f.name)) fmt = "json";
+  }
+  if (!rawData) {
+    notify("Choose a .json/.m3u/.m3u8 file or paste playlist content.", "err");
+    return;
+  }
+
+  const customName = ((nameInp && nameInp.value) || "").trim();
+  const collision = (collSel && collSel.value) || "rename";
+  const body = {
+    data: rawData,
+    format: fmt,
+    collision,
+  };
+  if (customName) body.name = customName;
+
+  try {
+    const r = await call("/playlists/import", { method: "POST", json: body });
+    if (r && r.ok) {
+      savedPlaylists = Array.isArray(r.playlists) ? r.playlists : savedPlaylists;
+      const firstImported = Array.isArray(r.imported) && r.imported[0];
+      if (firstImported) activePlaylistId = firstImported.id;
+      await cacheSavedPlaylistsLocal();
+      renderSavedPlaylists();
+      if (textInp) textInp.value = "";
+      if (fileInp) fileInp.value = "";
+      if (nameInp) nameInp.value = "";
+      toggleImportPanel(false);
+      if (firstImported && castQueue.length === 0) {
+        await loadSavedPlaylistIntoQueue(firstImported.id, false);
+      }
+      notify(`Imported ${r.count || 0} playlist(s)`, "info");
+    } else {
+      notify((r && r.error) || "Import failed", "err");
+    }
+  } catch (err) {
+    notify((err && err.unauthorized) ? t("needTokenHint") : ("Import requires helper running: " + ((err && err.message) || err)), "err");
+  }
 }
 
 async function castQueueVideos() {
@@ -863,11 +1394,11 @@ async function castQueueVideos() {
   if (btn) btn.disabled = true;
   $("castBtn").disabled = true;
 
-  const quality = qCtx.quality.value || "best";
+  const it0 = castQueue[0] || {};
+  const quality = it0.quality || qCtx.quality.value || "best";
   let castOpts = {};
   try { castOpts = await browser.storage.local.get(["castMeta", "castOthers", "castAwake", "deviceProfile", "forceHls", "deliveryStrategy"]); } catch {}
 
-  const it0 = castQueue[0] || {};
   const firstUrl = it0.url || it0.media || "";
   const firstMedia = it0.media || "";
   const firstTitle = it0.title || "";
@@ -881,6 +1412,7 @@ async function castQueueVideos() {
     `&kind=${encodeURIComponent(dev.kind || "dlna")}&quality=${encodeURIComponent(quality)}` +
     `&url=${encodeURIComponent(firstUrl)}&media=${encodeURIComponent(firstMedia)}&title=${encodeURIComponent(firstTitle)}` +
     (firstHeaders ? `&headers=${encodeURIComponent(firstHeaders)}` : "") +
+    (it0.ladder && Object.keys(it0.ladder).length ? `&ladder=${encodeURIComponent(JSON.stringify(it0.ladder))}` : "") +
     `&items=${encodeURIComponent(JSON.stringify(castQueue))}&queue=1` +
     modeParam +
     (castOpts.deviceProfile && castOpts.deviceProfile !== "auto" ? `&profile=${encodeURIComponent(castOpts.deviceProfile)}` : ``);
@@ -995,12 +1527,15 @@ async function onSwitchAddQueue() {
   flashAdded(btn);
 }
 
-async function addLibraryEntryToQueue(e, btn) {
+async function addLibraryEntryToQueue(e, btn, quality = "best") {
   const rank = (t) => (t === "hls" ? 0 : t === "dash" ? 1 : 2);
   const srcs = [...(e.sources || [])].sort((a, b) => rank(a.type) - rank(b.type) || b.ts - a.ts);
   const hls = srcs.filter(x => x.type === "hls");
   const src = hls[0] || srcs[0];
-  const media = src ? src.url : "";
+  const lad = e.ladder || {};
+  const ladKeys = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
+  const pickedH = quality && quality !== "best" && quality !== "auto" ? qualityRank(quality) : 0;
+  let media = (pickedH && lad[pickedH]) ? lad[pickedH] : (ladKeys.length ? lad[ladKeys[0]] : (src ? src.url : ""));
   const headers = (src && src.headers) || {};
   const dur = Number(e.dur || (src && src.duration)) || 0;
   const title = e.title || e.page || "Video";
@@ -1013,7 +1548,7 @@ async function addLibraryEntryToQueue(e, btn) {
   const inCasting = !$("castingView").hidden;
   if (inCasting) {
     try {
-      const body = `url=${encodeURIComponent(e.page)}&title=${encodeURIComponent(title)}&media=${encodeURIComponent(media)}&duration=${dur}&headers=${encodeURIComponent(JSON.stringify(headers))}&append=1`;
+      const body = `url=${encodeURIComponent(e.page)}&title=${encodeURIComponent(title)}&media=${encodeURIComponent(media)}&quality=${encodeURIComponent(quality || "best")}&duration=${dur}&headers=${encodeURIComponent(JSON.stringify(headers))}` + (Object.keys(lad).length ? `&ladder=${encodeURIComponent(JSON.stringify(lad))}` : ``) + `&append=1`;
       const r = await call("/append", { method: "POST", body });
       if (r && r.ok) {
         notify(`Added to cast playlist (${r.playlist_count || 2} videos)`, "info");
@@ -1024,14 +1559,36 @@ async function addLibraryEntryToQueue(e, btn) {
       notify(err.message || "Failed to add to cast", "err");
     }
   } else {
-    const candidateUrls = (e.sources ? e.sources.map(s => normalizeMediaUrl(s.url)) : []).filter(Boolean);
-    if (media && !candidateUrls.includes(normalizeMediaUrl(media))) candidateUrls.unshift(normalizeMediaUrl(media));
+    const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
+    const candidateUrls = [];
+    if (media) candidateUrls.push(normalizeMediaUrl(media));
+    if (ladKeys.length > 0) {
+      for (const h of ladKeys) {
+        const nu = normalizeMediaUrl(lad[h]);
+        if (nu && !candidateUrls.includes(nu)) candidateUrls.push(nu);
+      }
+    } else if (e.sources) {
+      const nonPrev = e.sources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
+      const fallbackSrcs = nonPrev.length ? nonPrev : e.sources;
+      for (const s of fallbackSrcs) {
+        const ns = normalizeMediaUrl(s.url);
+        if (ns && !candidateUrls.includes(ns)) candidateUrls.push(ns);
+      }
+    }
+
+    const libPickedH = (quality && quality !== "best" && quality !== "auto") ? qualityRank(quality) : 0;
+    const libRes = libPickedH > 0
+      ? heightToShortLabel(libPickedH)
+      : (inferResBadge(0, 0, media) || e.res || "");
 
     castQueue.push({
       id: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
       url: e.page,
       media: media,
       medias: candidateUrls,
+      ladder: Object.keys(lad).length ? lad : undefined,
+      quality: quality || "best",
+      res: libRes || undefined,
       title: title,
       duration: dur,
       headers: headers,
@@ -1039,8 +1596,7 @@ async function addLibraryEntryToQueue(e, btn) {
     await saveQueue();
     renderQueue();
     flashAdded(btn);
-    const msg = (t("queueAdded") || "Added to queue ($COUNT$ videos)").replace("{0}", castQueue.length).replace("$COUNT$", castQueue.length);
-    notify(msg, "info");
+    notify(queueAddedMsg(castQueue.length), "info");
   }
 }
 
@@ -1056,12 +1612,30 @@ function showCasting(name, what, url, quality, strategy, playlist) {
   view("casting");
 }
 
+let lastDetectedTabUrl = "";
 let lastDetectedUrl = "";
 let lastDetectedMediaUrl = "";
 let lastDetectedResBadge = "";
 let lastDetectedDim = "";
 let lastDetectedDur = 0;
 let dlnaPaused = false;
+
+function isHttpUrl(u) {
+  return /^https?:\/\//i.test(String(u || "").trim());
+}
+
+function resetDetectedState(tabUrl = "") {
+  lastDetectedTabUrl = tabUrl || "";
+  lastDetectedUrl = "";
+  lastDetectedMediaUrl = "";
+  lastDetectedResBadge = "";
+  lastDetectedDim = "";
+  lastDetectedDur = 0;
+  if (qCtx && qCtx.quality) {
+    qCtx.quality.ladder = {};
+    qCtx.quality.ladderForUrl = "";
+  }
+}
 
 function formatQualityTag(val) {
   if (!val) return "";
@@ -1242,7 +1816,7 @@ function qualityScore(str, prefOrder) {
 }
 
 function isPreviewOrTrailer(url) {
-  return /(?:preview|trailer|teaser|sample|short)/i.test(String(url || ""));
+  return /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(String(url || ""));
 }
 
 function libMain(sources) {
@@ -1276,7 +1850,8 @@ function collectAllQualities(qCtxQuals, detQuals, sources, ladderHeights) {
     const s = String(q).trim();
     if (!s || s.toLowerCase() === "best" || s.toLowerCase() === "auto") return;
     const norm = (/^\d{3,4}$/.test(s)) ? `${s}p` : s;
-    const key = norm.toLowerCase();
+    const r = qualityRank(norm);
+    const key = r > 0 ? String(r) : formatQualityTag(norm).toLowerCase();
     if (!set.has(key)) {
       set.add(key);
       list.push(norm);
@@ -1340,7 +1915,22 @@ function qLabel(id) {
     if (o.itag === m[1]) return r.res + "p" + (s ? fp.fps : "") + " · " + o.codec + (o.range === "HDR" ? " HDR" : ""); }
   return formatQualityTag(c.value);
 }
-function qSyncTrig(id) { const b = $(id); if (!b) return; b.dataset.q = qCtx[id].value; b.querySelector(".qtl").textContent = qLabel(id); }
+function qSyncTrig(id) {
+  const b = $(id);
+  if (!b) return;
+  const val = qCtx[id].value;
+  b.dataset.q = val;
+  b.querySelector(".qtl").textContent = qLabel(id);
+  if (id === "quality") {
+    const pillsEl = $("detectedQualPills");
+    if (pillsEl) {
+      pillsEl.querySelectorAll(".detected-qpill").forEach(el => {
+        const isAct = el.dataset.q === val || (val === "best" && el.dataset.best === "1");
+        el.classList.toggle("active", isAct);
+      });
+    }
+  }
+}
 // is the current pick still offered by the freshly-loaded source? (else it should fall back to best)
 function qValid(id) {
   const c = qCtx[id], v = c.value;
@@ -1446,8 +2036,8 @@ async function populateCastQuality(url, current) {
           tb ? browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null) : Promise.resolve(null),
           tb ? readPageLadder(tb.id).catch(() => null) : Promise.resolve(null),
         ]);
-        const srcs = ((det && det.sources) || []);
-        const lad = (lr && lr.ladder) || {};
+        const srcs = mergePlayerSources((det && det.sources) || [], lr, activeUrl);
+        const lad = effectivePageLadder(lr, activeUrl);
         const ladHeights = Object.keys(lad).map(Number).sort((a, b) => b - a);
         const topLadUrl = ladHeights.length ? lad[ladHeights[0]] : "";
         const allUrls = [...new Set([...(srcs.map(s => s.url)), ...Object.values(lad)])].filter(Boolean);
@@ -1462,9 +2052,12 @@ async function populateCastQuality(url, current) {
             primaryUrl = topLadUrl || primaryUrl || "";
           }
           const body = "url=" + encodeURIComponent(primaryUrl)
+            + "&page_url=" + encodeURIComponent(activeUrl || "")
             + "&h=" + encodeURIComponent(JSON.stringify(hs))
             + "&urls=" + encodeURIComponent(JSON.stringify(allUrls))
-            + "&ladder=" + encodeURIComponent(JSON.stringify(lad)) + qDevParams();
+            + "&ladder=" + encodeURIComponent(JSON.stringify(lad))
+            + "&ladder_download=" + (lr && lr.downloadOnly ? "1" : "0")
+            + "&has_video=1" + qDevParams();
           const res = await call("/qualities", { method: "POST", body });
           if ($("castingView").hidden) return;
           qCtx.castQuality.qualities = [...(res.qualities || [])].sort((a, b) => qualityRank(b) - qualityRank(a));
@@ -1611,7 +2204,10 @@ async function showPicker(opts) {
   deviceMap.clear(); rowMap.clear(); $("devices").replaceChildren();
   selectedId = (await browser.storage.local.get("lastDevice")).lastDevice || null;
   const tb = await activeTab();
-  if ((tb.url || "") !== activeUrl) { recUrl = ""; recLive = false; recTried = 0; }   // another page, another recording
+  if ((tb.url || "") !== activeUrl) {
+    recUrl = ""; recLive = false; recTried = 0;
+    resetDetectedState(tb.url || "");
+  }   // another page, another recording
   activeUrl = tb.url || "";
   cachedPrefOrder = await getEffectiveQualityPreferences(activeUrl);
   updateTuneSiteQualDisplay();
@@ -1795,403 +2391,104 @@ function normalizeMediaUrl(u) {
 // the rendition list directly, and falls back to scanning the HTML. No re-fetch (which hosts bot-block);
 // the page's own auth already applies. Returns {ladder:{height:url}, diag:{...}}.
 async function readPageLadder(tabId) {
-  const diag = { scripting: !!(browser.scripting && browser.scripting.executeScript) };
-  if (!diag.scripting) return { ladder: {}, diag };
   try {
-    const res = await browser.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      func: async () => {
-        const out = {}, d = { htmlLen: 0, hits: 0, title: '', poster: '', duration: 0, mainUrl: '' };
+    return (await browser.runtime.sendMessage({ cmd: "readPageLadder", tabId })) || { ladder: {} };
+  } catch (e) {
+    return { ladder: {}, diag: { execErr: String(e).slice(0, 80) } };
+  }
+}
 
-        const parseLocalDur = (val) => {
-          if (val == null) return 0;
-          if (typeof val === "number") return (isFinite(val) && val > 0 && val < 1e7) ? val : 0;
-          const str = String(val).trim();
-          if (!str) return 0;
-          if (/^\d+(?:\.\d+)?$/.test(str)) {
-            const n = parseFloat(str);
-            return (isFinite(n) && n > 0 && n < 1e7) ? n : 0;
-          }
-          const iso = str.match(/P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?/i);
-          if (iso && (iso[1] || iso[2] || iso[3] || iso[4])) {
-            const total = parseFloat(iso[1] || 0) * 86400 + parseFloat(iso[2] || 0) * 3600 + parseFloat(iso[3] || 0) * 60 + parseFloat(iso[4] || 0);
-            return (total > 0 && total < 1e7) ? total : 0;
-          }
-          const clock = str.match(/^(?:(\d+):)?(\d{1,2}):(\d{2})$/);
-          if (clock) {
-            const ch = clock[1] ? parseInt(clock[1], 10) : 0;
-            const cm = parseInt(clock[2], 10);
-            const cs = parseInt(clock[3], 10);
-            const total = ch * 3600 + cm * 60 + cs;
-            return (total > 0 && total < 1e7) ? total : 0;
-          }
-          return 0;
-        };
+function effectivePageLadder(lr, pageUrl) {
+  if (qCtx.quality && qCtx.quality.ladderForUrl && pageUrl && qCtx.quality.ladderForUrl === pageUrl) {
+    return qCtx.quality.ladder || {};
+  }
+  const rawLad = (lr && lr.ladder) || {};
+  const hasPlayer = !!(lr && lr.playerUrls && lr.playerUrls.length);
+  if (lr && lr.downloadOnly && hasPlayer) return {};
+  return rawLad;
+}
 
-        const deobAstalaUrl = (uStr) => {
-          if (!uStr || typeof uStr !== "string") return uStr;
-          try {
-            const u = new URL(uStr);
-            const p = new URLSearchParams(u.search);
-            const t = p.get('token');
-            if (t) {
-              const arr = t.split('');
-              let idx = 0, acc = 0x5b, len = arr.length;
-              while (idx < len) {
-                if (arr[idx] >= '0' && arr[idx] <= '9') acc = parseInt(arr[idx], 10) + acc;
-                idx++;
-              }
-              acc *= acc * acc * acc;
-              const tmp = arr[acc % len];
-              arr[acc % len] = arr[(acc + 1) % len];
-              arr[(acc + 1) % len] = tmp;
-              p.set('token', arr.join(''));
-              return u.origin + u.pathname + '?' + p.toString();
-            }
-          } catch(e) {}
-          return uStr;
-        };
-
-        let mainId = "";
-
-        const push = (q, u) => {
-          if (!u || typeof u !== "string") return;
-          let clean = u.replace(/\\\/+/g, "/").replace(/\\"/g, "").replace(/&amp;/g, "&").trim();
-          clean = clean.replace(/\/+$/, ""); // Strip trailing slash (e.g. porntrex /.../3297971.mp4/)
-          clean = clean.replace(/([?&]token=)(\d{10})(-[A-Za-z0-9%_\-]+)/i, (match, prefix, ts, rest) => {
-            const nowSec = Math.floor(Date.now() / 1000);
-            const nowStr = String(nowSec);
-            let fixed = ts;
-            if (ts.startsWith("71") && nowStr.startsWith("17")) {
-              fixed = "17" + ts.slice(2);
-            } else if (ts.startsWith("197") && nowStr.startsWith("179")) {
-              fixed = "179" + ts.slice(3);
-            }
-            return `${prefix}${fixed}${rest}`;
-          });
-          if (!/\.(?:mp4|m3u8|webm|mpd)(?:\?|\/|$)/i.test(clean)) return;
-          const uuidInClean = clean.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-          if (mainId && uuidInClean && uuidInClean[1] !== mainId) return;
-
-          let h = null;
-          if (typeof q === "number") h = q;
-          else if (typeof q === "string") {
-            const s = q.trim().toLowerCase();
-            if (s === "8k") h = 4320;
-            else if (s === "6k") h = 3160;
-            else if (s === "5k") h = 2880;
-            else if (s === "4k" || s === "uhd") h = 2160;
-            else if (s === "2k" || s === "qhd") h = 1440;
-            else if (s === "fhd") h = 1080;
-            else if (s === "hd") h = 720;
-            else if (s === "sd") h = 480;
-            else {
-              const pm = s.match(/(\d{3,4})x(\d{3,4})/);
-              if (pm) h = Math.min(parseInt(pm[1], 10), parseInt(pm[2], 10));
-              else {
-                const m = s.match(/(\d{3,4})/);
-                if (m) h = parseInt(m[1], 10);
-              }
-            }
-          }
-          if (!h || h < 100 || h > 4320) {
-            const um = clean.match(/(?:[_\W]|^)(8k|6k|5k|4k|2k|uhd|fhd|hd|sd|4320p?|3160p?|2880p?|2160p?|1440p?|1080p?|720p?|480p?|360p?)(?:[_\W]|$)/i);
-            if (um) {
-              const k = um[1].toLowerCase();
-              if (k === "8k" || k.startsWith("4320")) h = 4320;
-              else if (k === "6k" || k.startsWith("3160")) h = 3160;
-              else if (k === "5k" || k.startsWith("2880")) h = 2880;
-              else if (k === "4k" || k === "uhd" || k.startsWith("2160")) h = 2160;
-              else if (k === "2k" || k === "qhd" || k.startsWith("1440")) h = 1440;
-              else if (k === "fhd" || k.startsWith("1080")) h = 1080;
-              else if (k === "hd" || k.startsWith("720")) h = 720;
-              else if (k === "sd" || k.startsWith("480")) h = 480;
-              else if (k.startsWith("360")) h = 360;
-              else if (k.startsWith("240")) h = 240;
-            }
-          }
-          if (!h && /preview|trailer|sample|teaser/i.test(clean)) {
-            const pm2 = clean.match(/preview_(\d+)p/i);
-            if (pm2) h = parseInt(pm2[1], 10);
-          }
-          if (h && h >= 100 && h <= 4320) {
-            d.hits++;
-            const isFull = /full/i.test(clean) && !/preview|trailer|teaser|sample/i.test(clean);
-            const isAv1 = /av1/i.test(clean);
-            const cur = out[h];
-            if (!cur) {
-              out[h] = clean;
-            } else {
-              const curIsFull = /full/i.test(cur) && !/preview|trailer|teaser|sample/i.test(cur);
-              const curIsAv1 = /av1/i.test(cur);
-              if (isFull && !curIsFull) {
-                out[h] = clean;
-              } else if (curIsAv1 && !isAv1) {
-                // Prefer non-AV1 (h264) for maximum DLNA hardware compatibility
-                out[h] = clean;
-              }
-            }
-          }
-        };
-
-        // 1. JSON-LD Schema
-        for (const s of document.querySelectorAll('script[type="application/ld+json"]')) {
-          try {
-            const data = JSON.parse(s.textContent);
-            const walk = (obj) => {
-              if (!obj || typeof obj !== 'object') return;
-              if (obj['@type'] === 'VideoObject') {
-                if (obj.name && !d.title) d.title = String(obj.name).trim();
-                if (obj.thumbnailUrl && !d.poster) d.poster = Array.isArray(obj.thumbnailUrl) ? obj.thumbnailUrl[0] : String(obj.thumbnailUrl).trim();
-                if (obj.contentUrl && !d.mainUrl) d.mainUrl = String(obj.contentUrl).trim();
-                if (obj.duration && !d.duration) d.duration = parseLocalDur(obj.duration);
-                if (obj.contentUrl) {
-                  let qH = obj.height ? parseInt(obj.height, 10) : null;
-                  push(qH, String(obj.contentUrl));
-                }
-              }
-              for (const k in obj) walk(obj[k]);
-            };
-            walk(data);
-          } catch(e) {}
-        }
-
-        if (d.mainUrl) {
-          const m = d.mainUrl.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-          if (m) mainId = m[1];
-        }
-        if (!mainId) {
-          const pm = window.location.pathname.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-          if (pm) mainId = pm[1];
-        }
-
-        // 2. Custom Player Elements (<dl8-video>)
-        const dl8 = document.querySelector('dl8-video');
-        const isAstala = window.location.hostname.includes('astalavr') || /cdn\d+\.astalavr\.com/.test(window.location.href);
-        const dl8Executed = !!(window.Dl8VideoElement && window.Dl8VideoElement.globalVideoElement && window.Dl8VideoElement.globalVideoElement.executed);
-        if (dl8) {
-          if (dl8.getAttribute('poster') && !d.poster) d.poster = dl8.getAttribute('poster');
-          if (dl8.getAttribute('title') && !d.title) d.title = dl8.getAttribute('title');
-          const dl8Src = dl8.getAttribute('src');
-          if (dl8Src) push(null, dl8Src);
-          for (const child of dl8.querySelectorAll('dl8-source, source')) {
-            let cs = child.src || child.getAttribute('src');
-            if (isAstala && !dl8Executed && cs) {
-              cs = deobAstalaUrl(cs);
-              try { child.src = cs; } catch(e) {}
-            }
-            const cq = child.getAttribute('quality') || child.getAttribute('label') || child.getAttribute('res');
-            if (cs) push(cq, cs);
-          }
-          if (isAstala && !dl8Executed) {
-            try {
-              if (!window.Dl8VideoElement) window.Dl8VideoElement = {};
-              if (!window.Dl8VideoElement.globalVideoElement) window.Dl8VideoElement.globalVideoElement = {};
-              window.Dl8VideoElement.globalVideoElement.executed = true;
-            } catch(e) {}
-          }
-        }
-        if (dl8 && !Object.keys(out).length && window.location.href.startsWith("http")) {
-          try {
-            const res = await fetch(window.location.href);
-            const rawHtml = await res.text();
-            const parser = new DOMParser();
-            const doc = parser.parseFromString(rawHtml, "text/html");
-            const docDl8 = doc.querySelector("dl8-video");
-            if (docDl8) {
-              if (docDl8.getAttribute("poster") && !d.poster) d.poster = docDl8.getAttribute("poster");
-              if (docDl8.getAttribute("title") && !d.title) d.title = docDl8.getAttribute("title");
-              const ds = docDl8.getAttribute("src");
-              if (ds) push(null, ds);
-              for (const child of docDl8.querySelectorAll("dl8-source, source")) {
-                let cs = child.src || child.getAttribute("src");
-                if (isAstala && cs) {
-                  cs = deobAstalaUrl(cs);
-                }
-                const cq = child.getAttribute("quality") || child.getAttribute("label") || child.getAttribute("res");
-                if (cs) push(cq, cs);
-              }
-            }
-          } catch(e) {}
-        }
-
-        // 3. KVS Player flashvars (porntrex, etc.)
-        const fv = window.flashvars || (window.player_obj && window.player_obj.flashvars) || (window.kvs_player && window.kvs_player.flashvars);
-        if (fv && typeof fv === "object") {
-          if (fv.video_title && !d.title) d.title = String(fv.video_title).trim();
-          if (fv.preview_url && !d.poster) d.poster = String(fv.preview_url).trim();
-          if (fv.timeline_screens_interval && fv.timeline_screens_count && !d.duration) {
-            const calcDur = parseFloat(fv.timeline_screens_interval) * parseFloat(fv.timeline_screens_count);
-            if (calcDur > 0) d.duration = calcDur;
-          }
-          for (const k in fv) {
-            if (/^video(?:_alt)?_url\d*$/i.test(k) && typeof fv[k] === "string") {
-              const qText = fv[k + "_text"] || fv[k + "_hd"] || "";
-              push(qText, fv[k]);
-            }
-          }
-        }
-
-        // 4. Download Links (#dload a, eporner, etc.)
-        for (const a of document.querySelectorAll('#dload a, a[href*="/dload/"], a[href*="/download/"], a[data-quality], a[data-res]')) {
-          const rawHref = a.getAttribute('href') || a.href;
-          if (!rawHref) continue;
-          let fullHref = rawHref;
-          try { fullHref = new URL(rawHref, window.location.href).href; } catch {}
-          const qAttr = a.getAttribute('data-quality') || a.getAttribute('data-res') || a.getAttribute('title') || a.innerText;
-          push(qAttr, fullHref);
-        }
-
-        // 5. <video> & <source> tags
-        for (const v of document.querySelectorAll('video, source')) {
-          const s = v.currentSrc || v.src || v.getAttribute('src') || v.getAttribute('data-src') || v.getAttribute('data-url');
-          const q = v.getAttribute('quality') || v.getAttribute('label') || v.getAttribute('res');
-          if (s) push(q, s);
-        }
-
-        // 4. Nuxt 3 Data
-        const nuxt = document.querySelector('#__NUXT_DATA__');
-        if (nuxt) {
-          try {
-            const arr = JSON.parse(nuxt.textContent);
-            for (const item of arr) {
-              if (typeof item === 'string') push(null, item);
-            }
-          } catch(e) {}
-        }
-
-        // 5. Next.js Data
-        const next = document.querySelector('#__NEXT_DATA__');
-        if (next) {
-          try {
-            const obj = JSON.parse(next.textContent);
-            const walk = (o) => {
-              if (!o || typeof o !== 'object') return;
-              for (const k in o) {
-                const v = o[k];
-                if (typeof v === 'string') push(k, v);
-                else walk(v);
-              }
-            };
-            walk(obj);
-          } catch(e) {}
-        }
-
-        // 6. Inline script scan
-        try {
-          const html = document.documentElement.outerHTML;
-          d.htmlLen = html.length;
-          const urlRe = /"(?:videoUrl|url|src|file|manifest|contentUrl)"\s*:\s*"([^"]*(?:\.m3u8|\.mp4|\.webm)[^"]*)"/g;
-          let m;
-          while ((m = urlRe.exec(html))) {
-            let a = m.index; const lo = Math.max(0, m.index - 2000);
-            while (a > lo && html[a] !== "{") a--;
-            let b = m.index; const hi = Math.min(html.length, m.index + 2000);
-            while (b < hi && html[b] !== "}") b++;
-            const o = html.slice(a, b + 1);
-            const q = o.match(/"(?:quality|label|res|resolution|height|format)"\s*:\s*"?([^",}]+)"?/i);
-            try { push(q ? q[1] : null, JSON.parse('"' + m[1] + '"')); } catch { push(q ? q[1] : null, m[1].replace(/\\\/+/g, "/")); }
-          }
-
-          // Generic URL scan for main video
-          const genericRe = /(https?:[^\"\'\s<>]+\.(?:mp4|m3u8|webm|mpd)[^\"\'\s<>]*)/gi;
-          let gm;
-          while ((gm = genericRe.exec(html))) {
-            push(null, gm[1]);
-          }
-
-          // Remote endpoint fallback
-          if (!Object.keys(out).length) {
-            const rm = html.match(/"videoUrl"\s*:\s*"([^"]*?\\?\/media\\?\/hls\\?\/[^"]*?)"/);
-            if (rm) {
-              let ru; try { ru = JSON.parse('"' + rm[1] + '"'); } catch { ru = rm[1].replace(/\\\/+/g, "/"); }
-              try {
-                const resp = await fetch(ru, { credentials: "include" });
-                const arr = await resp.json();
-                for (const it of (Array.isArray(arr) ? arr : [])) {
-                  push(it && (it.quality || it.label || it.res || it.height), it && it.videoUrl);
-                }
-                d.resolved = Object.keys(out).length;
-              } catch (e) { d.rerr = String(e).slice(0, 50); }
-            }
-          }
-
-          if (!d.duration) {
-            const durMatch = html.match(/"(?:video_duration|duration|length_seconds|videoDuration)"\s*:\s*"?(\d+(?:\.\d+)?|PT[^",\s]+)"?/i);
-            if (durMatch) d.duration = parseLocalDur(durMatch[1]);
-          }
-        } catch (e) { d.err = String(e).slice(0, 60); }
-
-        const heights = Object.keys(out).map(Number).sort((a, b) => b - a);
-        if (heights.length) {
-          d.mainUrl = out[heights[0]];
-        }
-
-        return { out, d };
-      },
+function mergePlayerSources(detSources, lr, pageUrl) {
+  const out = [...(detSources || [])];
+  const seen = new Set(out.map(s => s && s.url).filter(Boolean));
+  let origin = "";
+  if (pageUrl) { try { origin = new URL(pageUrl).origin; } catch {} }
+  const playerHdrs = pageUrl ? { Referer: pageUrl, Origin: origin } : {};
+  const added = [];
+  for (const pu of ((lr && lr.playerUrls) || [])) {
+    if (!pu || typeof pu !== "string" || !/^https?:\/\//i.test(pu) || seen.has(pu)) continue;
+    seen.add(pu);
+    added.push({
+      url: pu,
+      type: /\.m3u8/i.test(pu) ? "hls" : (/\.mpd/i.test(pu) ? "dash" : "file"),
+      canonical: true,
+      headers: playerHdrs,
+      duration: (lr && lr.duration) || 0,
     });
-    const r = (res && res[0] && res[0].result) || {};
-    return {
-      ladder: r.out || {},
-      diag: Object.assign(diag, r.d || {}),
-      duration: (r.d && r.d.duration) || 0,
-      title: (r.d && r.d.title) || "",
-      poster: (r.d && r.d.poster) || "",
-      mainUrl: (r.d && r.d.mainUrl) || ""
-    };
-  } catch (e) { diag.execErr = String(e).slice(0, 80); return { ladder: {}, diag }; }
+  }
+  // Prepend player/canonical streams so they take priority over noisy thumbnail or secondary requests
+  return [...added, ...out];
 }
 
 async function loadQualities() {
   qCtx.quality.matrix = []; qCtx.quality.qualities = [];   // keep the picked value across stop/re-cast
   setPickQSpin(true);                                      // show it's loading so the menu isn't opened empty
+  let resolvedLad = {};
+  let currentTabId = null;
   try {
     let body = "url=" + encodeURIComponent(activeUrl || "");
     if (!activeUrl || !isSupported(activeUrl)) {
-      // not a streamlink-resolvable page: read the sniffed HLS sources; the helper finds the master among
-      // them and lists its variants, plus reads any full ladder the watch page inlines in its HTML.
+      // not a streamlink-resolvable page: read the sniffed HLS/player sources & page ladder
       const tb = await activeTab();
-      // The sniffed sources and the page-ladder read are independent; run them together so the page scan
-      // overlaps the background wakeup instead of stacking in series.
-      const [det, lr] = await Promise.all([
+      currentTabId = tb.id;
+      const [det, lr, pm] = await Promise.all([
         browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null),
-        readPageLadder(tb.id),                    // the full ladder read straight from the loaded page
+        readPageLadder(tb.id),                    // the full ladder & player sources from MAIN world
+        readPageMedia(tb.id).catch(() => null),
       ]);
-      // instant: the background precomputes this tab's qualities as the page plays, so show that cached
-      // list right away (like the already-warm device list). The refresh below still runs so a rendition
-      // that appeared after the precompute lands too.
       const pc = det && det.qualities;
       if (pc && (pc.qualities || []).length) {
         qCtx.quality.qualities = [...pc.qualities].sort((a, b) => qualityRank(b) - qualityRank(a));
         qCtx.quality.matrix = pc.matrix || [];
+        qCtx.quality.renditions = pc.renditions || [];
+        if (pc.ladder && typeof pc.ladder === "object" && Object.keys(pc.ladder).length) {
+          qCtx.quality.ladder = pc.ladder;
+          qCtx.quality.ladderForUrl = activeUrl || "";
+          resolvedLad = pc.ladder;
+        }
         if (!qValid("quality")) qCtx.quality.value = "best";
         qSyncTrig("quality"); qRefresh("quality"); setPickQSpin(false);
       }
-      const srcs = ((det && det.sources) || []);
+      const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
+      const rawSrcs = mergePlayerSources((det && det.sources) || [], lr, activeUrl);
       const lad = (lr && lr.ladder) || {};
+      if (!Object.keys(resolvedLad).length && !(lr && lr.downloadOnly && (lr.playerUrls || []).length)) {
+        resolvedLad = lad;
+      }
       const ladHeights = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
       const topLadUrl = ladHeights.length ? lad[ladHeights[0]] : "";
-      if (!srcs.length && !ladHeights.length) {
-        body = "url=" + encodeURIComponent(activeUrl || "");
-      } else {
-        const primary = srcs[0] || {};
-        const hs = {};   // Referer/Origin/UA that the host needs to serve the master (never the Cookie, in a URL)
-        for (const k of ["Referer", "Origin", "User-Agent"]) { const v = pickHeader(primary.headers, k); if (v) hs[k] = v; }
-        if (!hs["Referer"] && activeUrl) hs["Referer"] = activeUrl;
-        if (!hs["Origin"] && activeUrl) { try { hs["Origin"] = new URL(activeUrl).origin; } catch {} }
+      const nonPreviewSrcs = rawSrcs.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
+      const srcs = (nonPreviewSrcs.length || ladHeights.length) ? nonPreviewSrcs : rawSrcs;
+      const hasVideoSignal = !!(srcs.length || ladHeights.length || (lr && ((lr.playerUrls || []).length || (lr.diag && lr.diag.hits > 0))) || (pm && (pm.url || pm.currentSrc)));
+      const hs = {};   // Referer/Origin/UA that the host needs to serve the master (never the Cookie, in a URL)
+      const primary = srcs[0] || {};
+      for (const k of ["Referer", "Origin", "User-Agent"]) { const v = pickHeader(primary.headers, k); if (v) hs[k] = v; }
+      if (!hs["Referer"] && activeUrl) hs["Referer"] = activeUrl;
+      if (!hs["Origin"] && activeUrl) { try { hs["Origin"] = new URL(activeUrl).origin; } catch {} }
 
-        let primaryUrl = primary.url;
-        if (!primaryUrl || (topLadUrl && qualityRank(topLadUrl) > qualityRank(primaryUrl))) {
-          primaryUrl = topLadUrl || primaryUrl || activeUrl || "";
-        }
-        const allUrls = [...new Set([...(srcs.map(s => s.url)), ...Object.values(lad)])].filter(Boolean);
-        body = "url=" + encodeURIComponent(primaryUrl)
-             + "&h=" + encodeURIComponent(JSON.stringify(hs))
-             + "&urls=" + encodeURIComponent(JSON.stringify(allUrls))
-             + "&ladder=" + encodeURIComponent(JSON.stringify(lad))
-             + "&ldiag=" + encodeURIComponent(JSON.stringify((lr && lr.diag) || {}));
+      let primaryUrl = primary.url || "";
+      if (!primaryUrl || (topLadUrl && !(lr && lr.downloadOnly) && qualityRank(topLadUrl) > qualityRank(primaryUrl))) {
+        primaryUrl = topLadUrl || primaryUrl || activeUrl || "";
       }
+      const allUrls = [...new Set([...(srcs.map(s => s.url)), ...Object.values(lad)])].filter(Boolean);
+      body = "url=" + encodeURIComponent(primaryUrl)
+           + "&page_url=" + encodeURIComponent(activeUrl || "")
+           + "&h=" + encodeURIComponent(JSON.stringify(hs))
+           + "&urls=" + encodeURIComponent(JSON.stringify(allUrls))
+           + "&ladder=" + encodeURIComponent(JSON.stringify(lad))
+           + "&ladder_download=" + (lr && lr.downloadOnly ? "1" : "0")
+           + "&has_video=" + (hasVideoSignal ? "1" : "0")
+           + "&ldiag=" + encodeURIComponent(JSON.stringify((lr && lr.diag) || {}));
     }
     let res;
     try { res = await call("/qualities", { method: "POST", body: body + qDevParams() }); }
@@ -2199,10 +2496,28 @@ async function loadQualities() {
     qCtx.quality.matrix = res.matrix || [];
     qCtx.quality.qualities = [...(res.qualities || [])].sort((a, b) => qualityRank(b) - qualityRank(a));
     qCtx.quality.renditions = res.renditions || [];
+    if (res.ladder && typeof res.ladder === "object") {
+      qCtx.quality.ladder = res.ladder;
+      qCtx.quality.ladderForUrl = activeUrl || "";
+      resolvedLad = res.ladder;
+    } else if (!Object.keys(qCtx.quality.ladder || {}).length && Object.keys(resolvedLad).length) {
+      qCtx.quality.ladder = resolvedLad;
+      qCtx.quality.ladderForUrl = activeUrl || "";
+    }
     if (!qValid("quality")) qCtx.quality.value = "best";     // the pick isn't offered by this source
     qSyncTrig("quality");
     qRefresh("quality");
-    updateSourceStatus();
+    if (activeUrl && Object.keys(resolvedLad).length) {
+      await browser.runtime.sendMessage({
+        cmd: "updateLibraryLadder",
+        tabId: currentTabId,
+        page: activeUrl,
+        ladder: resolvedLad,
+        qualities: qCtx.quality.qualities,
+      }).catch(() => {});
+      renderLibrary();
+    }
+    updateSourceStatus({ fromLoadQualities: true });
   } finally {
     setPickQSpin(false);
   }
@@ -2238,7 +2553,8 @@ async function detectedHlsSources(tabId) {
   } catch { return []; }
 }
 // live "source detected" indicator & detected media card
-async function updateSourceStatus() {
+async function updateSourceStatus(opts = {}) {
+  const fromLoadQualities = !!(opts && opts.fromLoadQualities);
   const card = $("detectedCard");
   const st = $("status");
   const tb = await activeTab();
@@ -2248,17 +2564,25 @@ async function updateSourceStatus() {
     if (st) st.textContent = "";
     return;
   }
+  if (url !== lastDetectedTabUrl) {
+    resetDetectedState(url);
+  }
   const supported = isSupported(url);
   const hasPerm = await hasDetectPermission();
-  const [det, pm] = await Promise.all([
+  const [det, pm, lr] = await Promise.all([
     (supported || !hasPerm) ? Promise.resolve(null) : browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null),
     readPageMedia(tb.id).catch(() => null),
+    !supported ? readPageLadder(tb.id).catch(() => null) : Promise.resolve(null),
   ]);
 
-  const allSources = (det && det.sources) || [];
+  const rawSources = mergePlayerSources((det && det.sources) || [], lr, url);
+  const nonPrevSrcs = rawSources.filter(s => s && (s.type !== "file" || !isPreviewOrTrailer(s.url)));
+  const allSources = nonPrevSrcs.length ? nonPrevSrcs : rawSources;
   const primarySrc = allSources[0] || null;
 
-  let mediaUrl = (primarySrc && primarySrc.url) || (pm && pm.currentSrc) || (pm && pm.url) || "";
+  const pmCurr = (pm && isHttpUrl(pm.currentSrc) && !isPreviewOrTrailer(pm.currentSrc)) ? pm.currentSrc : "";
+  const pmUrl = (pm && isHttpUrl(pm.url) && !isPreviewOrTrailer(pm.url)) ? pm.url : "";
+  let mediaUrl = (primarySrc && isHttpUrl(primarySrc.url) ? primarySrc.url : "") || pmCurr || pmUrl || "";
   let fmt = (primarySrc && primarySrc.type) ? primarySrc.type.toUpperCase() : "";
   if (!fmt && mediaUrl) {
     if (/\.m3u8/i.test(mediaUrl)) fmt = "HLS";
@@ -2268,21 +2592,17 @@ async function updateSourceStatus() {
     else fmt = "STREAM";
   }
 
-  // If no media sniffed or in DOM, or to discover higher quality rungs, check ladder
   let ladderHeights = [];
-  let lr = null;
+  let effectiveLad = {};
   if (!supported) {
     try {
-      lr = await readPageLadder(tb.id);
-      const lad = lr && lr.ladder;
-      if (lad) {
-        ladderHeights = Object.keys(lad).map(Number).sort((a, b) => qualityScore(`${b}p`, cachedPrefOrder) - qualityScore(`${a}p`, cachedPrefOrder));
-        if (ladderHeights.length) {
-          const topLadderUrl = lad[ladderHeights[0]];
-          if (!mediaUrl || qualityScore(ladderHeights[0], cachedPrefOrder) > qualityScore(mediaUrl, cachedPrefOrder)) {
-            mediaUrl = topLadderUrl;
-            fmt = /\.m3u8/i.test(mediaUrl) ? "HLS" : "MP4";
-          }
+      effectiveLad = effectivePageLadder(lr, url);
+      ladderHeights = Object.keys(effectiveLad).map(Number).sort((a, b) => qualityScore(`${b}p`, cachedPrefOrder) - qualityScore(`${a}p`, cachedPrefOrder));
+      if (ladderHeights.length) {
+        const topLadderUrl = effectiveLad[ladderHeights[0]];
+        if (!mediaUrl || (qCtx.quality && qCtx.quality.ladderForUrl === url) || qualityScore(ladderHeights[0], cachedPrefOrder) > qualityScore(mediaUrl, cachedPrefOrder)) {
+          mediaUrl = topLadderUrl;
+          fmt = /\.m3u8/i.test(mediaUrl) ? "HLS" : "MP4";
         }
       }
     } catch {}
@@ -2356,8 +2676,8 @@ async function updateSourceStatus() {
   if (dur > 0) lastDetectedDur = dur;
   else if (!dur && lastDetectedDur && lastDetectedUrl === mediaUrl) dur = lastDetectedDur;
 
-  // Detect quality switch in the tab's player!
-  if (lastDetectedUrl && mediaUrl && (mediaUrl !== lastDetectedUrl || (resBadge && resBadge !== lastDetectedResBadge))) {
+  // Detect quality switch in the tab's player (skip when loadQualities itself refreshed verified URLs)
+  if (!fromLoadQualities && lastDetectedUrl && mediaUrl && (mediaUrl !== lastDetectedUrl || (resBadge && resBadge !== lastDetectedResBadge))) {
     const hint = resBadge ? `${resBadge}${dimStr ? ` (${dimStr})` : ""}` : (dimStr || "new quality");
     notify("⚡ Quality switched to " + hint, "info");
     loadQualities();
@@ -2414,7 +2734,47 @@ async function updateSourceStatus() {
         }
       }
 
+      const pillsEl = $("detectedQualPills");
+      if (pillsEl) {
+        if (qualList.length > 0) {
+          const pickedQ = (qCtx.quality && qCtx.quality.value) || "best";
+          const pillSig = qualList.join(",") + "|" + (bestQual || "");
+          if (pillsEl.dataset.sig !== pillSig || pillsEl.children.length !== qualList.length) {
+            pillsEl.replaceChildren();
+            pillsEl.dataset.sig = pillSig;
+            for (const q of qualList) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.dataset.q = q;
+              if (q === bestQual) btn.dataset.best = "1";
+              btn.className = "detected-qpill";
+              btn.textContent = formatQualityTag(q);
+              btn.title = `Select ${formatQualityTag(q)}`;
+              btn.addEventListener("click", () => {
+                qCtx.quality.value = q;
+                qSyncTrig("quality");
+                qRefresh("quality");
+                pillsEl.querySelectorAll(".detected-qpill").forEach(el => el.classList.remove("active"));
+                btn.classList.add("active");
+              });
+              pillsEl.appendChild(btn);
+            }
+          }
+          for (const el of pillsEl.querySelectorAll(".detected-qpill")) {
+            const q = el.dataset.q || "";
+            const active = pickedQ === q || (pickedQ === "best" && q === bestQual);
+            el.classList.toggle("active", active);
+          }
+          pillsEl.hidden = false;
+        } else {
+          pillsEl.replaceChildren();
+          pillsEl.dataset.sig = "";
+          pillsEl.hidden = true;
+        }
+      }
+
       card.hidden = false;
+      if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = false;
       if (st) st.textContent = "";
       qSyncTrig("quality");
       if (mediaUrl) {
@@ -2427,7 +2787,7 @@ async function updateSourceStatus() {
           dur: dur,
           res: resBadge,
           fmt: fmt,
-          ladder: (lr && lr.ladder) || {}
+          ladder: effectiveLad
         }).then(() => { renderLibrary(); }).catch(() => {});
       }
       return;
@@ -2435,6 +2795,7 @@ async function updateSourceStatus() {
   }
 
   if (card) card.hidden = true;
+  if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = true;
   if (!supported && hasPerm && st) {
     st.textContent = primarySrc ? `${t("sourceDetected")} (${primarySrc.type.toUpperCase()})` : t("sourceNone");
   } else if (st) {
@@ -2495,18 +2856,23 @@ async function readPageMedia(tabId) {
     // The address comes from the largest element with an ordinary one. The position comes from
     // the element that is playing, else the largest: a page that moves between a broadcast and a
     // recording of it can keep both elements around, the same size, the idle one at zero.
-    let best = "", bestArea = -1, blobOnly = false, bestT = 0, bestD = 0, el = null, elScore = -1;
+    let best = "", bestArea = -1, bestPrev = "", bestPrevArea = -1, blobOnly = false, bestT = 0, bestD = 0, el = null, elScore = -1;
+    const isPrevSrc = (u) => /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(String(u || ""));
     for (const v of document.querySelectorAll("video")) {
       const srcEl = v.querySelector("source");
       const s = v.currentSrc || v.src || (srcEl && srcEl.src) || "";
       const vw = v.videoWidth || 0, vh = v.videoHeight || 0;
       const a = (vw || v.clientWidth || 0) * (vh || v.clientHeight || 0);
+      const dur = (isFinite(v.duration) && v.duration > 0 && v.duration < 1e7) ? v.duration : 0;
       if (/^https?:\/\//i.test(s)) {
-        if (a > bestArea) { bestArea = a; best = s; }
+        if (!isPrevSrc(s) && !v.closest("a")) {
+          if (a > bestArea) { bestArea = a; best = s; }
+        } else {
+          if (a > bestPrevArea) { bestPrevArea = a; bestPrev = s; }
+        }
       } else if (s) {
         blobOnly = true;                       // a MediaSource src still reports a usable position
       }
-      const dur = (isFinite(v.duration) && v.duration > 0 && v.duration < 1e7) ? v.duration : 0;
       const score = (!v.paused && v.readyState >= 2 ? 1e12 : 0) + a;
       if (score > elScore) {
         elScore = score; el = v; bestT = v.currentTime || 0;
@@ -2514,6 +2880,9 @@ async function readPageMedia(tabId) {
       } else if (!bestD && dur > 0) {
         bestD = dur;
       }
+    }
+    if (!best && bestPrev && !blobOnly && !(bestD >= 60)) {
+      best = bestPrev;
     }
     if (!best) {
       const dl8 = document.querySelector("dl8-video");
@@ -2716,7 +3085,8 @@ async function readPageMedia(tabId) {
     if (el) {
       bestVw = el.videoWidth || 0;
       bestVh = el.videoHeight || 0;
-      bestCurrSrc = el.currentSrc || el.src || "";
+      const rawCurr = el.currentSrc || el.src || "";
+      bestCurrSrc = /^https?:\/\//i.test(rawCurr) ? rawCurr : "";
     }
     if (!bestVh && best) {
       const um = String(best).match(/(?:[_\W]|^)(8k|6k|5k|4k|2k|uhd|fhd|hd|sd|4320p?|3160p?|2880p?|2160p?|1440p?|1080p?|720p?|480p?)(?:[_\W]|$)/i);
@@ -2856,10 +3226,14 @@ async function castCurrentTab(over) {
     // unknown site -> use the media the background sniffer captured or page ladder rungs. Prefer the HLS sources;
     // fall back to direct file or discovered ladder rendition.
     const det = await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null);
-    const hls = ((det && det.sources) || []).filter(s => s.type === "hls");
-    let src = hls[0] || (det && det.sources && det.sources[0]) || null;
+    const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
     const lr = await readPageLadder(tb.id).catch(() => ({ ladder: {} }));
-    const lad = (lr && lr.ladder) || {};
+    const allSources = mergePlayerSources((det && det.sources) || [], lr, url);
+    const hls = allSources.filter(s => s.type === "hls");
+    const nonPreview = allSources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
+    const canonicalSrc = allSources.find(s => s.canonical) || null;
+    let src = canonicalSrc || hls[0] || nonPreview[0] || allSources[0] || null;
+    const lad = effectivePageLadder(lr, url);
     const hs = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
     if (hs.length) {
       ladder = JSON.stringify(lad);
@@ -2867,11 +3241,11 @@ async function castCurrentTab(over) {
       const pickedH = pickedQ ? qualityRank(pickedQ) : 0;
       if (pickedH && lad[pickedH]) {
         media = lad[pickedH];
-      } else if (!src || qualityScore(hs[0], cachedPrefOrder) > qualityScore(src.url, cachedPrefOrder)) {
+      } else if (!src || (src.type === "file" && isPreviewUrl(src.url)) || qualityScore(hs[0], cachedPrefOrder) > qualityScore(src.url, cachedPrefOrder)) {
         media = lad[hs[0]];
       }
     }
-    if (!media && src) {
+    if (!media && src && !(src.type === "file" && isPreviewUrl(src.url) && !src.canonical)) {
       media = src.url;
     }
     if (!headers && src && src.headers && Object.keys(src.headers).length) {
@@ -2883,9 +3257,9 @@ async function castCurrentTab(over) {
     if (!media) {
       const el = await readPageMedia(tb.id);
       pageImage = el.og || "";
-      if (el.url) media = el.url;
+      if (el.url && !isPreviewUrl(el.url)) media = el.url;
     }
-    if (!media) {
+    if (!media && !(src && src.type === "file" && isPreviewUrl(src.url))) {
       castEnabled();
       notify(tOr("noSourceFound", "No video source detected yet (start playing the video if needed)"));
       return;
@@ -2984,7 +3358,240 @@ async function stopCast() {
   await showPicker();
 }
 
-async function playInExtension(mediaUrl, title, resBadge, headers, candidateSources) {
+function isDirectBrowserMedia(u) {
+  if (!isHttpUrl(u)) return false;
+  const path = String(u).split("?")[0].toLowerCase();
+  return /\.(?:mp4|webm|m4v|mov|ogg|ogv)$/i.test(path);
+}
+
+function pickPlayableExtensionUrl(mediaUrl, candidateSources) {
+  const vid = $("extPlayer");
+  const nativeHls = !!(vid && typeof vid.canPlayType === "function" && (
+    vid.canPlayType("application/vnd.apple.mpegurl") || vid.canPlayType("application/x-mpegURL")
+  ));
+  const cleanPrimary = isHttpUrl(mediaUrl) ? normalizeMediaUrl(mediaUrl) : "";
+  if (cleanPrimary && (nativeHls || !isHlsPlaylist(cleanPrimary))) {
+    return cleanPrimary;
+  }
+  const cands = [];
+  if (Array.isArray(candidateSources)) {
+    for (const s of candidateSources) {
+      const raw = (s && typeof s === "object") ? s.url : s;
+      if (isHttpUrl(raw)) cands.push(normalizeMediaUrl(raw));
+    }
+  }
+  if (!nativeHls) {
+    const directCands = cands.filter(u => isDirectBrowserMedia(u) && !isPreviewOrTrailer(u));
+    if (directCands.length) {
+      directCands.sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
+      return directCands[0];
+    }
+  }
+  return cleanPrimary || cands[0] || "";
+}
+
+let extCombinedState = null;
+
+function formatExtClock(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = n => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+}
+
+async function buildExtensionPreviewSrc(mediaUrl, pageUrl, headers, candidateSources, startSec = 0, fallbackDummy = false) {
+  let streamSrc = mediaUrl;
+  const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
+  if (tok && mediaUrl && !mediaUrl.includes("127.0.0.1")) {
+    const q = new URLSearchParams();
+    q.set("url", mediaUrl);
+    q.set("token", tok);
+    q.set("preview", "1");
+    if (pageUrl) q.set("page_url", pageUrl);
+    if (headers && Object.keys(headers).length > 0) q.set("headers", JSON.stringify(headers));
+    if (startSec > 0) q.set("t", String(Math.round(startSec * 100) / 100));
+    if (fallbackDummy) q.set("fallback_dummy", "1");
+    if (Array.isArray(candidateSources) && candidateSources.length > 0) {
+      const cUrls = candidateSources
+        .map(s => (s && s.url) ? normalizeMediaUrl(s.url) : normalizeMediaUrl(s))
+        .filter(u => isHttpUrl(u))
+        .slice(0, 10);
+      if (cUrls.length > 0) q.set("medias", JSON.stringify(cUrls));
+    }
+    streamSrc = `${CONTROL}/stream?${q.toString()}`;
+  }
+  return { streamSrc, tok };
+}
+
+async function playQueueInExtension(startGlobalSec = 0) {
+  if (!Array.isArray(castQueue) || castQueue.length === 0) {
+    notify(t("queueEmpty") || "Queue is empty", "err");
+    return;
+  }
+  const box = $("extPlayerBox");
+  const vid = $("extPlayer");
+  const cBar = $("extCombinedBar");
+  const tEl = $("extPlayerTitle");
+  const bEl = $("extPlayerBadge");
+  const nEl = $("extPlayerNote");
+  const seekEl = $("extCombinedSeek");
+  const chEl = $("extCombinedChapter");
+  const tmEl = $("extCombinedTime");
+  const prevBtn = $("extCombinedPrev");
+  const nextBtn = $("extCombinedNext");
+  if (!box || !vid) return;
+
+  let curStart = 0;
+  const slots = castQueue.map((it, idx) => {
+    const dur = (Number(it.duration) > 0) ? Number(it.duration) : 30;
+    const picked = pickPlayableExtensionUrl(it.media || it.url, it.medias) || normalizeMediaUrl(it.media || it.url || "");
+    const slot = {
+      idx,
+      title: it.title || `Video ${idx + 1}`,
+      mediaUrl: picked,
+      pageUrl: isHttpUrl(it.url) ? it.url : "",
+      headers: it.headers || {},
+      medias: it.medias || [],
+      resBadge: resolveQueueItemQuality(it),
+      start: curStart,
+      dur,
+      end: curStart + dur,
+    };
+    curStart += dur;
+    return slot;
+  });
+  const totalDur = Math.max(1, curStart);
+  const state = {
+    slots,
+    totalDur,
+    curIdx: -1,
+    isDummy: false,
+    userScrubbing: false,
+    seekBaseLocal: 0,
+  };
+  extCombinedState = state;
+
+  box.hidden = false;
+  if (cBar) cBar.hidden = false;
+  if (seekEl) {
+    seekEl.min = "0";
+    seekEl.max = String(Math.round(totalDur));
+    seekEl.value = String(Math.round(startGlobalSec));
+  }
+
+  const updateReadout = (gSec) => {
+    const clamped = Math.max(0, Math.min(totalDur, gSec));
+    if (tmEl) tmEl.textContent = `${formatExtClock(clamped)} / ${formatExtClock(totalDur)}`;
+    if (seekEl && !state.userScrubbing) seekEl.value = String(Math.round(clamped));
+  };
+
+  const loadSlotAt = async (idx, localSec = 0) => {
+    if (extCombinedState !== state) return;
+    if (idx < 0 || idx >= state.slots.length) return;
+    const slot = state.slots[idx];
+    const cleanLocal = Math.max(0, Math.min(localSec, Math.max(0, slot.dur - 0.5)));
+    const sameLoaded = (state.curIdx === idx && !state.isDummy && !isHlsPlaylist(slot.mediaUrl) && vid.src);
+    if (sameLoaded && vid.readyState >= 1) {
+      try {
+        vid.currentTime = cleanLocal;
+        updateReadout(slot.start + cleanLocal);
+        vid.play().catch(() => null);
+        return;
+      } catch {}
+    }
+
+    state.curIdx = idx;
+    state.isDummy = false;
+    state.seekBaseLocal = isHlsPlaylist(slot.mediaUrl) ? cleanLocal : 0;
+
+    if (tEl) tEl.textContent = `Appended Queue (${state.slots.length} videos)`;
+    if (bEl) { bEl.textContent = slot.resBadge || ""; bEl.hidden = !slot.resBadge; }
+    if (chEl) chEl.textContent = `Part ${idx + 1}/${state.slots.length} · ${slot.title}`;
+    if (prevBtn) prevBtn.disabled = idx <= 0;
+    if (nextBtn) nextBtn.disabled = idx >= state.slots.length - 1;
+    if (nEl) nEl.textContent = slot.mediaUrl ? "Loading part..." : "No source URL — playing white frame placeholder...";
+    updateReadout(slot.start + cleanLocal);
+
+    vid.onerror = null;
+    vid.onloadedmetadata = null;
+    vid.ontimeupdate = null;
+    vid.onended = null;
+    vid.pause();
+    vid.removeAttribute("src");
+    vid.load();
+
+    const playDummySlate = async (reason) => {
+      if (extCombinedState !== state || state.isDummy) return;
+      state.isDummy = true;
+      if (nEl) nEl.textContent = `Part ${idx + 1} unavailable (${reason}) — white frame placeholder`;
+      const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
+      vid.src = `${CONTROL}/stream?dummy=1&dur=5${tok ? "&token=" + encodeURIComponent(tok) : ""}`;
+      vid.play().catch(() => null);
+    };
+
+    vid.onloadedmetadata = () => {
+      if (extCombinedState !== state) return;
+      if (!state.isDummy && !isHlsPlaylist(slot.mediaUrl) && cleanLocal > 0.5) {
+        try { vid.currentTime = cleanLocal; } catch {}
+      }
+      if (nEl && nEl.textContent.startsWith("Loading")) nEl.textContent = "";
+    };
+    vid.ontimeupdate = () => {
+      if (extCombinedState !== state) return;
+      const gNow = slot.start + (state.isDummy ? cleanLocal : (state.seekBaseLocal + (vid.currentTime || 0)));
+      updateReadout(gNow);
+    };
+    vid.onended = () => {
+      if (extCombinedState !== state) return;
+      if (idx + 1 < state.slots.length) loadSlotAt(idx + 1, 0);
+      else if (nEl) nEl.textContent = "Reached end of appended video queue.";
+    };
+    vid.onerror = () => {
+      if (extCombinedState !== state) return;
+      if (!state.isDummy) playDummySlate("stream error");
+      else if (idx + 1 < state.slots.length) loadSlotAt(idx + 1, 0);
+    };
+
+    if (!slot.mediaUrl) {
+      await playDummySlate("missing media");
+      return;
+    }
+    const { streamSrc } = await buildExtensionPreviewSrc(
+      slot.mediaUrl, slot.pageUrl, slot.headers, slot.medias,
+      isHlsPlaylist(slot.mediaUrl) ? cleanLocal : 0, true
+    );
+    if (extCombinedState !== state) return;
+    vid.src = streamSrc;
+    vid.play().catch(() => {
+      if (nEl && !vid.error && !state.isDummy) nEl.textContent = "Click play on video controls to start.";
+    });
+  };
+
+  if (seekEl) {
+    seekEl.oninput = () => {
+      state.userScrubbing = true;
+      if (tmEl) tmEl.textContent = `${formatExtClock(Number(seekEl.value))} / ${formatExtClock(totalDur)}`;
+    };
+    seekEl.onchange = () => {
+      state.userScrubbing = false;
+      const tSec = Number(seekEl.value) || 0;
+      const found = state.slots.find(s => tSec >= s.start && tSec < s.end) || state.slots[state.slots.length - 1];
+      loadSlotAt(found.idx, Math.max(0, tSec - found.start));
+    };
+  }
+  if (prevBtn) prevBtn.onclick = () => { if (state.curIdx > 0) loadSlotAt(state.curIdx - 1, 0); };
+  if (nextBtn) nextBtn.onclick = () => { if (state.curIdx + 1 < state.slots.length) loadSlotAt(state.curIdx + 1, 0); };
+
+  const initSlot = slots.find(s => startGlobalSec >= s.start && startGlobalSec < s.end) || slots[0];
+  await loadSlotAt(initSlot.idx, Math.max(0, startGlobalSec - initSlot.start));
+}
+
+async function playInExtension(mediaUrl, title, resBadge, headers, candidateSources, pageUrl) {
+  extCombinedState = null;
+  const cBar = $("extCombinedBar");
+  if (cBar) cBar.hidden = true;
   const box = $("extPlayerBox");
   const vid = $("extPlayer");
   const tEl = $("extPlayerTitle");
@@ -2992,7 +3599,22 @@ async function playInExtension(mediaUrl, title, resBadge, headers, candidateSour
   const nEl = $("extPlayerNote");
   if (!box || !vid) return;
 
-  mediaUrl = normalizeMediaUrl(mediaUrl);
+  let resolvedTabUrl = isHttpUrl(pageUrl) ? pageUrl : "";
+  if (!resolvedTabUrl) {
+    try {
+      const tb = await activeTab();
+      if (tb && isHttpUrl(tb.url)) resolvedTabUrl = tb.url;
+    } catch {}
+  }
+
+  mediaUrl = isHttpUrl(mediaUrl) ? normalizeMediaUrl(mediaUrl) : "";
+  if (!mediaUrl && resolvedTabUrl) {
+    mediaUrl = resolvedTabUrl;
+  }
+  if (!mediaUrl) {
+    notify(t("noSourceFound") || "No playable media detected yet", "err");
+    return;
+  }
 
   if (tEl) tEl.textContent = title || "Media Preview";
   if (bEl) {
@@ -3002,41 +3624,49 @@ async function playInExtension(mediaUrl, title, resBadge, headers, candidateSour
   if (nEl) nEl.textContent = "";
 
   box.hidden = false;
+  vid.onerror = null;
+  vid.onloadedmetadata = null;
+  vid.ontimeupdate = null;
+  vid.onended = null;
   vid.pause();
   vid.removeAttribute("src");
   vid.load();
 
   let hdrs = headers;
   if (!hdrs || typeof hdrs !== "object" || Object.keys(hdrs).length === 0) {
-    try {
-      const tb = await activeTab();
-      if (tb && tb.url) {
-        hdrs = { Referer: tb.url, Origin: new URL(tb.url).origin };
-      }
-    } catch {}
+    if (resolvedTabUrl) {
+      try { hdrs = { Referer: resolvedTabUrl, Origin: new URL(resolvedTabUrl).origin }; } catch {}
+    }
   }
 
-  let streamSrc = mediaUrl;
-  const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
-  if (tok && mediaUrl && !mediaUrl.includes("127.0.0.1")) {
-    const q = new URLSearchParams();
-    q.set("url", mediaUrl);
-    q.set("token", tok);
-    if (hdrs && Object.keys(hdrs).length > 0) {
-      q.set("headers", JSON.stringify(hdrs));
-    }
-    if (Array.isArray(candidateSources) && candidateSources.length > 0) {
-      const cUrls = candidateSources.map(s => (s && s.url) ? normalizeMediaUrl(s.url) : normalizeMediaUrl(s)).filter(Boolean);
-      if (cUrls.length > 0) q.set("medias", JSON.stringify(cUrls));
-    }
-    streamSrc = `${CONTROL}/stream?${q.toString()}`;
+  const { streamSrc, tok } = await buildExtensionPreviewSrc(mediaUrl, resolvedTabUrl, hdrs, candidateSources, 0, false);
+  if (!tok && (isHlsPlaylist(mediaUrl) || mediaUrl === resolvedTabUrl)) {
+    if (nEl) nEl.textContent = t("needTokenHint") || "Helper token required to proxy this stream.";
   }
 
+  vid.onloadedmetadata = () => {
+    if (nEl && nEl.textContent.startsWith("Loading")) nEl.textContent = "";
+  };
+  vid.onerror = () => {
+    if (!nEl) return;
+    const errCode = vid.error ? vid.error.code : 0;
+    if (isHlsPlaylist(mediaUrl) || mediaUrl === resolvedTabUrl) {
+      nEl.textContent = "Preview failed to load in browser (HLS/resolved stream requires helper + ffmpeg). You can still cast directly to your device.";
+    } else if (errCode === 4) {
+      nEl.textContent = "Video format or codec not supported by browser preview. Cast directly to your device.";
+    } else {
+      nEl.textContent = "Playback error in extension preview. Try casting directly to your device.";
+    }
+  };
+
+  if (nEl && (isHlsPlaylist(mediaUrl) || mediaUrl === resolvedTabUrl)) {
+    nEl.textContent = "Loading stream preview via local helper...";
+  }
   vid.src = streamSrc;
   vid.play().catch(err => {
     console.warn("In-extension playback info:", err);
-    if (nEl) {
-      if (mediaUrl.includes(".m3u8")) {
+    if (nEl && !vid.error) {
+      if (isHlsPlaylist(mediaUrl)) {
         nEl.textContent = "HLS stream loaded. If browser playback fails, cast directly to your DLNA/Cast device.";
       } else {
         nEl.textContent = "Autoplay paused: click play on the video controls.";
@@ -3089,61 +3719,103 @@ async function updateTuneSiteQualDisplay() {
 
 $("detectedPlayBtn")?.addEventListener("click", async () => {
   const tb = await activeTab();
+  const tabUrl = (tb && isHttpUrl(tb.url)) ? tb.url : "";
   const det = tb && tb.id ? await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null) : null;
   const pm = tb && tb.id ? await readPageMedia(tb.id).catch(() => null) : null;
+  let lr = { ladder: {} };
+  let lad = {};
   let ladderSources = [];
   try {
-    const lr = tb && tb.id ? await readPageLadder(tb.id).catch(() => ({ ladder: {} })) : { ladder: {} };
-    const lad = (lr && lr.ladder) || {};
+    if (tb && tb.id && !isSupported(tabUrl)) {
+      lr = await readPageLadder(tb.id).catch(() => ({ ladder: {} }));
+    }
+    lad = effectivePageLadder(lr, tabUrl);
     const hs = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
-    ladderSources = hs.map(h => lad[h]).filter(Boolean);
+    ladderSources = hs.map(h => lad[h]).filter(u => isHttpUrl(u));
   } catch {}
 
-  const sources = (det && det.sources) || [];
+  const rawSources = mergePlayerSources(((det && det.sources) || []).filter(s => s && isHttpUrl(s.url)), lr, tabUrl);
+  const nonPreviewSources = rawSources.filter(s => s.type !== "file" || !isPreviewOrTrailer(s.url));
+  const sources = (nonPreviewSources.length || ladderSources.length) ? nonPreviewSources : rawSources;
   const main = libMain(sources);
-  let bestUrl = (main && main.url) || lastDetectedMediaUrl || lastDetectedUrl || (sources[0] && sources[0].url) || (pm && pm.currentSrc) || (pm && pm.url) || (ladderSources[0] || "");
-  if (ladderSources.length > 0 && (!bestUrl || qualityScore(ladderSources[0], cachedPrefOrder) > qualityScore(bestUrl, cachedPrefOrder))) {
-    bestUrl = ladderSources[0];
+  const allCandidates = [];
+  if (ladderSources.length > 0) {
+    for (const ls of ladderSources) {
+      if (ls && !allCandidates.some(c => (c.url || c) === ls)) allCandidates.push(ls);
+    }
+  } else if (sources.length > 0) {
+    allCandidates.push(...sources);
   }
-  const title = (det && det.title) || (pm && pm.title) || $("detectedName")?.textContent || "Detected Media";
-  const res = $("detectedResBadge")?.textContent || "";
 
-  let hdrs = (main && main.headers) || (sources[0] && sources[0].headers) || {};
+  const cachedUrl = (tabUrl && tabUrl === lastDetectedTabUrl)
+    ? ((isHttpUrl(lastDetectedMediaUrl) && !isPreviewOrTrailer(lastDetectedMediaUrl) && lastDetectedMediaUrl) ||
+       (isHttpUrl(lastDetectedUrl) && !isPreviewOrTrailer(lastDetectedUrl) && lastDetectedUrl) || "")
+    : "";
+  const pmCurr = (pm && isHttpUrl(pm.currentSrc) && !isPreviewOrTrailer(pm.currentSrc)) ? pm.currentSrc : "";
+  const pmUrl = (pm && isHttpUrl(pm.url) && !isPreviewOrTrailer(pm.url)) ? pm.url : "";
+
+  const pickedQ = (qCtx.quality && qCtx.quality.value) || "best";
+  const pickedH = pickedQ && pickedQ !== "best" && pickedQ !== "auto" ? qualityRank(pickedQ) : 0;
+
+  let bestUrl = "";
+  if (pickedH && lad[pickedH] && isHttpUrl(lad[pickedH])) {
+    bestUrl = lad[pickedH];
+  } else if (ladderSources.length > 0) {
+    bestUrl = ladderSources[0];
+  } else {
+    bestUrl = (main && main.url)
+      || cachedUrl
+      || (sources[0] && sources[0].url)
+      || pmCurr
+      || pmUrl
+      || "";
+  }
+  bestUrl = pickPlayableExtensionUrl(bestUrl, allCandidates);
+  if (!bestUrl && tabUrl) {
+    bestUrl = tabUrl;
+  }
+
+  const title = (det && det.title) || (pm && pm.title) || (tb && tb.title) || $("detectedName")?.textContent || "Detected Media";
+  const res = (pickedQ && pickedQ !== "best") ? formatQualityTag(pickedQ) : ($("detectedResBadge")?.textContent || "");
+
+  let hdrs = (main && main.headers) || (sources[0] && sources[0].headers) || (rawSources[0] && rawSources[0].headers) || {};
   if (!hdrs || typeof hdrs !== "object") hdrs = {};
   else hdrs = Object.assign({}, hdrs);
 
-  if (tb && tb.url) {
+  if (tabUrl) {
     if (!hdrs.Referer && !hdrs.referer) {
-      try { hdrs.Referer = tb.url; } catch {}
+      try { hdrs.Referer = tabUrl; } catch {}
     }
     if (!hdrs.Origin && !hdrs.origin) {
-      try { hdrs.Origin = new URL(tb.url).origin; } catch {}
+      try { hdrs.Origin = new URL(tabUrl).origin; } catch {}
     }
-  }
-
-  const allCandidates = [];
-  if (sources.length > 0) allCandidates.push(...sources);
-  for (const ls of ladderSources) {
-    if (ls && !allCandidates.some(c => (c.url || c) === ls)) allCandidates.push(ls);
   }
 
   if (bestUrl) {
     bestUrl = normalizeMediaUrl(bestUrl);
-    playInExtension(bestUrl, title, res, hdrs, allCandidates);
+    playInExtension(bestUrl, title, res, hdrs, allCandidates, tabUrl);
   } else {
     notify(t("noSourceFound") || "No playable media detected yet", "err");
   }
 });
 $("extPlayerClose")?.addEventListener("click", () => {
+  extCombinedState = null;
+  const cBar = $("extCombinedBar");
+  if (cBar) cBar.hidden = true;
   const box = $("extPlayerBox");
   const vid = $("extPlayer");
   if (vid) {
+    vid.onerror = null;
+    vid.onloadedmetadata = null;
+    vid.ontimeupdate = null;
+    vid.onended = null;
     vid.pause();
     vid.removeAttribute("src");
     vid.load();
   }
   if (box) box.hidden = true;
 });
+$("playQueueBtn")?.addEventListener("click", () => playQueueInExtension(0));
 $("playPauseBtn")?.addEventListener("click", togglePlayPause);
 
 $("castBtn").addEventListener("click", castCurrentTab);
@@ -3155,6 +3827,39 @@ $("appendCurrentBtn")?.addEventListener("click", () => castCurrentTab({ append: 
 $("addToQueueBtn")?.addEventListener("click", addToQueue);
 $("castQueueBtn")?.addEventListener("click", castQueueVideos);
 $("clearQueueBtn")?.addEventListener("click", clearQueue);
+$("savedPlaylistSelect")?.addEventListener("change", (e) => {
+  activePlaylistId = e.target.value || "";
+  const actions = $("savedPlaylistActions");
+  if (actions) actions.hidden = !activePlaylistId;
+  cacheSavedPlaylistsLocal();
+});
+$("newPlaylistBtn")?.addEventListener("click", () => openPlaylistNamePrompt("new"));
+$("saveQueuePlaylistBtn")?.addEventListener("click", () => openPlaylistNamePrompt("save"));
+$("renameSavedPlaylistBtn")?.addEventListener("click", () => openPlaylistNamePrompt("rename"));
+$("playlistNameConfirmBtn")?.addEventListener("click", () => confirmPlaylistNamePrompt(false));
+$("playlistNameOverwriteBtn")?.addEventListener("click", () => confirmPlaylistNamePrompt(true));
+$("playlistNameCancelBtn")?.addEventListener("click", closePlaylistNamePrompt);
+$("playlistNameInput")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); confirmPlaylistNamePrompt(false); }
+  else if (e.key === "Escape") { e.preventDefault(); closePlaylistNamePrompt(); }
+});
+$("loadSavedPlaylistBtn")?.addEventListener("click", () => loadSavedPlaylistIntoQueue(activePlaylistId, false));
+$("castSavedPlaylistBtn")?.addEventListener("click", () => loadSavedPlaylistIntoQueue(activePlaylistId, true));
+$("deleteSavedPlaylistBtn")?.addEventListener("click", deleteSelectedPlaylist);
+$("toggleImportPlaylistBtn")?.addEventListener("click", () => toggleImportPanel());
+$("playlistImportCancelBtn")?.addEventListener("click", () => toggleImportPanel(false));
+$("playlistImportSubmitBtn")?.addEventListener("click", importPlaylistsFromUI);
+$("playlistImportFile")?.addEventListener("change", async (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f && $("playlistImportText") && !$("playlistImportText").value.trim()) {
+    try { $("playlistImportText").value = await f.text(); } catch {}
+  }
+  if (f && $("playlistImportName") && !$("playlistImportName").value.trim()) {
+    $("playlistImportName").value = f.name.replace(/\.(?:json|m3u8?)$/i, "");
+  }
+});
+$("exportJsonPlaylistBtn")?.addEventListener("click", () => exportPlaylists("json"));
+$("exportM3uPlaylistBtn")?.addEventListener("click", () => exportPlaylists("m3u"));
 $("modeAppendBtn")?.addEventListener("click", () => setQueueAppendMode(true));
 $("modePlaylistBtn")?.addEventListener("click", () => setQueueAppendMode(false));
 $("castModeAppendBtn")?.addEventListener("click", () => setQueueAppendMode(true));
@@ -3998,12 +4703,15 @@ async function renderLibrary() {
     }
   }
 
-  // Deduplicate entries by normalized URL or matching title on the same site
+  // Deduplicate entries by normalized URL or matching title on the same site,
+  // and exclude the currently active tab (unless currently casting it) so the Current Tab card isn't duplicated.
+  const activeNorm = normPUrl(activeUrl);
   const seenUrls = new Set();
   const seenTitles = new Set();
   const deduped = [];
   for (const e of (lib || [])) {
     const np = normPUrl(e.page);
+    if (activeNorm && np === activeNorm && !(casting && e.page === playing)) continue;
     const site = siteOf(e.page);
     const tKey = (e.title && site) ? `${site}||${e.title}` : "";
     if (seenUrls.has(np)) continue;
@@ -4013,7 +4721,6 @@ async function renderLibrary() {
     deduped.push(e);
   }
 
-  sec.hidden = !(lib && lib.length);
   list.replaceChildren();
 
   let renderedCount = 0;
@@ -4030,9 +4737,13 @@ async function renderLibrary() {
     const row = qmk("div", "libitem" + (casting && e.page === playing ? " playing" : ""));
     const txt = qmk("div", "lt");
 
-    // Discover highest resolution among entry's sources and metadata
+    // Discover highest resolution among entry's ladder, sources, and metadata
     const quals = [];
     if (e.res) quals.push(e.res);
+    for (const h of Object.keys(e.ladder || {})) {
+      const n = Number(h);
+      if (n >= 240) quals.push(`${n}p`);
+    }
     for (const s of (e.sources || [])) {
       if (!s || !s.url) continue;
       const u = String(s.url);
@@ -4078,18 +4789,49 @@ async function renderLibrary() {
     txt.title = e.page;
     row.append(txt);
     if (!(casting && e.page === playing)) {
+      if (activeUrl && e.page && e.page.split("#")[0].split("?")[0] === activeUrl.split("#")[0].split("?")[0]) {
+        const ab = qmk("span", "lib-active-badge", "Active");
+        row.append(ab);
+      }
+      const lad = e.ladder || {};
+      const ladHeights = Object.keys(lad).map(Number).sort((a, b) => b - a);
+      let qSel = null;
+      if (ladHeights.length > 1) {
+        qSel = qmk("select", "lib-qsel");
+        qSel.style.cssText = "padding:2px 4px; font-size:10px; border-radius:4px; background:var(--card); color:var(--fg); border:1px solid var(--border);";
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "best";
+        const bestH = [...ladHeights].sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder))[0];
+        autoOpt.textContent = `Auto (${bestH >= 3840 ? "8K" : bestH >= 3000 ? "6K" : bestH >= 2500 ? "5K" : bestH >= 2000 ? "4K" : bestH >= 1400 ? "2K" : bestH + "p"})`;
+        qSel.append(autoOpt);
+        for (const h of ladHeights) {
+          const opt = document.createElement("option");
+          const lbl = h >= 3840 ? "8K" : h >= 3000 ? "6K" : h >= 2500 ? "5K" : h >= 2000 ? "4K" : h >= 1400 ? "2K" : h + "p";
+          opt.value = lbl;
+          opt.textContent = lbl;
+          qSel.append(opt);
+        }
+        row.append(qSel);
+      }
       const b = qmk("button", "", casting ? tOr("libCastInstead", "Cast instead") : tOr("libCast", "Cast"));
-      b.addEventListener("click", () => castLibraryEntry(e, b));
+      b.addEventListener("click", () => castLibraryEntry(e, b, qSel ? qSel.value : "best"));
       row.append(b);
       const pb = qmk("button", "lib-play-btn", "▶");
       pb.title = tOr("playInExt", "Play in Extension (Preview)");
       pb.style.cssText = "padding:4px 7px; font-size:11px; cursor:pointer;";
       pb.addEventListener("click", () => {
         const src = libMain(e.sources);
-        const targetUrl = (src && src.url) || (e.sources && e.sources[0] && e.sources[0].url);
+        const qVal = qSel ? qSel.value : "best";
+        const pickedH = qVal && qVal !== "best" && qVal !== "auto" ? qualityRank(qVal) : 0;
+        const ladOrdered = ladHeights.length ? [...ladHeights].sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder)) : [];
+        const chosenLadUrl = (pickedH && lad[pickedH]) ? lad[pickedH] : (ladOrdered.length ? lad[ladOrdered[0]] : "");
+        const candList = ladOrdered.length ? ladOrdered.map(h => lad[h]) : e.sources;
+        const rawTarget = chosenLadUrl || (src && src.url) || (e.sources && e.sources[0] && e.sources[0].url) || e.page;
+        const targetUrl = pickPlayableExtensionUrl(rawTarget, candList);
         if (targetUrl) {
           const hdrs = (src && src.headers) || (e.sources && e.sources[0] && e.sources[0].headers) || null;
-          playInExtension(targetUrl, e.title || e.page, bestRes, hdrs, e.sources);
+          const badge = (qVal && qVal !== "best") ? formatQualityTag(qVal) : bestRes;
+          playInExtension(targetUrl, e.title || e.page, badge, hdrs, candList, e.page);
         } else {
           notify(t("noSourceFound") || "No playable source found", "err");
         }
@@ -4097,7 +4839,7 @@ async function renderLibrary() {
       row.append(pb);
       const qb = qmk("button", "lib-plus-btn", "+");
       qb.title = tOr("addToQueue", "Add to Playlist / Queue");
-      qb.addEventListener("click", () => addLibraryEntryToQueue(e, qb));
+      qb.addEventListener("click", () => addLibraryEntryToQueue(e, qb, qSel ? qSel.value : "best"));
       row.append(qb);
     }
     const x = qmk("button", "lx", "×");
@@ -4111,6 +4853,9 @@ async function renderLibrary() {
     const emptyMsg = qmk("div", "muted", tOr("libAllTrailersHidden", "All detected clips hidden by duration filter"));
     emptyMsg.style.cssText = "padding:8px 0; font-size:11px; text-align:center;";
     list.append(emptyMsg);
+    sec.hidden = false;
+  } else {
+    sec.hidden = renderedCount === 0;
   }
 }
 $("libClear")?.addEventListener("click", async () => { await browser.runtime.sendMessage({ cmd: "forgetLibrary" }).catch(() => {}); renderLibrary(); });
@@ -4136,11 +4881,15 @@ async function libraryDevice() {
   }
   return selectedId && deviceMap.get(selectedId) && deviceMap.get(selectedId).device;
 }
-async function castLibraryEntry(e, btn) {
+async function castLibraryEntry(e, btn, quality = "best") {
   const dev = await libraryDevice();
   if (!dev) { notify(tOr("pickDeviceFirst", "Choose a device first"), "err"); return; }
   const src = libMain(e.sources);
-  if (!src) { notify(t("noSourceFound"), "err"); return; }
+  const lad = e.ladder || {};
+  const ladKeys = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
+  const pickedH = quality && quality !== "best" && quality !== "auto" ? qualityRank(quality) : 0;
+  const chosenUrl = (pickedH && lad[pickedH]) ? lad[pickedH] : (ladKeys.length ? lad[ladKeys[0]] : (src ? src.url : ""));
+  if (!chosenUrl) { notify(t("noSourceFound"), "err"); return; }
   let castOpts = {};
   try { castOpts = await browser.storage.local.get(["castMeta", "castOthers", "castAwake", "deviceProfile", "forceHls", "deliveryStrategy"]); } catch {}
   if (btn) btn.disabled = true;
@@ -4150,8 +4899,9 @@ async function castLibraryEntry(e, btn) {
   const body =
     `url=${encodeURIComponent(e.page)}&device=${encodeURIComponent(dev.host)}` +
     `&name=${encodeURIComponent(dev.name || dev.host)}&title=${encodeURIComponent(what)}` +
-    `&quality=best&kind=${encodeURIComponent(dev.kind || "dlna")}` +
-    `&media=${encodeURIComponent(src.url)}&headers=${encodeURIComponent(JSON.stringify(src.headers || {}))}` +
+    `&quality=${encodeURIComponent(quality || "best")}&kind=${encodeURIComponent(dev.kind || "dlna")}` +
+    `&media=${encodeURIComponent(chosenUrl)}&headers=${encodeURIComponent(JSON.stringify((src && src.headers) || {}))}` +
+    (Object.keys(lad).length ? `&ladder=${encodeURIComponent(JSON.stringify(lad))}` : ``) +
     (hls.length ? `&medias=${encodeURIComponent(JSON.stringify(hls.map(x => x.url)))}` : ``) +
     (castOpts.castMeta ? `&meta=1` : ``) +
     (castOpts.castOthers ? `&others=1` : ``) +

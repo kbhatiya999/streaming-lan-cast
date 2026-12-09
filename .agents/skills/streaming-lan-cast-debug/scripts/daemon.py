@@ -115,7 +115,13 @@ def cmd_restart(args):
     if not ping.get("ok"):
         print("Starting helper daemon in background...")
         py = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
-        subprocess.Popen([py, RUNTIME_HELPER, "--serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            [py, RUNTIME_HELPER, "--serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         time.sleep(1.2)
         ping = api_call("/ping")
     

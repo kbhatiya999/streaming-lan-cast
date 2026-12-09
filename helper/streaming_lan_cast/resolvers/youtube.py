@@ -29,7 +29,7 @@ def _resolve_youtube(page_url, caps=None, request="best", codecs="avc"):
         return None
     try:
         out = subprocess.run(cmd + ["-J", "--no-warnings", "--no-playlist", "--", page_url],
-                             capture_output=True, text=True, timeout=45, creationflags=NO_WINDOW)
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45, creationflags=NO_WINDOW)
         info = json.loads(out.stdout or "")
     except Exception as e:
         log(f"cast: yt-dlp resolve failed: {type(e).__name__}: {str(e)[:80]}")

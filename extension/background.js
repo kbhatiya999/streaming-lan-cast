@@ -13,7 +13,20 @@ if (typeof importScripts === "function") importScripts("browser-polyfill.js");
 // (helper/streaming-lan-cast-helper.py). That set is the security boundary; this must be a subset.
 const WANT = ["referer", "origin", "user-agent", "cookie"];
 
-const perTab = new Map();    // tabId -> Map(url -> {url, type, headers, ts})
+const perTab = new Map();    // tabId -> Map(url -> {url, type, headers, ts, pageUrl})
+const tabUrl = new Map();    // tabId -> normalized page URL (origin + pathname)
+const spaLadderTimer = new Map(); // tabId -> debounce timer for SPA route ladder scan
+
+function normalizePageUrl(u) {
+  if (!u || typeof u !== "string") return "";
+  try {
+    const p = new URL(u);
+    if (p.protocol !== "http:" && p.protocol !== "https:") return "";
+    return p.origin + p.pathname;
+  } catch {
+    return "";
+  }
+}
 const hdrStash = new Map();  // requestId -> {Referer, Origin, User-Agent, Cookie}
 const dirTab = new Map();    // stream directory -> owning tabId, learned from tab-attributed requests
 const orphanSrc = [];        // sources seen with no tabId (Worker context), held until their tab is known
@@ -257,7 +270,7 @@ function qualityScoreBg(str, prefOrder) {
 }
 
 function isPreviewOrTrailer(url) {
-  return /(?:preview|trailer|teaser|sample|short)/i.test(String(url || ""));
+  return /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(String(url || ""));
 }
 
 // The source a list entry casts (what castLibraryEntry picks): prefer full video, top quality, longer duration, HLS master
@@ -318,7 +331,12 @@ async function snapshotPage(tabId, force) {
       }
     }
 
-    const sources = [...m.values()].slice(-12);
+    const rawSources = [...m.values()].slice(-12);
+    const isPrevU = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
+    const nonPrevSources = rawSources.filter(s => s.type !== "file" || !isPrevU(s.url));
+    const lr = await readPageLadderBg(tabId).catch(() => ({ ladder: {} }));
+    const lad = (lr && lr.ladder) || {};
+    const sources = (nonPrevSources.length || Object.keys(lad).length) ? nonPrevSources : rawSources;
     const main = libMain(sources, prefOrder);
 
     // Compute best duration from tab probe, sources, or previous entry
@@ -353,6 +371,7 @@ async function snapshotPage(tabId, force) {
       ts: now,
       first: prev ? prev.first : now,
       sources,
+      ladder: lad,
       dur: finalDur,
       res: finalRes,
       size: finalSize,
@@ -446,6 +465,10 @@ const SEGMENT_PLAYLIST_RE = /^chunklist|(^|[_-])(seg|segment|frag|part)[_-]?\d|[
 function baseName(k) { return k.split("/").pop() || k; }
 function record(tabId, src) {
   if (tabId < 0) return;
+  if (src && !src.pageUrl) {
+    const ref = pickHeaderCI(src.headers, "Referer");
+    src.pageUrl = tabUrl.get(tabId) || normalizePageUrl(ref);
+  }
   let m = perTab.get(tabId);
   if (!m) { m = new Map(); perTab.set(tabId, m); }
   // Key by URL without its query string: a low-latency playlist is re-fetched constantly with a changing
@@ -525,17 +548,70 @@ async function readPageLadderBg(tabId) {
 
         let mainId = "";
 
-        const push = (q, u) => {
+        const assets = new Map();
+        const playerUrls = [];
+        const addPlayerUrl = (u) => {
+          if (u && typeof u === "string" && /^https?:\/\//i.test(u) && !playerUrls.includes(u)) {
+            playerUrls.push(u);
+          }
+        };
+        const _SLUG_STOP = new Set([
+          "video", "videos", "watch", "embed", "movie", "film", "original",
+          "free", "porn", "full", "with", "from", "this", "that",
+        ]);
+        const slugWords = (location.pathname || "")
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter(w => w.length >= 4 && !_SLUG_STOP.has(w));
+        const assetKeyOf = (cleanUrl) => {
+          const uuidM = cleanUrl.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+          if (uuidM) return "uuid:" + uuidM[1].toLowerCase();
+          let p = cleanUrl;
+          try { p = new URL(cleanUrl).pathname; } catch { p = cleanUrl.split("?")[0]; }
+          const codecTag = /(?:^|[._-])av1(?=[._-]|$)/i.test(p) ? ":av1" : "";
+          p = p.toLowerCase()
+            .replace(/\.(?:mp4|m3u8|webm|mpd|ts|m4s)$/i, "")
+            .replace(/\.(?:av1|h264|hevc|vp9)$/i, "")
+            .replace(/(?:^|[\/_-])(?:8k|6k|5k|4k|2k|uhd|fhd|hd|sd|4320p?|3160p?|3200p?|2880p?|2160p?|1440p?|1080p?|720p?|480p?|360p?|250p?|240p?|original|np|p)(?=$|[\/_-])/gi, "")
+            .replace(/[\/_-]+$/g, "");
+          return (p || cleanUrl.split("?")[0]) + codecTag;
+        };
+
+        const push = (q, u, isCan = false, isPlayer = false, isDownload = false) => {
           if (!u || typeof u !== "string") return;
           let clean = u.replace(/\\\/+/g, "/").replace(/\\"/g, "").replace(/&amp;/g, "&").trim();
+          if (/^(?:blob|data|mediasource):/i.test(clean)) return;
           clean = clean.replace(/\/+$/, ""); // Strip trailing slash (e.g. porntrex /.../3297971.mp4/)
           if (!/\.(?:mp4|m3u8|webm|mpd)(?:\?|\/|$)/i.test(clean)) return;
           const uuidInClean = clean.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
           if (mainId && uuidInClean && uuidInClean[1] !== mainId) return;
 
+          const isPreview = /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(clean);
+          const effPlayer = isPlayer && !isPreview;
+          const isAv1 = /(?:^|[._-])av1(?=[._-]|$)/i.test(clean.split("?")[0]);
+          const lowClean = clean.toLowerCase();
+          const slugHit = slugWords.length > 0 && slugWords.some(w => lowClean.includes(w));
+
+          const multiHeightMatches = clean.match(/\b(?:4320|3160|2880|2160|1440|1080|720|480|360|240)p?\b/gi) || [];
+          const isMasterManifest = /\.(?:m3u8|mpd)(?:\?|$)/i.test(clean) && (
+            multiHeightMatches.length > 1 ||
+            /(?:master|playlist|index)\.(?:m3u8|mpd)/i.test(clean) ||
+            (!q && multiHeightMatches.length === 0)
+          );
+          if (isMasterManifest) {
+            if (!isPreview && (effPlayer || (!isAv1 && (slugHit || !slugWords.length)))) {
+              addPlayerUrl(clean);
+              if (!d.mainUrl || /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(d.mainUrl)) {
+                d.mainUrl = clean;
+              }
+            }
+            return;
+          }
+          if (effPlayer) addPlayerUrl(clean);
+
           let h = null;
           if (typeof q === "number") h = q;
-          else if (typeof q === "string") {
+          else if (typeof q === "string" && !/^https?:\/\//i.test(q.trim())) {
             const s = q.trim().toLowerCase();
             if (s === "8k") h = 4320;
             else if (s === "6k") h = 3160;
@@ -549,13 +625,16 @@ async function readPageLadderBg(tabId) {
               const pm = s.match(/(\d{3,4})x(\d{3,4})/);
               if (pm) h = Math.min(parseInt(pm[1], 10), parseInt(pm[2], 10));
               else {
-                const m = s.match(/(\d{3,4})/);
-                if (m) h = parseInt(m[1], 10);
+                const m = s.match(/(\d{3,4})p?\b/i);
+                if (m) {
+                  const candH = parseInt(m[1], 10);
+                  if (candH >= 240 || /p$/i.test(m[0])) h = candH;
+                }
               }
             }
           }
-          if (!h || h < 100 || h > 4320) {
-            const um = clean.match(/(?:[_\W]|^)(8k|6k|5k|4k|2k|uhd|fhd|hd|sd|4320p?|3160p?|2880p?|2160p?|1440p?|1080p?|720p?|480p?|360p?)(?:[_\W]|$)/i);
+          if (!h || h < 240 || h > 4320) {
+            const um = clean.match(/(?:[_\W]|^)(8k|6k|5k|4k|2k|uhd|fhd|hd|sd|4320p?|3160p?|2880p?|2160p?|1440p?|1080p?|720p?|480p?|360p?|240p?)(?:[_\W]|$)/i);
             if (um) {
               const k = um[1].toLowerCase();
               if (k === "8k" || k.startsWith("4320")) h = 4320;
@@ -576,20 +655,50 @@ async function readPageLadderBg(tabId) {
           }
           if (h && h >= 100 && h <= 4320) {
             d.hits++;
-            const isFull = /full/i.test(clean) && !/preview|trailer|teaser|sample/i.test(clean);
-            const isAv1 = /av1/i.test(clean);
-            const cur = out[h];
-            if (!cur) {
+            const isSample = /_np_(?=[a-z0-9])/i.test(clean);
+            const isFull = (/full/i.test(clean) || /_p_(?=[a-z0-9])/i.test(clean)) && !isPreview && !isSample;
+            const beats = (cand, existing) => {
+              if (!existing) return true;
+              const exUrl = typeof existing === "string" ? existing : existing.url;
+              const exPreview = typeof existing === "object" && "isPreview" in existing
+                ? !!existing.isPreview
+                : /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(exUrl);
+              const exPlayer = typeof existing === "object" && !!existing.isPlayer;
+              const exDownload = typeof existing === "object" && !!existing.isDownload;
+              const exFull = typeof existing === "object" ? !!existing.isFull : ((/full/i.test(exUrl) || /_p_(?=[a-z0-9])/i.test(exUrl)) && !exPreview && !/_np_(?=[a-z0-9])/i.test(exUrl));
+              const exSample = /_np_(?=[a-z0-9])/i.test(exUrl);
+              const exAv1 = /(?:^|[._-])av1(?=[._-]|$)/i.test(exUrl.split("?")[0]);
+              if (!isPreview && exPreview) return true;
+              if (isPreview && !exPreview) return false;
+              if (effPlayer && !exPlayer) return true;
+              if (!effPlayer && exPlayer) return false;
+              if (!isDownload && exDownload) return true;
+              if (isDownload && !exDownload) return false;
+              if (!isSample && exSample) return true;
+              if (isSample && !exSample) return false;
+              if (isFull && !exFull) return true;
+              if (exAv1 && !isAv1) return true;
+              if (!exAv1 && isAv1) return false;
+              return false;
+            };
+            if (beats(clean, out[h])) {
               out[h] = clean;
-            } else {
-              const curIsFull = /full/i.test(cur) && !/preview|trailer|teaser|sample/i.test(cur);
-              const curIsAv1 = /av1/i.test(cur);
-              if (isFull && !curIsFull) {
-                out[h] = clean;
-              } else if (curIsAv1 && !isAv1) {
-                // Prefer non-AV1 (h264) for maximum DLNA hardware compatibility
-                out[h] = clean;
-              }
+            }
+            const aKey = assetKeyOf(clean);
+            let grp = assets.get(aKey);
+            if (!grp) {
+              grp = { rungs: {}, rungMeta: {}, isPreview: false, isCanonical: false, isPlayer: false, isDownload: !!isDownload, hasNonAv1: false, matchesSlug: false };
+              assets.set(aKey, grp);
+            }
+            if (isPreview) grp.isPreview = true;
+            if (isCan) grp.isCanonical = true;
+            if (effPlayer) grp.isPlayer = true;
+            if (!isDownload) grp.isDownload = false;
+            if (!isAv1) grp.hasNonAv1 = true;
+            if (slugHit) grp.matchesSlug = true;
+            if (beats(clean, grp.rungMeta[h])) {
+              grp.rungs[h] = clean;
+              grp.rungMeta[h] = { url: clean, isPlayer: effPlayer, isFull, isDownload, isPreview };
             }
           }
         };
@@ -625,19 +734,91 @@ async function readPageLadderBg(tabId) {
           if (pm) mainId = pm[1];
         }
 
-        // 2. Custom Player Elements (<dl8-video>)
+        // 2. Custom Player Elements (<dl8-video>) & HTML5 <video><source>
         const dl8 = document.querySelector('dl8-video');
         if (dl8) {
           if (dl8.getAttribute('poster') && !d.poster) d.poster = dl8.getAttribute('poster');
           if (dl8.getAttribute('title') && !d.title) d.title = dl8.getAttribute('title');
           const dl8Src = dl8.getAttribute('src');
-          if (dl8Src) push(null, dl8Src);
+          if (dl8Src) push(null, dl8Src, false, true);
           for (const child of dl8.querySelectorAll('dl8-source, source')) {
             const cs = child.src || child.getAttribute('src');
             const cq = child.getAttribute('quality') || child.getAttribute('label') || child.getAttribute('res');
-            if (cs) push(cq, cs);
+            if (cs) push(cq, cs, false, true);
           }
         }
+        const hasLongVideo = Array.from(document.querySelectorAll('video')).some(v => isFinite(v.duration) && v.duration >= 60);
+        for (const child of document.querySelectorAll('video source')) {
+          const pv = child.closest('video');
+          const vDur = pv && isFinite(pv.duration) && pv.duration > 0 ? pv.duration : 0;
+          const shortCard = !!(pv && (pv.closest('a') || (hasLongVideo && vDur > 0 && vDur < 45)));
+          const cs = child.src || child.getAttribute('src');
+          const cq = child.getAttribute('quality') || child.getAttribute('label') || child.getAttribute('res');
+          if (cs) push(cq, cs, false, !shortCard, false);
+        }
+
+        // 2b. Active JS Player instances (video.js, jwplayer)
+        try {
+          if (window.videojs && window.videojs.players && typeof window.videojs.players === "object") {
+            for (const p of Object.values(window.videojs.players)) {
+              if (!p) continue;
+              try {
+                const pd = typeof p.duration === "function" ? p.duration() : 0;
+                if (isFinite(pd) && pd > 0 && pd < 1e7 && !d.duration) d.duration = pd;
+              } catch {}
+              const candSrcs = [];
+              try {
+                const cs = typeof p.currentSources === "function" ? p.currentSources() : null;
+                if (Array.isArray(cs)) candSrcs.push(...cs);
+              } catch {}
+              try {
+                const cur = typeof p.currentSrc === "function" ? p.currentSrc() : p.currentSrc;
+                if (cur) candSrcs.push({ src: cur });
+              } catch {}
+              try {
+                const rawS = typeof p.src === "function" ? p.src() : p.src;
+                if (rawS) candSrcs.push(typeof rawS === "string" ? { src: rawS } : rawS);
+              } catch {}
+              for (const s of candSrcs) {
+                if (!s) continue;
+                const su = typeof s === "string" ? s : (s.src || s.url || s.file);
+                if (!su || /^(?:blob|data|mediasource):/i.test(String(su).trim())) continue;
+                let fullU = String(su).trim();
+                try { fullU = new URL(fullU, window.location.href).href; } catch {}
+                const sq = (typeof s === "object") ? (s.res || s.label || s.height || s.quality || "") : "";
+                push(sq, fullU, false, true, false);
+                addPlayerUrl(fullU);
+              }
+            }
+          }
+        } catch {}
+        try {
+          if (typeof window.jwplayer === "function") {
+            const jw = window.jwplayer();
+            if (jw) {
+              try {
+                const jd = typeof jw.getDuration === "function" ? jw.getDuration() : 0;
+                if (isFinite(jd) && jd > 0 && jd < 1e7 && !d.duration) d.duration = jd;
+              } catch {}
+              const item = typeof jw.getPlaylistItem === "function" ? jw.getPlaylistItem() : null;
+              const jwSrcs = [];
+              if (item) {
+                if (Array.isArray(item.sources)) jwSrcs.push(...item.sources);
+                if (Array.isArray(item.allSources)) jwSrcs.push(...item.allSources);
+                if (item.file) jwSrcs.push({ file: item.file, label: item.label || "" });
+              }
+              for (const s of jwSrcs) {
+                if (!s) continue;
+                const su = s.file || s.src || s.url;
+                if (!su || /^(?:blob|data|mediasource):/i.test(String(su).trim())) continue;
+                let fullU = String(su).trim();
+                try { fullU = new URL(fullU, window.location.href).href; } catch {}
+                push(s.label || s.res || s.height || "", fullU, false, true, false);
+                addPlayerUrl(fullU);
+              }
+            }
+          }
+        } catch {}
 
         // 3. KVS Player flashvars (porntrex, etc.)
         const fv = window.flashvars || (window.player_obj && window.player_obj.flashvars) || (window.kvs_player && window.kvs_player.flashvars);
@@ -651,27 +832,42 @@ async function readPageLadderBg(tabId) {
           for (const k in fv) {
             if (/^video(?:_alt)?_url\d*$/i.test(k) && typeof fv[k] === "string") {
               const qText = fv[k + "_text"] || fv[k + "_hd"] || "";
-              push(qText, fv[k]);
+              push(qText, fv[k], false, true, false);
             }
           }
         }
 
-        // 4. Download Links (#dload a, eporner, etc.)
+        // 4. Download Links (#dload a, eporner, etc.) - marked download-only so direct streams outrank them
         for (const a of document.querySelectorAll('#dload a, a[href*="/dload/"], a[href*="/download/"], a[data-quality], a[data-res]')) {
           const rawHref = a.getAttribute('href') || a.href;
           if (!rawHref) continue;
           let fullHref = rawHref;
           try { fullHref = new URL(rawHref, window.location.href).href; } catch {}
           const qAttr = a.getAttribute('data-quality') || a.getAttribute('data-res') || a.getAttribute('title') || a.innerText;
-          push(qAttr, fullHref);
+          push(qAttr, fullHref, false, false, true);
         }
 
         // 5. <video> & <source> tags
         for (const v of document.querySelectorAll('video, source')) {
+          const pv = v.closest('video') || v;
+          const vDur = pv && isFinite(pv.duration) && pv.duration > 0 ? pv.duration : 0;
+          const shortCard = !!(pv && (pv.closest('a') || (hasLongVideo && vDur > 0 && vDur < 45)));
           const s = v.currentSrc || v.src || v.getAttribute('src') || v.getAttribute('data-src') || v.getAttribute('data-url');
           const q = v.getAttribute('quality') || v.getAttribute('label') || v.getAttribute('res');
-          if (s) push(q, s);
+          if (s) push(q, s, false, !shortCard, false);
         }
+
+        // 5b. Performance resource timing entries (recover active HLS/MP4 URLs after SW restart)
+        try {
+          if (typeof performance !== "undefined" && typeof performance.getEntriesByType === "function") {
+            for (const entry of performance.getEntriesByType("resource")) {
+              const nm = entry && entry.name;
+              if (!nm || !/\.(?:m3u8|mp4|webm|mpd)(?:\?|$)/i.test(nm)) continue;
+              if (/(?:preview|trailer|teaser|sample|short|heatmap|\bfree_|thumb)/i.test(nm)) continue;
+              push(null, nm, false, false, false);
+            }
+          }
+        } catch {}
 
         // 6. Nuxt 3 Data
         const nuxt = document.querySelector('#__NUXT_DATA__');
@@ -701,26 +897,32 @@ async function readPageLadderBg(tabId) {
           } catch(e) {}
         }
 
-        // 6. Inline script scan
+        // 6. Inline script / HTML attribute JSON scan (decode HTML entities like &quot;)
         try {
           const html = document.documentElement.outerHTML;
           d.htmlLen = html.length;
-          const urlRe = /"(?:videoUrl|url|src|file|manifest|contentUrl)"\s*:\s*"([^"]*(?:\.m3u8|\.mp4|\.webm)[^"]*)"/g;
+          const decodedHtml = html.replace(/&quot;/g, '"').replace(/&#0?39;/g, "'");
+          const urlRe = /"(videoUrl|url|src|file|manifest|contentUrl|4320p?|3160p?|2880p?|2160p?|1440p?|1080p?|720p?|480p?|360p?|240p?|8k|6k|5k|4k|2k|uhd|fhd|hd|sd)"\s*:\s*"([^"]*(?:\.m3u8|\.mp4|\.webm|\.mpd)[^"]*)"/gi;
           let m;
-          while ((m = urlRe.exec(html))) {
-            let a = m.index; const lo = Math.max(0, m.index - 2000);
-            while (a > lo && html[a] !== "{") a--;
-            let b = m.index; const hi = Math.min(html.length, m.index + 2000);
-            while (b < hi && html[b] !== "}") b++;
-            const o = html.slice(a, b + 1);
-            const q = o.match(/"(?:quality|label|res|resolution|height|format)"\s*:\s*"?([^",}]+)"?/i);
-            try { push(q ? q[1] : null, JSON.parse('"' + m[1] + '"')); } catch { push(q ? q[1] : null, m[1].replace(/\\\/+/g, "/")); }
+          while ((m = urlRe.exec(decodedHtml))) {
+            const keyName = (m[1] || "").toLowerCase();
+            let qVal = /^(?:videoUrl|url|src|file|manifest|contentUrl)$/i.test(keyName) ? null : keyName;
+            if (!qVal) {
+              let a = m.index; const lo = Math.max(0, m.index - 2000);
+              while (a > lo && decodedHtml[a] !== "{") a--;
+              let b = m.index; const hi = Math.min(decodedHtml.length, m.index + 2000);
+              while (b < hi && decodedHtml[b] !== "}") b++;
+              const o = decodedHtml.slice(a, b + 1);
+              const q = o.match(/"(?:quality|label|res|resolution|height|format)"\s*:\s*"?([^",}]+)"?/i);
+              if (q) qVal = q[1];
+            }
+            try { push(qVal, JSON.parse('"' + m[2] + '"')); } catch { push(qVal, m[2].replace(/\\\/+/g, "/")); }
           }
 
-          // Generic URL scan for main video
-          const genericRe = /(https?:[^\"\'\s<>]+\.(?:mp4|m3u8|webm|mpd)[^\"\'\s<>]*)/gi;
+          // Generic URL scan for main video (decode &quot; boundaries first so JSON strings never glue together)
+          const genericRe = /(https?:[^"'\s<>]+\.(?:mp4|m3u8|webm|mpd)(?:\?[^"'\s<>]*)?)/gi;
           let gm;
-          while ((gm = genericRe.exec(html))) {
+          while ((gm = genericRe.exec(decodedHtml))) {
             push(null, gm[1]);
           }
 
@@ -746,12 +948,84 @@ async function readPageLadderBg(tabId) {
           }
         } catch (e) { d.err = String(e).slice(0, 60); }
 
-        const heights = Object.keys(out).map(Number).sort((a, b) => b - a);
-        if (heights.length) {
-          d.mainUrl = out[heights[0]];
+        // Canonical metadata: JSON-LD VideoObject (contentUrl/embedUrl) and og:video
+        let canonical = false;
+        try {
+          const ldScripts = document.querySelectorAll('script[type="application/ld+json"]');
+          for (const sc of ldScripts) {
+            let parsed;
+            try { parsed = JSON.parse(sc.textContent); } catch { continue; }
+            const nodes = [];
+            const walk = (v) => {
+              if (!v || typeof v !== "object") return;
+              if (Array.isArray(v)) { v.forEach(walk); return; }
+              nodes.push(v);
+              if (Array.isArray(v["@graph"])) v["@graph"].forEach(walk);
+            };
+            walk(parsed);
+            for (const n of nodes) {
+              const t = n["@type"];
+              const isVideo = t === "VideoObject" || (Array.isArray(t) && t.includes("VideoObject"));
+              if (!isVideo) continue;
+              if (!d.duration && n.duration) d.duration = parseLocalDur(n.duration);
+              if (!d.title && typeof n.name === "string") d.title = n.name;
+              if (!d.poster && typeof n.thumbnailUrl === "string") d.poster = n.thumbnailUrl;
+              const candUrl = n.contentUrl || n.embedUrl;
+              if (typeof candUrl === "string" && /\.(?:mp4|m3u8|webm|mpd)(?:\?|\/|$)/i.test(candUrl)) {
+                push(n.height || candUrl, candUrl, true);
+                canonical = true;
+              }
+            }
+          }
+        } catch {}
+        try {
+          const ogVideo = document.querySelector('meta[property="og:video:secure_url"], meta[property="og:video:url"], meta[property="og:video"]');
+          const ogUrl = ogVideo && ogVideo.getAttribute("content");
+          if (ogUrl && /\.(?:mp4|m3u8|webm|mpd)(?:\?|\/|$)/i.test(ogUrl)) {
+            push(null, ogUrl, true);
+            canonical = true;
+          }
+        } catch {}
+        d.canonical = canonical;
+
+        // Select Primary Asset group (exclude previews and deprioritize download-only anchors)
+        let selectedOut = out;
+        let winningGrp = null;
+        if (assets.size > 0) {
+          const allGrps = [...assets.values()];
+          const nonPreview = allGrps.filter(g => !g.isPreview);
+          const nonPrevNonDl = nonPreview.filter(g => !g.isDownload);
+          const pool = nonPrevNonDl.length ? nonPrevNonDl : (nonPreview.length ? nonPreview : allGrps);
+          pool.sort((a, b) => {
+            const score = (g) => {
+              const hs = Object.keys(g.rungs).map(Number);
+              const maxH = hs.length ? Math.max(...hs) : 0;
+              return (g.hasNonAv1 ? 8000 : 0) + (g.isPlayer ? 20000 : 0) + (g.isCanonical ? 10000 : 0) + (g.isDownload ? -15000 : 5000) + (g.matchesSlug ? 5000 : 0) + (hs.length * 100) + (maxH / 100);
+            };
+            return score(b) - score(a);
+          });
+          winningGrp = pool[0];
+          selectedOut = { ...winningGrp.rungs };
+          if (winningGrp.matchesSlug && !winningGrp.isPreview && !winningGrp.isDownload) {
+            for (let i = 1; i < pool.length; i++) {
+              const g = pool[i];
+              if (g.isPreview || g.isDownload || !g.matchesSlug) continue;
+              for (const [rh, ru] of Object.entries(g.rungs)) {
+                if (!selectedOut[rh]) selectedOut[rh] = ru;
+              }
+            }
+          }
         }
 
-        return { out, d };
+        const heights = Object.keys(selectedOut).map(Number).sort((a, b) => b - a);
+        if (heights.length && (!d.mainUrl || /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(d.mainUrl) || (winningGrp && !winningGrp.isPreview))) {
+          d.mainUrl = selectedOut[heights[0]];
+        }
+        d.playerUrls = playerUrls;
+        d.downloadOnly = !!(winningGrp && winningGrp.isDownload);
+        d.previewOnly = !!(winningGrp && winningGrp.isPreview);
+
+        return { out: selectedOut, d };
       },
     });
     const r = (res && res[0] && res[0].result) || {};
@@ -761,7 +1035,10 @@ async function readPageLadderBg(tabId) {
       duration: (r.d && r.d.duration) || 0,
       title: (r.d && r.d.title) || "",
       poster: (r.d && r.d.poster) || "",
-      mainUrl: (r.d && r.d.mainUrl) || ""
+      mainUrl: (r.d && r.d.mainUrl) || "",
+      playerUrls: (r.d && r.d.playerUrls) || [],
+      downloadOnly: !!(r.d && r.d.downloadOnly),
+      canonical: !!(r.d && r.d.canonical)
     };
   } catch (e) { return { ladder: {} }; }
 }
@@ -780,22 +1057,41 @@ async function precomputeQualities(tabId) {
   qualLast.set(tabId, Date.now());
   try {
     const m = perTab.get(tabId);
-    const srcs = m ? [...m.values()].filter(s => s.type === "hls" || s.type === "dash") : [];
-    if (!srcs.length) return;
-    const hs = {};   // Referer/Origin/UA the host needs to serve the master (never the Cookie, in a URL)
-    for (const k of ["Referer", "Origin", "User-Agent"]) { const v = pickHeaderCI(srcs[0].headers, k); if (v) hs[k] = v; }
     const lr = await readPageLadderBg(tabId);
-    const body = "url=" + encodeURIComponent(srcs[0].url)
-      + "&urls=" + encodeURIComponent(JSON.stringify(srcs.map(s => s.url)))
+    const pUrls = (lr && lr.playerUrls) || [];
+    const srcs = m ? [...m.values()].filter(s => s.type === "hls" || s.type === "dash") : [];
+    const allUrls = [...new Set([...srcs.map(s => s.url), ...pUrls, ...Object.values((lr && lr.ladder) || {})])].filter(Boolean);
+    if (!allUrls.length && !Object.keys((lr && lr.ladder) || {}).length) return;
+    const hs = {};   // Referer/Origin/UA the host needs to serve the master (never the Cookie, in a URL)
+    if (srcs[0]) {
+      for (const k of ["Referer", "Origin", "User-Agent"]) { const v = pickHeaderCI(srcs[0].headers, k); if (v) hs[k] = v; }
+    }
+    const pageU = tabUrl.get(tabId) || "";
+    if (!hs.Referer && pageU) hs.Referer = pageU;
+    if (!hs.Origin && pageU) { try { hs.Origin = new URL(pageU).origin; } catch {} }
+    const primaryUrl = (srcs[0] && srcs[0].url) || pUrls[0] || allUrls[0] || pageU;
+    const body = "url=" + encodeURIComponent(primaryUrl)
+      + "&page_url=" + encodeURIComponent(pageU)
+      + "&urls=" + encodeURIComponent(JSON.stringify(allUrls))
       + "&h=" + encodeURIComponent(JSON.stringify(hs))
-      + "&ladder=" + encodeURIComponent(JSON.stringify(lr.ladder || {}));
+      + "&ladder=" + encodeURIComponent(JSON.stringify(lr.ladder || {}))
+      + "&ladder_download=" + (lr.downloadOnly ? "1" : "0")
+      + "&has_video=1";
     let token = "";
     try { token = (await browser.storage.local.get("token")).token || ""; } catch {}
     const headers = { "Content-Type": "application/x-www-form-urlencoded" };
     if (token) headers[HELPER_TOKEN_HEADER] = token;
     const r = await fetch(HELPER_CTRL + "/qualities", { method: "POST", cache: "no-store", headers, body });
     const j = await r.json().catch(() => null);
-    if (j && j.ok) qualCache.set(tabId, { qualities: j.qualities || [], matrix: j.matrix || [], ts: Date.now() });
+    if (j && j.ok) {
+      qualCache.set(tabId, {
+        qualities: j.qualities || [],
+        matrix: j.matrix || [],
+        renditions: j.renditions || [],
+        ladder: j.ladder || {},
+        ts: Date.now()
+      });
+    }
   } catch {}
 }
 
@@ -937,7 +1233,8 @@ if (browser.webRequest) installListeners();
 browser.permissions.onAdded.addListener(() => { if (browser.webRequest) installListeners(); });
 browser.permissions.onRemoved.addListener(() => { if (!browser.webRequest) removeListeners(); });
 browser.tabs.onRemoved.addListener((tabId) => {
-  perTab.delete(tabId); clearTabDirs(tabId);
+  perTab.delete(tabId); tabUrl.delete(tabId); clearTabDirs(tabId);
+  clearTimeout(spaLadderTimer.get(tabId)); spaLadderTimer.delete(tabId);
   qualCache.delete(tabId); clearTimeout(qualTimer.get(tabId)); qualTimer.delete(tabId); qualLast.delete(tabId);
   recCache.delete(tabId); recLast.delete(tabId);
   persistTab(tabId);
@@ -995,37 +1292,103 @@ browser.tabs.query({ active: true, currentWindow: true }).then((t) => { if (t[0]
 
 browser.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.title) libraryRetitle(tabId, info.title);
+  if (info.url) {
+    const nextNorm = normalizePageUrl(info.url);
+    const prevNorm = tabUrl.get(tabId) || "";
+    if (nextNorm && nextNorm !== prevNorm) {
+      tabUrl.set(tabId, nextNorm);
+      perTab.delete(tabId);
+      clearTabDirs(tabId);
+      qualCache.delete(tabId);
+      recCache.delete(tabId);
+      persistTab(tabId);
+      clearTimeout(spaLadderTimer.get(tabId));
+      spaLadderTimer.set(tabId, setTimeout(() => {
+        spaLadderTimer.delete(tabId);
+        readPageLadderBg(tabId).then(async (lr) => {
+          const lad = (lr && lr.ladder) || {};
+          const pUrls = (lr && lr.playerUrls) || [];
+          const hs = Object.keys(lad).map(Number);
+          if (!hs.length && !pUrls.length) return;
+          let mm = perTab.get(tabId);
+          if (!mm) { mm = new Map(); perTab.set(tabId, mm); }
+          let origin = "";
+          try { origin = new URL(info.url).origin; } catch {}
+          for (const pu of pUrls) {
+            mm.set(pu.split("?")[0], {
+              type: /\.m3u8/i.test(pu) ? "hls" : (/\.mpd/i.test(pu) ? "dash" : "file"),
+              url: pu,
+              headers: { Referer: info.url, Origin: origin },
+              ts: Date.now(),
+              duration: (lr && lr.duration) || 0,
+              pageUrl: nextNorm,
+              canonical: true
+            });
+          }
+          if (hs.length && (!lr.downloadOnly || !pUrls.length)) {
+            const prefOrder = await getEffectiveQualityPreferencesBg(info.url);
+            hs.sort((a, b) => qualityScoreBg(b, prefOrder) - qualityScoreBg(a, prefOrder));
+            const topH = hs[0];
+            const topUrl = lad[topH];
+            mm.set(topUrl.split("?")[0], {
+              type: /\.m3u8/i.test(topUrl) ? "hls" : "file",
+              url: topUrl,
+              headers: { Referer: info.url, Origin: origin },
+              ts: Date.now(),
+              duration: (lr && lr.duration) || 0,
+              pageUrl: nextNorm,
+              canonical: !!(lr && lr.canonical)
+            });
+          }
+          snapshotPage(tabId, true);
+          scheduleQualPrecompute(tabId);
+        }).catch(() => {});
+      }, 600));
+    }
+  }
   if (info.status === "complete" && tab && tab.url && /^https?:\/\//i.test(tab.url)) {
     readPageLadderBg(tabId).then(async (lr) => {
       const lad = (lr && lr.ladder) || {};
+      const pUrls = (lr && lr.playerUrls) || [];
       const hs = Object.keys(lad).map(Number);
-      if (hs.length) {
-        const prefOrder = await getEffectiveQualityPreferencesBg(tab.url);
-        hs.sort((a, b) => qualityScoreBg(b, prefOrder) - qualityScoreBg(a, prefOrder));
-        const topH = hs[0];
-        const topUrl = lad[topH];
-        let res = "";
-        if (topH >= 3840) res = "8K";
-        else if (topH >= 3000) res = "6K";
-        else if (topH >= 2500) res = "5K";
-        else if (topH >= 2000) res = "4K";
-        else if (topH >= 1400) res = "2K";
-        else if (topH >= 1000) res = "1080p";
-        else if (topH >= 700) res = "720p";
-        else if (topH > 0) res = `${topH}p`;
-
+      if (hs.length || pUrls.length) {
         let m = perTab.get(tabId);
         if (!m) { m = new Map(); perTab.set(tabId, m); }
         let origin = "";
         try { origin = new URL(tab.url).origin; } catch {}
-        m.set(topUrl.split("?")[0], {
-          type: /\.m3u8/i.test(topUrl) ? "hls" : "file",
-          url: topUrl,
-          headers: { Referer: tab.url, Origin: origin },
-          ts: Date.now(),
-          duration: (lr && lr.duration) || 0,
-          res: res
-        });
+        for (const pu of pUrls) {
+          m.set(pu.split("?")[0], {
+            type: /\.m3u8/i.test(pu) ? "hls" : (/\.mpd/i.test(pu) ? "dash" : "file"),
+            url: pu,
+            headers: { Referer: tab.url, Origin: origin },
+            ts: Date.now(),
+            duration: (lr && lr.duration) || 0,
+            canonical: true
+          });
+        }
+        if (hs.length && (!lr.downloadOnly || !pUrls.length)) {
+          const prefOrder = await getEffectiveQualityPreferencesBg(tab.url);
+          hs.sort((a, b) => qualityScoreBg(b, prefOrder) - qualityScoreBg(a, prefOrder));
+          const topH = hs[0];
+          const topUrl = lad[topH];
+          let res = "";
+          if (topH >= 3840) res = "8K";
+          else if (topH >= 3000) res = "6K";
+          else if (topH >= 2500) res = "5K";
+          else if (topH >= 2000) res = "4K";
+          else if (topH >= 1400) res = "2K";
+          else if (topH >= 1000) res = "1080p";
+          else if (topH >= 700) res = "720p";
+          else if (topH > 0) res = `${topH}p`;
+          m.set(topUrl.split("?")[0], {
+            type: /\.m3u8/i.test(topUrl) ? "hls" : "file",
+            url: topUrl,
+            headers: { Referer: tab.url, Origin: origin },
+            ts: Date.now(),
+            duration: (lr && lr.duration) || 0,
+            res: res
+          });
+        }
         snapshotPage(tabId, true);
         scheduleQualPrecompute(tabId);
       }
@@ -1086,6 +1449,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           }
         }
         const sources = [...m.values()].slice(-12);
+        const mergedLadder = (msg.ladder && typeof msg.ladder === "object" && Object.keys(msg.ladder).length)
+          ? Object.assign({}, msg.ladder)
+          : ((prev && prev.ladder && typeof prev.ladder === "object") ? prev.ladder : {});
+
         let finalDur = msg.dur || 0;
         if (!finalDur) {
           for (const s of sources) {
@@ -1099,6 +1466,14 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           const r = s.res || inferResBadgeBg(0, 0, s.url);
           if (r && (!finalRes || qualityScoreBg(r, prefOrder) > qualityScoreBg(finalRes, prefOrder))) finalRes = r;
         }
+        const ladHeights = Object.keys(mergedLadder).map(Number).sort((a, b) => qualityScoreBg(b, prefOrder) - qualityScoreBg(a, prefOrder));
+        if (ladHeights.length) {
+          const topH = ladHeights[0];
+          const ladRes = topH >= 3840 ? "8K" : topH >= 3000 ? "6K" : topH >= 2500 ? "5K" : topH >= 2000 ? "4K" : topH >= 1400 ? "2K" : `${topH}p`;
+          if (!finalRes || qualityScoreBg(ladRes, prefOrder) > qualityScoreBg(finalRes, prefOrder)) {
+            finalRes = ladRes;
+          }
+        }
         if (!finalRes && prev && prev.res) finalRes = prev.res;
 
         const finalTitle = msg.title || (prev && prev.title) || page;
@@ -1109,6 +1484,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           ts: now,
           first: prev ? prev.first : now,
           sources,
+          ladder: Object.keys(mergedLadder).length ? mergedLadder : undefined,
           dur: finalDur,
           res: finalRes,
           size: (prev && prev.size) || 0,
@@ -1129,6 +1505,43 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       return out;
     })();
   }
+  if (msg.cmd === "readPageLadder") {
+    return readPageLadderBg(msg.tabId);
+  }
+  if (msg.cmd === "updateLibraryLadder") {
+    return (async () => {
+      try {
+        const lib = (await browser.storage.session.get("library")).library || [];
+        const normP = msg.page ? normPageUrl(msg.page) : "";
+        const lad = (msg.ladder && typeof msg.ladder === "object") ? msg.ladder : {};
+        if (!Object.keys(lad).length) return { ok: false };
+        let updated = false;
+        const prefOrder = await getEffectiveQualityPreferencesBg(msg.page || "");
+        for (const e of lib) {
+          const samePage = normP && e.page && normPageUrl(e.page) === normP;
+          const sameTab = !normP && msg.tabId != null && e.tabId === msg.tabId;
+          if (samePage || sameTab) {
+            e.ladder = Object.assign({}, lad);
+            const hs = Object.keys(e.ladder).map(Number).sort((a, b) => qualityScoreBg(b, prefOrder) - qualityScoreBg(a, prefOrder));
+            if (hs.length) {
+              const bestH = hs[0];
+              e.res = bestH >= 3840 ? "8K" : bestH >= 3000 ? "6K" : bestH >= 2500 ? "5K" : bestH >= 2000 ? "4K" : bestH >= 1400 ? "2K" : `${bestH}p`;
+              e.url = e.ladder[bestH];
+              e.fmt = /\.m3u8/i.test(e.url) ? "HLS" : "MP4";
+            }
+            updated = true;
+            break;
+          }
+        }
+        if (updated) {
+          await browser.storage.session.set({ library: lib });
+        }
+        return { ok: updated };
+      } catch {
+        return { ok: false };
+      }
+    })();
+  }
   if (msg.cmd === "getDetected") {
     return (async () => {
       const m = perTab.get(msg.tabId);
@@ -1139,6 +1552,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           const sniffed = (await browser.storage.session.get("sniffed")).sniffed || {};
           arr = sniffed[msg.tabId] || [];
         } catch {}
+      }
+      const curNorm = tabUrl.get(msg.tabId) || "";
+      if (curNorm) {
+        arr = arr.filter(s => !s.pageUrl || s.pageUrl === curNorm);
       }
       const rank = (t) => (t === "hls" ? 0 : t === "dash" ? 1 : 2);
       arr = [...arr].sort((a, b) => rank(a.type) - rank(b.type) || b.ts - a.ts);

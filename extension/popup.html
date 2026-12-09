@@ -162,6 +162,8 @@
   }
   .libitem .lib-plus-btn:hover { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
   .libitem .lib-plus-btn.added { background:#10b981; color:#fff; border-color:#10b981; }
+  .libitem .lib-qsel { flex:none; max-width:74px; height:24px; padding:1px 4px; font-size:10px; border-radius:4px; background:var(--card); color:var(--fg); border:1px solid var(--border); overflow:hidden; text-overflow:ellipsis; }
+  .libitem .lib-active-badge { flex:none; font-size:9px; font-weight:700; padding:1px 5px; border-radius:4px; background:var(--accent); color:var(--accent-fg); text-transform:uppercase; }
   .libitem .lx { padding:2px 6px; background:none; border:0; color:var(--muted, #888); }
   .cast-action-row { display:flex; gap:6px; align-items:stretch; }
   .cast-action-row #castBtn { flex:1; min-width:0; }
@@ -190,10 +192,55 @@
   .queue-list { max-height:120px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; margin:6px 0; padding:2px; }
   .queue-item { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 6px; border-radius:4px; font-size:11px; background:var(--hover, rgba(127,127,127,0.08)); margin-bottom:2px; }
   .queue-item-info { flex:1; min-width:0; overflow:hidden; }
-  .queue-item-title { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500; }
+  .queue-item-title-row { display:flex; align-items:center; gap:5px; min-width:0; }
+  .queue-item-title { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:500; flex:1; min-width:0; }
+  .queue-item .badge-res { font-size:9px; font-weight:700; padding:1px 4px; border-radius:4px; background:var(--accent); color:var(--accent-fg); flex:none; }
+  .queue-item .queue-qsel { flex:none; max-width:68px; height:20px; padding:0 3px; font-size:9px; border-radius:4px; background:var(--card); color:var(--fg); border:1px solid var(--border); }
   .queue-item-meta { font-size:10px; color:var(--muted); }
   .queue-item-remove { flex:none; background:none; border:none; color:var(--muted); cursor:pointer; font-size:13px; padding:0 4px; line-height:1; }
   .queue-item-remove:hover { color:var(--danger, #ff4444); }
+  .queue-item-move { flex:none; background:none; border:none; color:var(--muted); cursor:pointer; font-size:10px; padding:0 2px; line-height:1; }
+  .queue-item-move:hover { color:var(--fg); }
+  .queue-item-move:disabled { opacity:0.3; cursor:default; }
+  /* Saved Playlists Manager */
+  .saved-playlists-box {
+    margin:6px 0 8px; padding:6px 8px; border-radius:6px;
+    background:var(--card); border:1px solid var(--border);
+  }
+  .saved-pl-hdr {
+    display:flex; align-items:center; justify-content:space-between; gap:4px; margin-bottom:5px;
+  }
+  .saved-pl-hdr-btns { display:flex; gap:4px; align-items:center; }
+  .saved-pl-mini-btn {
+    flex:none; padding:2px 6px; font-size:10px; font-weight:600; border-radius:4px;
+    background:var(--ghost); color:var(--fg); border:1px solid var(--border); cursor:pointer; line-height:1.3;
+  }
+  .saved-pl-mini-btn:hover { border-color:var(--hover-border); }
+  .saved-pl-mini-btn.accent { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
+  .saved-pl-mini-btn.danger { color:var(--danger); }
+  .saved-pl-row { display:flex; gap:4px; align-items:center; }
+  .saved-pl-select {
+    flex:1; min-width:0; padding:4px 6px; border-radius:5px; font-size:11px;
+    background:var(--bg); color:var(--fg); border:1px solid var(--border);
+  }
+  .saved-pl-actions { display:flex; gap:4px; margin-top:5px; }
+  .saved-pl-actions button {
+    flex:1; padding:4px 4px; font-size:10px; font-weight:600; border-radius:5px;
+  }
+  .pl-inline-panel {
+    margin-top:6px; padding:6px; border-radius:5px;
+    background:var(--bg); border:1px solid var(--border);
+    display:flex; flex-direction:column; gap:5px;
+  }
+  .pl-inline-panel input[type="text"],
+  .pl-inline-panel textarea,
+  .pl-inline-panel select {
+    width:100%; box-sizing:border-box; padding:4px 6px; border-radius:4px; font-size:11px;
+    background:var(--card); color:var(--fg); border:1px solid var(--border); font-family:inherit;
+  }
+  .pl-inline-panel input[type="file"] { font-size:10px; color:var(--muted); max-width:100%; }
+  .pl-inline-btns { display:flex; gap:4px; }
+  .pl-inline-btns button { flex:1; padding:4px 6px; font-size:11px; border-radius:5px; }
   /* Segmented Mode Pill Toggle */
   .mode-toggle-bar {
     display:flex; gap:2px; background:var(--ghost);
@@ -220,12 +267,30 @@
   .badge-share.off {
     background:rgba(239,68,68,0.15); color:#ef4444; border:1px solid rgba(239,68,68,0.3);
   }
-  /* detected media card */
+  /* unified current tab card */
+  .current-tab-card {
+    margin:8px 0; padding:9px 10px; border-radius:8px;
+    background:var(--card); border:1px solid var(--border);
+    animation:fadein .2s ease;
+  }
+  .current-tab-card .qrow { margin-top:6px; }
+  .current-tab-card .qtrig { background:var(--bg); }
+  .current-tab-card .detected-box {
+    margin:0 0 6px; padding:0 0 7px; border-radius:0;
+    background:transparent; border:0; border-bottom:1px solid var(--border);
+    animation:none;
+  }
   .detected-box {
     margin:8px 0; padding:8px 10px; border-radius:8px;
     background:var(--card); border:1px solid var(--border);
     animation:fadein .2s ease;
   }
+  .btn-play-preview {
+    width:100%; margin-top:6px; padding:5px 8px; font-size:11px; font-weight:600;
+    background:var(--bg); border:1px solid var(--border); border-radius:6px;
+    color:var(--fg); cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px;
+  }
+  .btn-play-preview:hover { border-color:var(--hover-border); }
   .detected-header {
     display:flex; align-items:center; justify-content:space-between; margin-bottom:4px;
   }
@@ -249,6 +314,17 @@
   }
   .detected-meta {
     display:flex; gap:8px; font-size:11px; color:var(--muted); margin-top:3px;
+  }
+  .detected-quals {
+    display:flex; flex-wrap:wrap; gap:4px; margin-top:6px;
+  }
+  .detected-qpill {
+    padding:2px 7px; font-size:10px; font-weight:600; border-radius:999px;
+    border:1px solid var(--border); background:var(--bg); color:var(--fg); cursor:pointer;
+  }
+  .detected-qpill:hover { border-color:var(--accent); }
+  .detected-qpill.active {
+    background:var(--accent); color:var(--accent-fg); border-color:var(--accent);
   }
 </style>
 </head>
@@ -320,58 +396,61 @@
       <button id="pickUnlock" class="ghost" data-i18n="lockUnlock">Unlock</button></div>
     <div id="devices"></div>
     <button id="pickLock" class="linkbtn" data-i18n="lockSelected">🔒 Lock casting to the selected device</button>
-    <div class="qrow">
-      <span class="muted" data-i18n="qualityLabel">Quality</span>
-      <button type="button" id="quality" class="qtrig" data-q="best"><span class="qtl" data-i18n="qualityBest">Best available</span><span class="qtc">▾</span></button>
-      <span id="qSpin" class="spin"></span>
+    <div id="currentTabCard" class="current-tab-card">
+      <!-- Detected Media header & clickable quality pills (shown when media is detected) -->
+      <div id="detectedCard" class="detected-box" hidden>
+        <div class="detected-header">
+          <span class="detected-label">🎬 <span data-i18n="detectedMedia">DETECTED MEDIA</span></span>
+          <div class="detected-badges">
+            <span id="detectedResBadge" class="badge-res">--</span>
+            <span id="detectedFmtBadge" class="badge-fmt">--</span>
+          </div>
+        </div>
+        <div id="detectedName" class="detected-title"></div>
+        <div class="detected-meta">
+          <span id="detectedDim"></span>
+          <span id="detectedDur"></span>
+        </div>
+        <div id="detectedQualPills" class="detected-quals" hidden></div>
+      </div>
+
+      <div class="qrow">
+        <span class="muted" data-i18n="qualityLabel">Quality</span>
+        <button type="button" id="quality" class="qtrig" data-q="best"><span class="qtl" data-i18n="qualityBest">Best available</span><span class="qtc">▾</span></button>
+        <span id="qSpin" class="spin"></span>
+      </div>
+      <div id="qualityMenu" class="qmenu" hidden></div>
+
+      <div id="castRow" class="row cast-action-row">
+        <button id="castBtn" data-i18n="castButton">Cast this tab</button>
+        <button type="button" id="castAddQueueBtn" class="add-queue-btn" title="Add to Playlist / Queue" aria-label="Add to Queue">+</button>
+      </div>
+      <!-- the page exposes a recording of what it is playing, or a window behind its live edge, so the
+           cast can start inside it: these stand in for the plain cast button, and the last one is
+           the live edge itself -->
+      <div id="startRow" class="row" hidden>
+        <button id="startAtZero">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 19 8 12l10-7z" fill="currentColor"/><path d="M6 5v14"/></svg>
+          <span class="lbl" data-i18n="castFromStart">From start</span>
+        </button>
+        <button id="startAtHere">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a9 9 0 1 1 2 6"/><path d="M3 4v6h6"/></svg>
+          <span class="lbl" data-i18n="rewindHere">Position</span>
+        </button>
+        <button id="startLive" hidden>
+          <span class="dot"></span>
+          <span class="lbl" data-i18n="backLive">Live</span>
+        </button>
+      </div>
+      <button id="detectedPlayBtn" type="button" class="btn-play-preview" hidden>
+        <span>▶</span> <span data-i18n="playInExtension">Play in Extension</span>
+      </button>
     </div>
-    <div id="qualityMenu" class="qmenu" hidden></div>
     <!-- a stream address the user supplies; the cast button casts it instead of the page -->
     <button id="manualToggle" class="linkbtn" data-i18n="manualToggle">Cast a stream address</button>
     <div id="manualRow" class="qrow" hidden>
       <input id="manualUrl" type="url" spellcheck="false" autocomplete="off" placeholder="https://…/stream.m3u8">
       <button type="button" id="manualPaste" class="ghost" data-i18n="paste">Paste</button>
-    </div>
-    <div id="castRow" class="row cast-action-row">
-      <button id="castBtn" data-i18n="castButton">Cast this tab</button>
-      <button type="button" id="castAddQueueBtn" class="add-queue-btn" title="Add to Playlist / Queue" aria-label="Add to Queue">+</button>
-    </div>
-    <!-- the page exposes a recording of what it is playing, or a window behind its live edge, so the
-         cast can start inside it: these stand in for the plain cast button, and the last one is
-         the live edge itself -->
-    <div id="startRow" class="row" hidden>
-      <button id="startAtZero">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 19 8 12l10-7z" fill="currentColor"/><path d="M6 5v14"/></svg>
-        <span class="lbl" data-i18n="castFromStart">From start</span>
-      </button>
-      <button id="startAtHere">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10a9 9 0 1 1 2 6"/><path d="M3 4v6h6"/></svg>
-        <span class="lbl" data-i18n="rewindHere">Position</span>
-      </button>
-      <button id="startLive" hidden>
-        <span class="dot"></span>
-        <span class="lbl" data-i18n="backLive">Live</span>
-      </button>
-    </div>
-    <!-- Detected Media Card: shows title/filename, exact resolution, format, dimensions -->
-    <div id="detectedCard" class="detected-box" hidden>
-      <div class="detected-header">
-        <span class="detected-label">🎬 <span data-i18n="detectedMedia">DETECTED MEDIA</span></span>
-        <div class="detected-badges">
-          <span id="detectedResBadge" class="badge-res">--</span>
-          <span id="detectedFmtBadge" class="badge-fmt">--</span>
-        </div>
-      </div>
-      <div id="detectedName" class="detected-title"></div>
-      <div class="detected-meta">
-        <span id="detectedDim"></span>
-        <span id="detectedDur"></span>
-      </div>
-      <div class="detected-actions" style="margin-top:6px; display:flex; gap:6px;">
-        <button id="detectedPlayBtn" type="button" class="btn-play-preview" style="flex:1; padding:5px 8px; font-size:11px; font-weight:600; background:var(--card, #1c1f24); border:1px solid var(--border); border-radius:6px; color:var(--fg); cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px;">
-          <span>▶</span> <span data-i18n="playInExtension">Play in Extension</span>
-        </button>
-      </div>
     </div>
     <!-- In-extension video preview player -->
     <div id="extPlayerBox" class="ext-player-box" style="margin-top:8px; padding:8px; border-radius:8px; background:var(--card); border:1px solid var(--border);" hidden>
@@ -383,6 +462,17 @@
         </div>
       </div>
       <video id="extPlayer" controls playsinline preload="metadata" style="width:100%; max-height:220px; border-radius:6px; background:#000; display:block;"></video>
+      <div id="extCombinedBar" hidden style="margin-top:6px; padding-top:6px; border-top:1px solid var(--border);">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px; font-size:10px;">
+          <span id="extCombinedChapter" style="font-weight:600; color:var(--fg); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">Part 1/1</span>
+          <span id="extCombinedTime" class="muted" style="flex:0 0 auto; font-variant-numeric:tabular-nums;">00:00 / 00:00</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px;">
+          <button type="button" id="extCombinedPrev" class="ghost" style="padding:2px 6px; font-size:11px; flex:0 0 auto;" title="Previous Video">⏮</button>
+          <input id="extCombinedSeek" type="range" min="0" max="100" step="1" value="0" style="flex:1; min-width:0; cursor:pointer;">
+          <button type="button" id="extCombinedNext" class="ghost" style="padding:2px 6px; font-size:11px; flex:0 0 auto;" title="Next Video">⏭</button>
+        </div>
+      </div>
       <div id="extPlayerNote" class="muted" style="font-size:10px; margin-top:4px;"></div>
     </div>
     <div id="status"></div>
@@ -390,7 +480,57 @@
     <div id="queueSection" class="queue-section">
       <div class="queue-header">
         <span class="queue-title">📑 <span data-i18n="queueTitle">Video Queue</span> (<span id="queueCount">0</span>)</span>
-        <button type="button" id="clearQueueBtn" class="linkbtn" style="font-size:10px; padding:0;" data-i18n="queueClear" hidden>Clear</button>
+        <button type="button" id="clearQueueBtn" class="linkbtn" style="font-size:10px; padding:0; width:auto; margin:0;" data-i18n="queueClear" hidden>Clear</button>
+      </div>
+      <!-- Saved Playlists & Import/Export Manager -->
+      <div id="savedPlaylistsBox" class="saved-playlists-box">
+        <div class="saved-pl-hdr">
+          <span style="font-size:10px; font-weight:700; color:var(--muted);">📚 <span data-i18n="savedPlaylistsTitle">Saved Playlists</span> (<span id="savedPlaylistsCount">0</span>)</span>
+          <div class="saved-pl-hdr-btns">
+            <button type="button" id="newPlaylistBtn" class="saved-pl-mini-btn" title="Start a new empty playlist">+ <span data-i18n="playlistNewBtn">New</span></button>
+            <button type="button" id="saveQueuePlaylistBtn" class="saved-pl-mini-btn accent" title="Save current queue as a named playlist">💾 <span data-i18n="playlistSaveBtn">Save</span></button>
+            <button type="button" id="toggleImportPlaylistBtn" class="saved-pl-mini-btn" title="Import JSON or M3U/M3U8 playlist">📥 <span data-i18n="playlistImportBtn">Import</span></button>
+          </div>
+        </div>
+        <div class="saved-pl-row">
+          <select id="savedPlaylistSelect" class="saved-pl-select" aria-label="Saved Playlists">
+            <option value="">— Select saved playlist —</option>
+          </select>
+          <button type="button" id="exportJsonPlaylistBtn" class="saved-pl-mini-btn" title="Export selected (or all) playlists as JSON">📤 JSON</button>
+          <button type="button" id="exportM3uPlaylistBtn" class="saved-pl-mini-btn" title="Export selected (or all) playlists as M3U8">M3U8</button>
+        </div>
+        <div id="savedPlaylistActions" class="saved-pl-actions" hidden>
+          <button type="button" id="loadSavedPlaylistBtn" class="ghost" title="Load playlist into active queue">📂 <span data-i18n="playlistLoadBtn">Load</span></button>
+          <button type="button" id="castSavedPlaylistBtn" class="btn" title="Load &amp; cast this playlist">📺 Cast</button>
+          <button type="button" id="renameSavedPlaylistBtn" class="ghost" title="Rename playlist">✏️</button>
+          <button type="button" id="deleteSavedPlaylistBtn" class="ghost" style="color:var(--danger);" title="Delete playlist">🗑</button>
+        </div>
+        <!-- Inline Save / Rename / New Prompt -->
+        <div id="playlistNamePrompt" class="pl-inline-panel" hidden>
+          <div id="playlistNamePromptLabel" style="font-size:10px; font-weight:700; color:var(--muted);">Save Playlist</div>
+          <input type="text" id="playlistNameInput" placeholder="Playlist name..." maxlength="120">
+          <div class="pl-inline-btns">
+            <button type="button" id="playlistNameConfirmBtn">Save</button>
+            <button type="button" id="playlistNameOverwriteBtn" class="ghost" hidden>Overwrite</button>
+            <button type="button" id="playlistNameCancelBtn" class="ghost">Cancel</button>
+          </div>
+        </div>
+        <!-- Inline Import Panel (JSON or M3U/M3U8 file or paste) -->
+        <div id="playlistImportPanel" class="pl-inline-panel" hidden>
+          <div style="font-size:10px; font-weight:700; color:var(--muted);">Import JSON or M3U / M3U8</div>
+          <input type="file" id="playlistImportFile" accept=".json,.m3u,.m3u8,application/json,audio/x-mpegurl,application/vnd.apple.mpegurl">
+          <textarea id="playlistImportText" rows="3" placeholder="Paste JSON bundle or #EXTM3U / M3U8 playlist..."></textarea>
+          <input type="text" id="playlistImportName" placeholder="Playlist name (optional for M3U)" maxlength="120">
+          <select id="playlistImportCollision" aria-label="Duplicate handling">
+            <option value="rename">Keep both (rename duplicates)</option>
+            <option value="overwrite">Overwrite matching</option>
+            <option value="skip">Skip existing</option>
+          </select>
+          <div class="pl-inline-btns">
+            <button type="button" id="playlistImportSubmitBtn">Import</button>
+            <button type="button" id="playlistImportCancelBtn" class="ghost">Cancel</button>
+          </div>
+        </div>
       </div>
       <div class="queue-mode-box" style="margin:4px 0 6px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:3px;">
@@ -409,6 +549,9 @@
         <button type="button" id="addToQueueBtn" class="ghost" style="flex:1; font-size:11px; padding:5px 6px;" data-i18n="queueAdd">+ Add tab to Queue</button>
         <button type="button" id="castQueueBtn" class="btn" style="flex:1; font-size:11px; padding:5px 6px;" data-i18n="queueCast" hidden>Cast Queue</button>
       </div>
+      <button type="button" id="playQueueBtn" class="btn-play-preview" style="margin-top:6px;" hidden>
+        <span>▶</span> <span id="playQueueBtnLabel">Play Appended Video in Extension</span>
+      </button>
       <!-- 4XVR DLNA Network Share Card in Picker -->
       <div id="shareBox" style="margin-top:8px; padding:6px 8px; background:rgba(255,255,255,0.04); border:1px solid var(--border); border-radius:6px;">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">

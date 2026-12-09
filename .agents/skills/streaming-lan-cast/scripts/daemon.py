@@ -100,12 +100,16 @@ def cmd_restart(args):
             subprocess.run(["cp", "-r", repo_pkg, os.path.dirname(RUNTIME_HELPER)], check=True)
     
     print("Restarting daemon...")
-    # Find and kill existing daemon
-    p = subprocess.run(["pgrep", "-f", "streaming-lan-cast-helper.py --serve"], capture_output=True, text=True)
-    pids = p.stdout.strip().split()
+    # Find and kill existing daemon (both helper script and -m streaming_lan_cast.cli)
+    pids = set()
+    for pat in ("streaming-lan-cast-helper.py --serve", "streaming_lan_cast.cli --serve"):
+        p = subprocess.run(["pgrep", "-f", pat], capture_output=True, text=True)
+        for pid in p.stdout.strip().split():
+            if pid.isdigit():
+                pids.add(int(pid))
     for pid in pids:
         try:
-            os.kill(int(pid), 9)
+            os.kill(pid, 9)
         except Exception:
             pass
     

@@ -45,8 +45,8 @@ def streamlink_has_plugin(url):
     if key in _plugin_seen:
         return _plugin_seen[key]
     try:
-        ok = subprocess.run(_streamlink_cmd("--can-handle-url-no-redirect", url), capture_output=True,
-                            timeout=20, creationflags=NO_WINDOW).returncode == 0
+        ok = subprocess.run(_streamlink_cmd("--can-handle-url-no-redirect", url), stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=20, creationflags=NO_WINDOW).returncode == 0
     except Exception as e:
         from . import log
         log(f"streamlink: plugin check failed ({type(e).__name__}); not running it on {key[0]}", logging.DEBUG)
