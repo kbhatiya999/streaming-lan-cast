@@ -47,7 +47,7 @@
   <div id="spd"><span id="spdT"></span><span id="spdA"></span></div>
   <script>
     const NS = 'urn:x-cast:slc';
-    const RX_VERSION = '1.58';
+    const RX_VERSION = '1.58-next';
     const stats = { stalls: 0, lastError: null };
     // What this device says it can decode, read once: the display check the cast runtime answers and
     // the media source's own. A source in a codec the device cannot decode fetches and then never plays.
@@ -906,6 +906,9 @@
     options.useShakaForHls = true;   // play HLS with Shaka (not CAF's legacy player) so the tolerant
                                      // shakaConfig above applies and the native controls work.
     options.playbackConfig = playbackConfig;
+    // Offer Next / Previous to the TV's own controls and remote when the cast carries a queue.
+    const Cmd = cast.framework.messages.Command;
+    options.supportedCommands = Cmd.ALL_BASIC_MEDIA | Cmd.QUEUE_NEXT | Cmd.QUEUE_PREV;
     options.customNamespaces = { [NS]: cast.framework.system.MessageType.JSON };
     options.maxInactivity = 3600;
     options.localSenderId = LOCAL_SENDER;   // the sender this page's own requests carry
