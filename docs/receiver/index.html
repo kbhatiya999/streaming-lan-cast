@@ -47,7 +47,7 @@
   <div id="spd"><span id="spdT"></span><span id="spdA"></span></div>
   <script>
     const NS = 'urn:x-cast:slc';
-    const RX_VERSION = '1.58-next2';
+    const RX_VERSION = '1.58-next3';
     const stats = { stalls: 0, lastError: null };
     // What this device says it can decode, read once: the display check the cast runtime answers and
     // the media source's own. A source in a codec the device cannot decode fetches and then never plays.
@@ -884,10 +884,37 @@
     // hidden it exits. CAF shows the controls on any remote key and auto-hides them a few seconds later,
     // so "time since the last key" stands in for the controls being visible. Capture phase, so this runs
     // before <cast-media-player> consumes the key.
+    // Channel up / down on the remote step through the queue. A TV with a remote shows no Next
+    // button on the player, and these keys reach the page and do nothing else here.
+    function queueKeyDir(e) {
+      const k = (e.key || '').toLowerCase();
+      if (k === 'channelup' || e.keyCode === 33) return 1;
+      if (k === 'channeldown' || e.keyCode === 34) return -1;
+      return 0;
+    }
+    let lastJumpAt = 0;
+    function jumpQueue(dir) {
+      if (Date.now() - lastJumpAt < 1500) return;   // a held key, or a second press while it loads
+      lastJumpAt = Date.now();
+      try {
+        const req = new cast.framework.messages.QueueUpdateRequestData();
+        req.requestId = 0;
+        req.jump = dir;
+        playerManager.sendLocalMediaRequest(req);
+      } catch (x) { stats.lastError = 'queue-key/' + x.message; }
+    }
+
     let lastKeyAt = 0;
     window.addEventListener('keydown', (e) => {
       const controlsVisible = (Date.now() - lastKeyAt) < 4500;
       if (e.isTrusted) lastRemoteAt = Date.now();
+      const jump = queueKeyDir(e);
+      if (jump) {
+        noteKey(e, true); lastKeyAt = Date.now();
+        e.preventDefault(); e.stopPropagation();
+        jumpQueue(jump);
+        return;
+      }
       if (tryAcceleratedSeek(e)) { noteKey(e, true); lastKeyAt = Date.now(); return; }
       noteKey(e, false);
       if (isBackKey(e)) {
