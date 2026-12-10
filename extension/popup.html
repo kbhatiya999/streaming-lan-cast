@@ -326,6 +326,35 @@
   .detected-qpill.active {
     background:var(--accent); color:var(--accent-fg); border-color:var(--accent);
   }
+  .track-nav-row {
+    margin-top:8px; display:flex; align-items:center; gap:6px;
+    padding:6px; border-radius:8px; background:var(--card); border:1px solid var(--border);
+  }
+  .track-nav-btn {
+    flex:0 0 auto; width:auto; margin:0; padding:6px 10px; font-size:11px; font-weight:600;
+    border-radius:6px; white-space:nowrap;
+  }
+  .cast-track-list {
+    margin-top:6px; max-height:112px; overflow-y:auto;
+    border:1px solid var(--border); border-radius:7px; padding:3px;
+    background:var(--card); display:flex; flex-direction:column; gap:2px;
+  }
+  .cast-track-item {
+    display:flex; align-items:center; gap:6px; width:100%; margin:0;
+    padding:4px 6px; border:0; border-radius:5px;
+    background:transparent; color:var(--fg); font-size:11px; font-weight:500; text-align:left;
+    cursor:pointer;
+  }
+  .cast-track-item:hover { background:var(--ghost); }
+  .cast-track-item.active { background:var(--sel-bg); border:1px solid var(--sel-border); font-weight:600; }
+  .cast-track-idx { flex:none; min-width:16px; font-size:10px; color:var(--muted); text-align:center; }
+  .cast-track-item.active .cast-track-idx { color:var(--sel-border); }
+  .cast-track-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cast-track-next-badge {
+    flex:none; font-size:9px; font-weight:700; padding:1px 5px; border-radius:4px;
+    background:var(--accent); color:var(--accent-fg);
+  }
+  .cast-track-dur { flex:none; font-size:10px; color:var(--muted); font-variant-numeric:tabular-nums; }
 </style>
 </head>
 <body>
@@ -608,14 +637,15 @@
         <button class="ghost" data-skip="10">+10s</button><button class="ghost" data-skip="30">+30s</button>
       </div>
     </div>
-    <div id="trackNavRow" class="row track-nav-row" style="margin-top:8px; display:flex; align-items:center; gap:6px;" hidden>
-      <button type="button" id="prevTrackBtn" class="ghost" style="flex:0 0 38px; padding:6px 0; font-size:12px;" title="Previous Track">⏮</button>
+    <div id="trackNavRow" class="track-nav-row" hidden>
+      <button type="button" id="prevTrackBtn" class="ghost track-nav-btn" title="Previous video">⏮ Prev</button>
       <div id="trackInfo" style="flex:1; min-width:0; text-align:center;">
         <div id="trackCountLabel" style="font-size:11px; font-weight:700; color:var(--accent);">Track 1 of 1</div>
         <div id="trackTitleLabel" class="muted" style="font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
       </div>
-      <button type="button" id="nextTrackBtn" class="ghost" style="flex:0 0 38px; padding:6px 0; font-size:12px;" title="Next Track">⏭</button>
+      <button type="button" id="nextTrackBtn" class="track-nav-btn" title="Next video">Next ⏭</button>
     </div>
+    <div id="castTrackList" class="cast-track-list" hidden></div>
     <div class="row" style="display:flex; gap:8px;">
       <button id="playPauseBtn" type="button" class="primary" style="flex:1; padding:9px 12px; font-weight:600; border-radius:8px; cursor:pointer;" title="Play / Pause on DLNA Device">⏸ Pause</button>
       <button id="stopBtn" class="danger" style="flex:1;" data-i18n="stopButton">Stop</button>

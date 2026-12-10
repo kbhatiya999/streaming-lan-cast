@@ -384,11 +384,13 @@ function startStatusPoll() {
     if ("lock" in s && JSON.stringify(s.lock) !== JSON.stringify(lockInfo)) { lockInfo = s.lock; renderLock(); }
     if (s.casting && inCasting) refreshSwitchBanner(s);
     if (s.casting && !inCasting && Date.now() < switchUntil) return;   // casting the tab in view instead
-    if (s.casting && !inCasting) showCasting(s.name || s.device || "", whatOf(s), s.url, s.quality, s.strategy);
+    if (s.casting && !inCasting) showCasting(s.name || s.device || "", whatOf(s), s.url, s.quality, s.strategy, s.playlist);
     else if (!s.casting && inCasting) { if (Date.now() < suppressUntil) return; showPicker(); }
     else if (s.casting && inCasting) {
       $("castingName").textContent = s.name || s.device || "";
-      $("castingTitle").textContent = whatOf(s);
+      $("castingTitle").textContent = (Number(s.playlist_count || 0) > 1 && s.queue_mode !== "append" && s.current_track_title)
+        ? s.current_track_title
+        : whatOf(s);
       updateStrategyDisplay(s.strategy);
       // recover the quality dropdown if state arrived after the view was shown (e.g. helper restart)
       if (s.url && s.url !== qCtx.castQuality.url) populateCastQuality(s.url, s.quality);
@@ -1422,7 +1424,18 @@ async function castQueueVideos() {
     if (btn) btn.disabled = false;
     castEnabled();
     if (r.ok) {
-      showCasting(r.name || dev.name, whatOf(r) || r.title, r.url || "", r.quality || quality, r.strategy || "proxied-hls", r.playlist);
+      const effMode = r.queue_mode || (isAppend ? "append" : "playlist");
+      lastStatus = Object.assign({}, lastStatus || {}, {
+        casting: true,
+        kind: r.kind || dev.kind || "dlna",
+        strategy: r.strategy || "",
+        queue_mode: effMode,
+        current_track: Number(r.current_track || 0),
+        current_track_title: r.current_track_title || firstTitle || "",
+        playlist_count: Number(r.playlist_count || castQueue.length),
+        playlist: r.playlist || castQueue.map((it, idx) => ({ index: idx, url: it.url, title: it.title, duration: it.duration || 0 })),
+      });
+      showCasting(r.name || dev.name, whatOf(r) || r.title, r.url || firstUrl || "", r.quality || quality, r.strategy || "proxied-hls", lastStatus.playlist);
     } else {
       notify(castFailMsg(r), "err");
     }
@@ -1436,41 +1449,98 @@ async function castQueueVideos() {
 function renderPlaylistStatus(playlist) {
   const pStatus = $("playlistStatus");
   const navRow = $("trackNavRow");
-  const count = (playlist && playlist.length) || (lastStatus && lastStatus.playlist_count) || 1;
-  const curTrack = (lastStatus && Number(lastStatus.current_track || 0)) || 0;
-  const curTitle = (lastStatus && lastStatus.current_track_title) || "";
+  const listEl = $("castTrackList");
+  const plItems = (Array.isArray(playlist) && playlist.length > 0)
+    ? playlist
+    : ((lastStatus && Array.isArray(lastStatus.playlist)) ? lastStatus.playlist : []);
+  const count = Math.max(
+    plItems.length || 0,
+    (lastStatus && Number(lastStatus.playlist_count || 0)) || 0,
+    1
+  );
   const queueMode = (lastStatus && lastStatus.queue_mode) || (queueAppendMode ? "append" : "playlist");
+  const isAppend = (queueMode === "append");
+  const metricsT = Number((lastStatus && lastStatus.metrics && lastStatus.metrics.t) || 0);
+  let curTrack = (lastStatus && typeof lastStatus.current_track === "number")
+    ? Number(lastStatus.current_track)
+    : Number((lastStatus && lastStatus.current_track) || 0);
 
-  if (queueMode === "append" && count > 1) {
-    if (pStatus) {
-      pStatus.hidden = false;
-      $("playlistCount").textContent = "📑 " + (t("combinedTimeline") || "Combined Timeline: {0} videos (Append Mode)").replace("{0}", count).replace("$COUNT$", count);
+  if (isAppend && plItems.length > 1) {
+    let ch = 0;
+    for (let i = 0; i < plItems.length; i++) {
+      if (metricsT + 0.5 >= Number(plItems[i].start_time || 0)) ch = i;
     }
-    if (navRow) {
-      navRow.hidden = true;
-    }
+    curTrack = ch;
+  }
+  const curTitle = isAppend
+    ? ((plItems[curTrack] && plItems[curTrack].title) || "")
+    : ((lastStatus && lastStatus.current_track_title) || (plItems[curTrack] && plItems[curTrack].title) || "");
+
+  if (count <= 1) {
+    if (pStatus) pStatus.hidden = true;
+    if (navRow) navRow.hidden = true;
+    if (listEl) { listEl.hidden = true; listEl.replaceChildren(); }
     return;
   }
 
-  if (count > 1) {
-    if (pStatus) {
-      pStatus.hidden = false;
-      $("playlistCount").textContent = "📑 " + (t("playlistItems") || "Playlist: {0} videos").replace("{0}", count).replace("$COUNT$", count);
+  if (pStatus) {
+    pStatus.hidden = false;
+    const rawMsg = isAppend
+      ? (t("combinedTimeline") || "Combined Timeline: {0} videos (Append Mode)")
+      : (t("playlistItems", [String(count)]) || "Playlist: {0} videos");
+    $("playlistCount").textContent = "📑 " + rawMsg.replace("{0}", String(count)).replace("$COUNT$", String(count));
+  }
+
+  const canChapterSeek = isAppend && !!(lastStatus && lastStatus.seekable === "vod");
+  if (navRow) {
+    navRow.hidden = isAppend && !canChapterSeek;
+    const countLabel = $("trackCountLabel");
+    if (countLabel) countLabel.textContent = `${isAppend ? "Chapter" : "Track"} ${curTrack + 1} of ${count}`;
+    const titleLabel = $("trackTitleLabel");
+    if (titleLabel) titleLabel.textContent = curTitle || "";
+    const prevBtn = $("prevTrackBtn");
+    if (prevBtn) prevBtn.disabled = (curTrack <= 0);
+    const nextBtn = $("nextTrackBtn");
+    if (nextBtn) nextBtn.disabled = (curTrack >= count - 1);
+  }
+
+  if (listEl) {
+    if (plItems.length > 1 && (!isAppend || canChapterSeek)) {
+      listEl.hidden = false;
+      listEl.replaceChildren();
+      plItems.forEach((item, i) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "cast-track-item" + (i === curTrack ? " active" : "");
+        const idxEl = document.createElement("span");
+        idxEl.className = "cast-track-idx";
+        idxEl.textContent = (i === curTrack) ? "▶" : `${i + 1}.`;
+        const tEl = document.createElement("span");
+        tEl.className = "cast-track-title";
+        tEl.textContent = item.title || item.url || `Video ${i + 1}`;
+        row.append(idxEl, tEl);
+        if (i === curTrack + 1) {
+          const nxt = document.createElement("span");
+          nxt.className = "cast-track-next-badge";
+          nxt.textContent = "Next";
+          row.appendChild(nxt);
+        } else if (Number(item.duration || 0) > 0) {
+          const dEl = document.createElement("span");
+          dEl.className = "cast-track-dur";
+          dEl.textContent = clock(Number(item.duration));
+          row.appendChild(dEl);
+        }
+        row.title = item.title || item.url || "";
+        row.addEventListener("click", () => {
+          if (isAppend) seekTo(Number(item.start_time || 0));
+          else jumpToTrack(i);
+        });
+        listEl.appendChild(row);
+      });
+    } else {
+      listEl.hidden = true;
+      listEl.replaceChildren();
     }
-    if (navRow) {
-      navRow.hidden = false;
-      const countLabel = $("trackCountLabel");
-      if (countLabel) countLabel.textContent = `Track ${curTrack + 1} of ${count}`;
-      const titleLabel = $("trackTitleLabel");
-      if (titleLabel) titleLabel.textContent = curTitle || "";
-      const prevBtn = $("prevTrackBtn");
-      if (prevBtn) prevBtn.disabled = (curTrack <= 0);
-      const nextBtn = $("nextTrackBtn");
-      if (nextBtn) nextBtn.disabled = (curTrack >= count - 1);
-    }
-  } else {
-    if (pStatus) pStatus.hidden = true;
-    if (navRow) navRow.hidden = true;
   }
 }
 
@@ -1485,28 +1555,60 @@ function flashAdded(btn) {
   }, 1200);
 }
 
-async function skipNextTrack() {
+async function navigateTrack(path, actionLabel) {
+  if (lastStatus && lastStatus.queue_mode === "append" && Array.isArray(lastStatus.playlist) && lastStatus.playlist.length > 1) {
+    if (path === "/next" || path === "/prev") {
+      const pl = lastStatus.playlist;
+      const metricsT = Number((lastStatus.metrics && lastStatus.metrics.t) || 0);
+      let ch = 0;
+      for (let i = 0; i < pl.length; i++) {
+        if (metricsT + 0.5 >= Number(pl[i].start_time || 0)) ch = i;
+      }
+      const nextIdx = Math.max(0, Math.min(pl.length - 1, ch + (path === "/next" ? 1 : -1)));
+      if (nextIdx !== ch) {
+        seekTo(Number(pl[nextIdx].start_time || 0));
+        notify(`${actionLabel}: Chapter ${nextIdx + 1}`, "info");
+      }
+      return;
+    }
+  }
+  const prevBtn = $("prevTrackBtn");
+  const nextBtn = $("nextTrackBtn");
+  if (prevBtn) prevBtn.disabled = true;
+  if (nextBtn) nextBtn.disabled = true;
   try {
-    const r = await call("/next", { method: "POST" });
+    const r = await call(path, { method: "POST" });
     if (r && r.ok) {
-      notify(`Skipped to Track ${Number(r.current_track || 0) + 1}`, "info");
-      pollStatus();
+      lastStatus = Object.assign({}, lastStatus || {}, {
+        current_track: Number(r.current_track || 0),
+        current_track_title: r.title || "",
+        playlist_count: Number(r.playlist_count || (lastStatus && lastStatus.playlist_count) || 1),
+        queue_mode: r.queue_mode || (lastStatus && lastStatus.queue_mode) || "playlist",
+        playlist: r.playlist || (lastStatus && lastStatus.playlist) || [],
+      });
+      if (r.title && $("castingTitle")) $("castingTitle").textContent = r.title;
+      notify(`${actionLabel} (Track ${Number(r.current_track || 0) + 1})`, "info");
+      renderPlaylistStatus(lastStatus.playlist);
+    } else {
+      notify((r && (r.error || r.error_detail || r.reason)) || `Failed to switch track`, "err");
+      renderPlaylistStatus();
     }
   } catch (err) {
-    notify(err.message || "Failed to skip track", "err");
+    notify((err && err.unauthorized) ? t("needTokenHint") : ((err && err.message) || "Failed to switch track"), "err");
+    renderPlaylistStatus();
   }
 }
 
+async function skipNextTrack() {
+  return navigateTrack("/next", "Next video");
+}
+
 async function skipPrevTrack() {
-  try {
-    const r = await call("/prev", { method: "POST" });
-    if (r && r.ok) {
-      notify(`Back to Track ${Number(r.current_track || 0) + 1}`, "info");
-      pollStatus();
-    }
-  } catch (err) {
-    notify(err.message || "Failed to go to previous track", "err");
-  }
+  return navigateTrack("/prev", "Previous video");
+}
+
+async function jumpToTrack(idx) {
+  return navigateTrack(`/playlist/jump?index=${encodeURIComponent(String(idx))}`, "Playing");
 }
 
 async function onCastAddQueue() {
@@ -1551,9 +1653,16 @@ async function addLibraryEntryToQueue(e, btn, quality = "best") {
       const body = `url=${encodeURIComponent(e.page)}&title=${encodeURIComponent(title)}&media=${encodeURIComponent(media)}&quality=${encodeURIComponent(quality || "best")}&duration=${dur}&headers=${encodeURIComponent(JSON.stringify(headers))}` + (Object.keys(lad).length ? `&ladder=${encodeURIComponent(JSON.stringify(lad))}` : ``) + `&append=1`;
       const r = await call("/append", { method: "POST", body });
       if (r && r.ok) {
+        lastStatus = Object.assign({}, lastStatus || {}, {
+          queue_mode: r.queue_mode || (lastStatus && lastStatus.queue_mode) || "playlist",
+          current_track: Number(r.current_track || 0),
+          current_track_title: r.current_track_title || "",
+          playlist_count: Number(r.playlist_count || 2),
+          playlist: r.playlist || (lastStatus && lastStatus.playlist) || [],
+        });
         notify(`Added to cast playlist (${r.playlist_count || 2} videos)`, "info");
         flashAdded(btn);
-        pollStatus();
+        renderPlaylistStatus(lastStatus.playlist);
       }
     } catch (err) {
       notify(err.message || "Failed to add to cast", "err");
@@ -3325,11 +3434,28 @@ async function castCurrentTab(over) {
     if (r.ok) {
       if (over && over.append) {
         if ($("appendCurrentBtn")) $("appendCurrentBtn").disabled = false;
+        lastStatus = Object.assign({}, lastStatus || {}, {
+          queue_mode: r.queue_mode || (lastStatus && lastStatus.queue_mode) || "playlist",
+          current_track: Number(r.current_track || 0),
+          current_track_title: r.current_track_title || "",
+          playlist_count: Number(r.playlist_count || 2),
+          playlist: r.playlist || (lastStatus && lastStatus.playlist) || [],
+        });
         notify(tOr("appendedSuccess", "Video appended to cast timeline!"), "info");
-        renderPlaylistStatus(r.playlist || (r.playlist_count ? new Array(r.playlist_count) : null));
+        renderPlaylistStatus(lastStatus.playlist);
         renderSeek(r);
         return;
       }
+      lastStatus = Object.assign({}, lastStatus || {}, {
+        casting: true,
+        kind: r.kind || dev.kind || "dlna",
+        strategy: r.strategy || "",
+        queue_mode: r.queue_mode || (queueAppendMode ? "append" : "playlist"),
+        current_track: Number(r.current_track || 0),
+        current_track_title: r.current_track_title || "",
+        playlist_count: Number(r.playlist_count || 1),
+        playlist: r.playlist || [],
+      });
       // remember this cast's quality list extension-wide so the cast view shows it in any window/tab
       // without re-deriving it (the renditions don't change for the life of the cast).
       try { await browser.storage.session.set({ castQuals: { url: r.url || url, manual: !!supplied,

@@ -184,6 +184,26 @@
       },
     };
 
+    function normalizeMediaInfo(m) {
+      if (!m || typeof m !== 'object') return;
+      m.contentUrl = m.contentUrl || m.contentId;
+      const url = m.contentUrl || '';
+      const path = url.split('?')[0].toLowerCase();
+      if (!m.contentType) {
+        if (path.endsWith('.webm')) m.contentType = 'video/webm';
+        else if (path.endsWith('.mp4') || path.endsWith('.m4v') || path.endsWith('.mov')) m.contentType = 'video/mp4';
+        else if (path.endsWith('.mpd')) m.contentType = 'application/dash+xml';
+        else m.contentType = 'application/x-mpegurl';
+      }
+      const isVod = url.indexOf('rp=1') === -1 && (url.indexOf('vod=1') !== -1 || m.streamType === cast.framework.messages.StreamType.BUFFERED);
+      m.streamType = isVod ? cast.framework.messages.StreamType.BUFFERED
+                           : cast.framework.messages.StreamType.LIVE;
+      if (url.indexOf('ts=1') !== -1) {
+        m.hlsSegmentFormat = cast.framework.messages.HlsSegmentFormat.TS;
+        m.hlsVideoSegmentFormat = cast.framework.messages.HlsVideoSegmentFormat.MPEG2_TS;
+      }
+    }
+
     // LOAD: a direct media file (video/*, served with byte-range seeking) or a VOD HLS (tagged ?vod=1)
     // plays as a seekable BUFFERED stream; a live source stays LIVE. Headers/token are injected by the
     // helper's proxy, so the player just fetches our CORS-enabled proxy - no per-request auth here.
@@ -193,7 +213,7 @@
         sbs.length = 0;                    // new load -> new MediaSource; drop the old SourceBuffers
         m.contentUrl = m.contentUrl || m.contentId;   // pychromecast sets contentId; the player loads contentUrl
         const url = m.contentUrl || '';
-        const path = url.split('?')[0];
+        const path = url.split('?')[0].toLowerCase();
         // Show the loading logo for a fresh cast only. A LOAD tagged sw=1 swaps the source of a cast
         // already on screen (a rewind, or a recovery), where the logo would turn a short gap into a
         // full restart cue.
@@ -214,9 +234,12 @@
         }
         // A replayed window is a live presentation whatever else its url says: helper 0.5.13 marks a
         // YouTube live window with vod=1 as well as rp=1, and loaded as a video it has no live range.
-        const isVod = url.indexOf('vod=1') !== -1 && url.indexOf('rp=1') === -1;
+        const isVod = url.indexOf('rp=1') === -1 && (url.indexOf('vod=1') !== -1 || m.streamType === cast.framework.messages.StreamType.BUFFERED);
         m.streamType = isVod ? cast.framework.messages.StreamType.BUFFERED
                              : cast.framework.messages.StreamType.LIVE;
+        if (req.queueData && Array.isArray(req.queueData.items)) {
+          for (const it of req.queueData.items) { if (it && it.media) normalizeMediaInfo(it.media); }
+        }
         // Without the ts=1 tag, the player finds the segment format out on its own.
         // A live HLS tagged ll=1 (Twitch/Kick/YouTube) rides closer to the edge with a shallower buffer;
         // a VOD seeks freely and has no live edge, so it drops the presentation delay.
@@ -274,6 +297,16 @@
     }
     try {
       const MT = cast.framework.messages.MessageType;
+      if (MT.QUEUE_INSERT) {
+        playerManager.setMessageInterceptor(MT.QUEUE_INSERT, (req) => {
+          try {
+            if (req && Array.isArray(req.items)) {
+              for (const it of req.items) { if (it && it.media) normalizeMediaInfo(it.media); }
+            }
+          } catch (e) {}
+          return req;
+        });
+      }
       if (MT.FOCUS_STATE) {
         playerManager.setMessageInterceptor(MT.FOCUS_STATE, (req) => {
           focus.state = String((req && req.state) || '');
@@ -790,6 +823,10 @@
     const options = new cast.framework.CastReceiverOptions();
     options.useShakaForHls = true;   // play HLS with Shaka (not CAF's legacy player) so the tolerant
                                      // shakaConfig above applies and the native controls work.
+    try {
+      const Cmd = cast.framework.messages && cast.framework.messages.Command;
+      if (Cmd) options.supportedCommands = (Cmd.ALL_BASIC_MEDIA || 12303) | (Cmd.QUEUE_NEXT || 64) | (Cmd.QUEUE_PREV || 128);
+    } catch (e) {}
     options.playbackConfig = playbackConfig;
     options.customNamespaces = { [NS]: cast.framework.system.MessageType.JSON };
     options.maxInactivity = 3600;

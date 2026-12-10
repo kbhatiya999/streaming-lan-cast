@@ -1,13 +1,15 @@
 """Thread-safe active session and state manager for streaming-lan-cast control daemon."""
 
+import json
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..config import (
     _CAST_SNAP_FIELDS,
     PIDFILE,
+    PROXY_CTL_FILE,
 )
 from ..core.enums import SourceKind, TransportProtocol, TransportState
 from ..core.models import ActionResponse, CastSessionState
@@ -149,15 +151,16 @@ class CastStateManager:
         import urllib.parse
         from ..core.session_record import read_session
         from ..drivers.dlna import didl, didl_hls, didl_vod
-        if not self.playlist.items or idx >= len(self.playlist.items):
+        if not self.playlist.items or idx < 0 or idx >= len(self.playlist.items):
             return "", "", None
         cur_item = self.playlist.items[idx]
         title = cur_item.title or f"Track {idx + 1}"
         sess = read_session() or {}
         local_url = sess.get("local_url", "")
-        strat = sess.get("strategy", "")
-        is_mp4 = local_url.endswith(".mp4") or strat in ("seekable-file", "stitched-mp4")
-        if local_url:
+        strat = (sess.get("strategy", "") or self.state.strategy or "").lower()
+        track_capable = strat in ("", "file-proxy", "proxied-hls", "stitched-mp4")
+        is_mp4 = local_url.endswith(".mp4") or local_url.endswith(".webm") or strat in ("file-proxy", "seekable-file", "stitched-mp4")
+        if local_url and track_capable:
             p_split = urllib.parse.urlsplit(local_url)
             base_proxy = f"{p_split.scheme}://{p_split.netloc}"
             if is_mp4:
@@ -168,7 +171,7 @@ class CastStateManager:
                 meta = didl_hls(url, title)
         else:
             url = cur_item.media_url or cur_item.url
-            if url and (".mp4" in url or is_mp4):
+            if url and (".mp4" in url or ".webm" in url or is_mp4):
                 meta = didl_vod(url, title, "video/mp4")
             elif url and ".m3u8" in url:
                 meta = didl_hls(url, title)
@@ -191,94 +194,120 @@ class CastStateManager:
                 try:
                     u, t, m = self._get_track_target(idx)
                     self.active_player.set_next(u, t, meta=m)
-                except Exception as e:
+                except Exception:
                     pass
             save_cast_state(self.state.to_dict())
             return idx
 
-    def next_track(self) -> ActionResponse:
-        """Advance to next track in playlist."""
+    def _switch_to_track(
+        self,
+        target_idx: int,
+        direction: int = 0,
+        relaunch_fn: Optional[Callable[[PlaylistItem, int], None]] = None,
+    ) -> ActionResponse:
+        """Switch active playback to playlist index `target_idx` uniformly across transports."""
         with self._lock:
-            if not self.playlist.items or self.state.current_track >= len(self.playlist.items) - 1:
-                return ActionResponse(ok=False, reason="AT_END_OF_PLAYLIST", error_detail="Already at the last track")
-            self.state.current_track += 1
-            self.state.duration = self.playlist.items[self.state.current_track].duration
-            cur_url, cur_title, cur_meta = self._get_track_target(self.state.current_track)
-            self.state.current_track_title = cur_title
-
-            resp = ActionResponse(ok=False)
-            if self.active_player:
-                from ..drivers.player import DlnaPlayer, CastPlayer
-                if isinstance(self.active_player, DlnaPlayer):
-                    from ..drivers.dlna import set_and_play
-                    try:
-                        set_and_play(self.active_player.driver.control_url, cur_url, cur_title, meta=cur_meta)
-                        resp = ActionResponse(ok=True)
-                    except Exception as e:
-                        resp = ActionResponse(ok=False, error_detail=str(e))
-                elif isinstance(self.active_player, CastPlayer):
-                    try:
-                        content_type = "video/mp4" if ".mp4" in cur_url else "application/vnd.apple.mpegurl"
-                        self.active_player.driver.mc.play_media(cur_url, content_type=content_type, title=cur_title)
-                        resp = ActionResponse(ok=True)
-                    except Exception as e:
-                        resp = ActionResponse(ok=False, error_detail=str(e))
-                else:
-                    resp = self.active_player.next_track()
-            else:
-                resp = ActionResponse(ok=True)
-
-            # Stage the track after this one if available
-            if self.active_player and self.state.current_track + 1 < len(self.playlist.items):
-                nxt_url, nxt_title, nxt_meta = self._get_track_target(self.state.current_track + 1)
-                try:
-                    self.active_player.set_next(nxt_url, nxt_title, meta=nxt_meta)
-                except Exception:
-                    pass
-            save_cast_state(self.state.to_dict())
-            return resp
-
-    def prev_track(self) -> ActionResponse:
-        """Go back to previous track in playlist."""
-        with self._lock:
-            if not self.playlist.items or self.state.current_track <= 0:
+            if not self.playlist.items:
+                return ActionResponse(ok=False, reason="EMPTY_PLAYLIST", error_detail="No tracks in playlist")
+            if target_idx < 0:
                 return ActionResponse(ok=False, reason="AT_START_OF_PLAYLIST", error_detail="Already at the first track")
-            self.state.current_track -= 1
-            self.state.duration = self.playlist.items[self.state.current_track].duration
-            cur_url, cur_title, cur_meta = self._get_track_target(self.state.current_track)
-            self.state.current_track_title = cur_title
+            if target_idx >= len(self.playlist.items):
+                return ActionResponse(ok=False, reason="AT_END_OF_PLAYLIST", error_detail="Already at the last track")
 
+            from ..core.session_record import read_session, write_session
+            from ..drivers.player import CastPlayer, DlnaPlayer
+            sess = read_session() or {}
+            strat = (sess.get("strategy", "") or self.state.strategy or "").lower()
+            track_capable = strat in ("", "file-proxy", "proxied-hls", "stitched-mp4")
+
+            cur_item = self.playlist.items[target_idx]
+            cur_url, cur_title, cur_meta = self._get_track_target(target_idx)
+            self.state.current_track = target_idx
+            self.state.duration = cur_item.duration
+            self.state.current_track_title = cur_title
+            if cur_item.url:
+                self.state.url = cur_item.url
+            if cur_item.media_url:
+                self.state.media_url = cur_item.media_url
+            self.state.title = cur_title
+
+            player = self.active_player
             resp = ActionResponse(ok=False)
-            if self.active_player:
-                from ..drivers.player import DlnaPlayer, CastPlayer
-                if isinstance(self.active_player, DlnaPlayer):
+
+            if isinstance(player, DlnaPlayer):
+                if sess.get("local_url") and not track_capable and relaunch_fn is not None:
+                    try:
+                        relaunch_fn(cur_item, target_idx)
+                        resp = ActionResponse(ok=True)
+                    except Exception as e:
+                        resp = ActionResponse(ok=False, reason="RELAUNCH_ERROR", error_detail=str(e))
+                else:
                     from ..drivers.dlna import set_and_play
                     try:
-                        set_and_play(self.active_player.driver.control_url, cur_url, cur_title, meta=cur_meta)
+                        set_and_play(player.driver.control_url, cur_url, cur_title, meta=cur_meta)
                         resp = ActionResponse(ok=True)
                     except Exception as e:
-                        resp = ActionResponse(ok=False, error_detail=str(e))
-                elif isinstance(self.active_player, CastPlayer):
+                        resp = ActionResponse(ok=False, reason="DLNA_ERROR", error_detail=str(e))
+            elif isinstance(player, CastPlayer):
+                if proxy_alive() and track_capable and cur_url:
+                    mime = "application/x-mpegurl" if ".m3u8" in cur_url.lower() else ("video/webm" if ".webm" in cur_url.lower() else "video/mp4")
                     try:
-                        content_type = "video/mp4" if ".mp4" in cur_url else "application/vnd.apple.mpegurl"
-                        self.active_player.driver.mc.play_media(cur_url, content_type=content_type, title=cur_title)
+                        with open(PROXY_CTL_FILE, "w", encoding="utf-8") as cf:
+                            json.dump({
+                                "go": "track",
+                                "index": target_idx,
+                                "url": cur_url,
+                                "title": cur_title,
+                                "mime": mime,
+                                "ts": time.time(),
+                            }, cf)
+                        resp = ActionResponse(ok=True)
+                    except OSError as e:
+                        resp = player.play_track(cur_url, cur_title, content_type=mime)
+                elif relaunch_fn is not None:
+                    try:
+                        relaunch_fn(cur_item, target_idx)
                         resp = ActionResponse(ok=True)
                     except Exception as e:
-                        resp = ActionResponse(ok=False, error_detail=str(e))
+                        resp = ActionResponse(ok=False, reason="RELAUNCH_ERROR", error_detail=str(e))
                 else:
-                    resp = self.active_player.prev_track()
+                    resp = player.play_track(cur_url, cur_title)
+            elif player:
+                if direction > 0:
+                    resp = player.next_track()
+                elif direction < 0:
+                    resp = player.prev_track()
+                else:
+                    resp = ActionResponse(ok=True)
             else:
                 resp = ActionResponse(ok=True)
 
-            # Stage the track after this one if available
-            if self.active_player and self.state.current_track + 1 < len(self.playlist.items):
-                nxt_url, nxt_title, nxt_meta = self._get_track_target(self.state.current_track + 1)
+            if player and target_idx + 1 < len(self.playlist.items):
+                nxt_url, nxt_title, nxt_meta = self._get_track_target(target_idx + 1)
                 try:
-                    self.active_player.set_next(nxt_url, nxt_title, meta=nxt_meta)
+                    player.set_next(nxt_url, nxt_title, meta=nxt_meta)
+                except Exception:
+                    pass
+
+            if sess or proxy_alive():
+                try:
+                    write_session(current_track=target_idx, current_title=cur_title, duration=cur_item.duration)
                 except Exception:
                     pass
             save_cast_state(self.state.to_dict())
             return resp
+
+    def next_track(self, relaunch_fn: Optional[Callable[[PlaylistItem, int], None]] = None) -> ActionResponse:
+        """Advance to next track in playlist."""
+        return self._switch_to_track(self.state.current_track + 1, direction=1, relaunch_fn=relaunch_fn)
+
+    def prev_track(self, relaunch_fn: Optional[Callable[[PlaylistItem, int], None]] = None) -> ActionResponse:
+        """Go back to previous track in playlist."""
+        return self._switch_to_track(self.state.current_track - 1, direction=-1, relaunch_fn=relaunch_fn)
+
+    def jump_track(self, target_idx: int, relaunch_fn: Optional[Callable[[PlaylistItem, int], None]] = None) -> ActionResponse:
+        """Jump directly to `target_idx` in playlist."""
+        return self._switch_to_track(target_idx, direction=0, relaunch_fn=relaunch_fn)
 
     def update_title(self, title: str, epoch: int) -> bool:
         """Update session title if epoch matches current session."""

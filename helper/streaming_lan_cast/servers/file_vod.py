@@ -31,6 +31,7 @@ def make_file_vod_handler(
     hdrs = dict(headers or {})
     hdrs.setdefault("User-Agent", "Mozilla/5.0")
     said = {"off": False}
+    dynamic_items = list(items) if isinstance(items, list) else []
 
     track_store = {}
 
@@ -48,24 +49,24 @@ def make_file_vod_handler(
 
         if idx > 0:
             it = None
-            if items and idx < len(items):
-                it = items[idx]
+            if idx < len(dynamic_items):
+                it = dynamic_items[idx]
             else:
                 try:
-                    from ..control.state import state_mgr
-                    if state_mgr and state_mgr.playlist and idx < len(state_mgr.playlist.items):
-                        it = state_mgr.playlist.items[idx]
+                    import json
+                    from ..config import PLAYLIST_FILE
+                    with open(PLAYLIST_FILE, "r", encoding="utf-8") as pf:
+                        p_data = json.load(pf)
+                        p_items = p_data.get("items", [])
+                        if idx < len(p_items):
+                            it = p_items[idx]
                 except Exception:
                     pass
                 if not it:
                     try:
-                        import json
-                        from ..config import PLAYLIST_FILE
-                        with open(PLAYLIST_FILE, "r", encoding="utf-8") as pf:
-                            p_data = json.load(pf)
-                            p_items = p_data.get("items", [])
-                            if idx < len(p_items):
-                                it = p_items[idx]
+                        from ..control.state import state_mgr
+                        if state_mgr and state_mgr.playlist and idx < len(state_mgr.playlist.items):
+                            it = state_mgr.playlist.items[idx]
                     except Exception:
                         pass
             if it:
@@ -181,6 +182,59 @@ def make_file_vod_handler(
 
         def do_GET(self):
             self._serve(head=False)
+
+        def do_POST(self):
+            if self._foreign():
+                self.send_error(403)
+                return
+            p = re.sub(r"\?.*$", "", self.path)
+            if p not in ("/append", "/append_item"):
+                self.send_error(404)
+                return
+            import json
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(min(max(0, length), 1048576)).decode("utf-8", "replace")
+                data = json.loads(raw) if raw else {}
+            except Exception as e:
+                self.send_error(400, str(e))
+                return
+            if not isinstance(data, dict):
+                self.send_error(400, "invalid payload")
+                return
+            if not dynamic_items:
+                dynamic_items.append({
+                    "url": source_url,
+                    "media": source_url,
+                    "duration": float(duration or 0.0),
+                    "headers": dict(hdrs),
+                    "medias": list(candidates or []),
+                })
+            new_it = {
+                "url": data.get("url") or data.get("media_url") or data.get("media") or "",
+                "media": data.get("media_url") or data.get("media") or data.get("url") or "",
+                "title": data.get("title") or "",
+                "duration": float(data.get("duration") or 0.0),
+                "headers": data.get("headers") or dict(hdrs),
+                "medias": data.get("medias") or data.get("candidates") or [],
+            }
+            idx = len(dynamic_items)
+            dynamic_items.append(new_it)
+            track_store.pop(idx, None)
+            resp = json.dumps({
+                "ok": True,
+                "index": idx,
+                "duration": new_it["duration"],
+                "count": len(dynamic_items),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            try:
+                self.wfile.write(resp)
+            except OSError:
+                pass
 
         def _serve(self, head):
             if self._foreign():

@@ -280,10 +280,15 @@ class DeviceResolutionStage(PipelineStage):
         ctx.dev_caps = DeviceCaps(model=dev_model or dev_name, transport="cast" if ctx.is_cast else "dlna")
 
         explicit_profile = (q.get("profile", [""])[0]).strip()
+        auto_prof = DeviceProfileRegistry.resolve(model=dev_model, name=dev_name)
         if explicit_profile and explicit_profile.lower() != "auto":
-            ctx.target_profile = DeviceProfileRegistry.get(explicit_profile)
+            cand_prof = DeviceProfileRegistry.get(explicit_profile)
+            if ctx.is_cast and cand_prof and cand_prof.preferred_transport == "dlna" and cand_prof.name != auto_prof.name:
+                ctx.target_profile = auto_prof
+            else:
+                ctx.target_profile = cand_prof
         else:
-            ctx.target_profile = DeviceProfileRegistry.resolve(model=dev_model, name=dev_name)
+            ctx.target_profile = auto_prof
 
         ctx.site_plugin = SiteRegistry.resolve(ctx.url or ctx.media)
 
@@ -575,17 +580,30 @@ class WorkerSpawnStage(PipelineStage):
                         duration=float(q_it.get("duration", 0.0) or 0.0),
                         headers=q_it.get("headers", {}),
                     ))
-                if ctx.is_append_mode:
+                # Chromecast cannot stream /queue/combined.ts for non-HLS MP4 queues; treat non-combined
+                # Cast queues as sequential playlist tracks so auto-advance and Next/Prev always work.
+                effective_append = ctx.is_append_mode and not (
+                    ctx.is_cast and len(ctx.state_mgr.playlist.items) > 1
+                    and (ctx.strategy or "").lower() not in ("proxied-hls", "stitched-mp4")
+                )
+                if effective_append:
                     ctx.state_mgr.state.duration = ctx.state_mgr.playlist.total_duration
                     ctx.state_mgr.state.queue_mode = "append"
                 else:
                     ctx.state_mgr.state.duration = ctx.state_mgr.playlist.items[0].duration if ctx.state_mgr.playlist.items else 0.0
                     ctx.state_mgr.state.queue_mode = "playlist"
+                ctx.is_append_mode = effective_append
                 ctx.state_mgr.state.playlist_count = ctx.state_mgr.playlist.count
                 ctx.state_mgr.state.playlist = ctx.state_mgr.playlist.to_snap()
                 ctx.state_mgr.state.current_track = 0
                 ctx.state_mgr.state.current_track_title = ctx.state_mgr.playlist.items[0].title if ctx.state_mgr.playlist.items else ""
                 save_state_fn(ctx.state_mgr.state.to_dict())
+                if len(ctx.queue_items) > 1:
+                    try:
+                        with open(PLAYLIST_FILE, "w", encoding="utf-8") as f:
+                            json.dump({"items": ctx.queue_items, "mode": ctx.state_mgr.state.queue_mode}, f)
+                    except Exception:
+                        pass
 
             ctx.state_mgr.state.hold = ctx.hold
             ctx.state_mgr.state.auto_note = {}

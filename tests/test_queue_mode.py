@@ -568,6 +568,439 @@ class TestPlaylistTrackNavigation(unittest.TestCase):
         mgr.state.reset()
         self.assertEqual(mgr.state.queue_mode, "playlist")
 
+    def test_cast_player_track_navigation_and_jump(self):
+        """Verify CastStateManager.next_track/prev_track/jump_track support CastPlayer via
+        PROXY_CTL_FILE when proxy is alive, relaunch_fn for non-track strategies, and
+        CastPlayer.play_track when reconnecting without proxy_alive."""
+        import tempfile
+        from streaming_lan_cast.core.enums import TransportProtocol
+        from streaming_lan_cast.drivers.player import CastPlayer
+
+        with tempfile.TemporaryDirectory() as td:
+            ctl_path = os.path.join(td, "proxy_ctl.json")
+            mgr = CastStateManager()
+            mgr.state.kind = TransportProtocol.CAST
+            mgr.state.url = "http://site.com/v1"
+            mgr.state.strategy = "file-proxy"
+            mgr.playlist.append(PlaylistItem(index=0, url="http://site.com/v1", media_url="http://media.com/v1.mp4", title="Clip 1", duration=120.0))
+            mgr.playlist.append(PlaylistItem(index=1, url="http://site.com/v2", media_url="http://media.com/v2.mp4", title="Clip 2", duration=240.0))
+
+            cp = CastPlayer(tv="192.168.1.13", name="Hallway")
+            mgr.set_player(cp)
+
+            with patch("streaming_lan_cast.control.state.PROXY_CTL_FILE", ctl_path), \
+                 patch("streaming_lan_cast.control.state.proxy_alive", return_value=True), \
+                 patch("streaming_lan_cast.core.session_record.read_session", return_value={"local_url": "http://192.168.1.15:8088/abc/clip.mp4", "strategy": "file-proxy"}), \
+                 patch("streaming_lan_cast.core.session_record.write_session"):
+                res_n = mgr.next_track()
+                self.assertTrue(res_n.ok)
+                self.assertEqual(mgr.state.current_track, 1)
+                self.assertEqual(mgr.state.current_track_title, "Clip 2")
+                with open(ctl_path, "r", encoding="utf-8") as cf:
+                    ctl = json.load(cf)
+                self.assertEqual(ctl.get("go"), "track")
+                self.assertEqual(ctl.get("index"), 1)
+                self.assertEqual(ctl.get("url"), "http://192.168.1.15:8088/track/1/video.mp4")
+
+                res_p = mgr.prev_track()
+                self.assertTrue(res_p.ok)
+                self.assertEqual(mgr.state.current_track, 0)
+                with open(ctl_path, "r", encoding="utf-8") as cf:
+                    ctl2 = json.load(cf)
+                self.assertEqual(ctl2.get("index"), 0)
+                self.assertEqual(ctl2.get("url"), "http://192.168.1.15:8088/track/0/video.mp4")
+
+            # When strategy is non-track-capable (e.g. remux-hls), jump_track invokes relaunch_fn
+            relaunched = []
+            mgr.state.strategy = "remux-hls"
+            with patch("streaming_lan_cast.control.state.proxy_alive", return_value=True), \
+                 patch("streaming_lan_cast.core.session_record.read_session", return_value={"local_url": "http://192.168.1.15:8088/out.m3u8", "strategy": "remux-hls"}), \
+                 patch("streaming_lan_cast.core.session_record.write_session"):
+                res_j = mgr.jump_track(1, relaunch_fn=lambda it, idx: relaunched.append((it.title, idx)))
+                self.assertTrue(res_j.ok)
+                self.assertEqual(relaunched, [("Clip 2", 1)])
+
+            # When mc is None and proxy is down, CastPlayer.play_track connects cleanly instead of crashing
+            cp2 = CastPlayer(tv="192.168.1.13", name="Hallway")
+            mock_mc = MagicMock()
+            def _fake_conn(timeout=15):
+                cp2.driver.cc = MagicMock(app_id="C4B6F8FF")
+                cp2.driver.mc = mock_mc
+            with patch.object(cp2.driver, "connect", side_effect=_fake_conn) as m_conn, \
+                 patch.object(cp2.driver, "launch_app") as m_launch:
+                res_pt = cp2.play_track("http://192.168.1.15:8088/track/1/video.mp4", "Clip 2")
+                self.assertTrue(res_pt.ok)
+                m_conn.assert_called_once()
+                m_launch.assert_called_once()
+                mock_mc.play_media.assert_called_once()
+
+    def test_cast_driver_auto_advances_and_handles_ctl_track_switch(self):
+        """Verify CastDriver.monitor auto-advances on FINISHED and switches track via PROXY_CTL_FILE."""
+        import tempfile
+        from types import SimpleNamespace
+        from streaming_lan_cast.core.session import MediaSession
+        from streaming_lan_cast.drivers.cast import CastDriver, _CAST_RECEIVER_APP
+
+        with tempfile.TemporaryDirectory() as td:
+            ctl_path = os.path.join(td, "ctl.json")
+            pl_path = os.path.join(td, "playlist.json")
+            items = [
+                {"url": "http://site.com/1", "media": "http://cdn/1.mp4", "title": "First Video", "duration": 120.0},
+                {"url": "http://site.com/2", "media": "http://cdn/2.mp4", "title": "Second Video", "duration": 180.0},
+            ]
+            with open(pl_path, "w", encoding="utf-8") as f:
+                json.dump({"items": items, "mode": "playlist"}, f)
+
+            sess = MediaSession(
+                local_url="http://192.168.1.15:8088/abc/first.mp4",
+                mime_type="video/mp4",
+                title="First Video",
+                is_vod=True,
+                strategy="file-proxy",
+            )
+            sess.playlist_items = items
+
+            drv = CastDriver("192.168.1.13", name="Hallway")
+            drv.base_url = "http://192.168.1.15:8088"
+            drv.playlist_items = items
+            drv.mode = "playlist"
+            drv.cc = MagicMock()
+            drv.cc.app_id = _CAST_RECEIVER_APP
+            drv.cc.socket_client = MagicMock(is_connected=True)
+            drv.mc = MagicMock()
+            drv.slc = MagicMock()
+            drv.slc.last = {"state": "playing", "t": 119.0, "buf": 0.0, "stalls": 0, "ver": "1.58"}
+
+            play_urls = []
+            def _rec_play(url, ct, **kw):
+                play_urls.append(url)
+            drv.mc.play_media.side_effect = _rec_play
+
+            tick = {"n": 0}
+            fake_now = {"t": 100.0}
+            def _advance_sleep(_sec):
+                fake_now["t"] += 1.0
+                tick["n"] += 1
+                if tick["n"] == 5:
+                    # Simulate Video 1 finished on Chromecast
+                    drv.slc.last = {"state": "idle", "t": 0.0, "buf": 0.0, "stalls": 0, "ver": "1.58"}
+                    drv.mc.status = MagicMock(idle_reason="FINISHED", player_state="IDLE", stream_type="BUFFERED")
+                elif tick["n"] == 9:
+                    # Write manual Prev track command via PROXY_CTL_FILE
+                    with open(ctl_path, "w", encoding="utf-8") as cf:
+                        json.dump({"go": "track", "index": 0, "url": "http://192.168.1.15:8088/track/0/video.mp4", "title": "First Video", "mime": "video/mp4"}, cf)
+                elif tick["n"] == 14:
+                    # Exit monitor cleanly after observing both auto-advance & manual switch
+                    drv.cc.app_id = None
+
+            with patch("streaming_lan_cast.drivers.cast.PROXY_CTL_FILE", ctl_path), \
+                 patch("streaming_lan_cast.drivers.cast.PLAYLIST_FILE", pl_path), \
+                 patch("streaming_lan_cast.drivers.cast.write_session"), \
+                 patch("streaming_lan_cast.drivers.cast.time.sleep", side_effect=_advance_sleep), \
+                 patch("streaming_lan_cast.drivers.cast.time.monotonic", side_effect=lambda: fake_now["t"]):
+                drv.monitor(sess, args=SimpleNamespace(meta=False, others=True))
+
+            self.assertEqual(drv.current_track, 0)
+            self.assertTrue(any("/track/1/video.mp4" in u for u in play_urls), f"Expected /track/1/video.mp4 in {play_urls}")
+            self.assertTrue(any("/track/0/video.mp4" in u for u in play_urls), f"Expected /track/0/video.mp4 in {play_urls}")
+
+    def test_file_vod_post_append_routes_new_track(self):
+        """Verify make_file_vod_handler handles POST /append and serves GET /track/1/video.mp4."""
+        import io
+        from streaming_lan_cast.servers.file_vod import make_file_vod_handler
+
+        def mock_fetch(url, *args, **kwargs):
+            m = MagicMock()
+            if "v1.mp4" in url:
+                data = b"SECOND_VIDEO_BYTES_123456"
+            else:
+                data = b"FIRST_VIDEO_BYTES_0000000"
+            m.status_code = 206
+            m.headers = {"Content-Range": f"bytes 0-24/{len(data)}", "Content-Type": "video/mp4"}
+            m.iter_content.return_value = [data]
+            return m
+
+        with patch("streaming_lan_cast.servers.file_vod.FetchClient.fetch", side_effect=mock_fetch):
+            handler_cls = make_file_vod_handler("http://cdn.com/v0.mp4", {}, tv="127.0.0.1")
+
+            payload = json.dumps({
+                "url": "http://site.com/v1",
+                "media_url": "http://cdn.com/v1.mp4",
+                "title": "Appended Track 2",
+                "duration": 300.0,
+            }).encode("utf-8")
+
+            hp = handler_cls.__new__(handler_cls)
+            hp.client_address = ("127.0.0.1", 12345)
+            hp.command = "POST"
+            hp.path = "/append"
+            hp.headers = {"Content-Length": str(len(payload))}
+            hp.rfile = io.BytesIO(payload)
+            hp.send_response = MagicMock()
+            hp.send_header = MagicMock()
+            hp.end_headers = MagicMock()
+            hp.wfile = io.BytesIO()
+            hp.do_POST()
+            hp.send_response.assert_called_with(200)
+            post_body = json.loads(hp.wfile.getvalue().decode("utf-8"))
+            self.assertTrue(post_body.get("ok"))
+            self.assertEqual(post_body.get("index"), 1)
+
+            hg = handler_cls.__new__(handler_cls)
+            hg.client_address = ("127.0.0.1", 12345)
+            hg.command = "GET"
+            hg.path = "/track/1/video.mp4"
+            hg.requestline = "GET /track/1/video.mp4 HTTP/1.1"
+            hg.request_version = "HTTP/1.1"
+            hg.headers = {"Range": "bytes=0-24"}
+            hg.send_response = MagicMock()
+            hg.send_header = MagicMock()
+            hg.end_headers = MagicMock()
+            hg.wfile = io.BytesIO()
+            hg.do_GET()
+            self.assertEqual(hg.wfile.getvalue(), b"SECOND_VIDEO_BYTES_123456")
+
+    def test_receiver_url_tags_vod_and_preserves_query_params(self):
+        """Verify _receiver_url adds vod=1 for BUFFERED streams without clobbering LIVE or existing params."""
+        from streaming_lan_cast.drivers.cast import _receiver_url
+
+        self.assertEqual(
+            _receiver_url("http://192.168.1.15:8088/video.mp4", "BUFFERED", True),
+            "http://192.168.1.15:8088/video.mp4?vod=1&guard=1",
+        )
+        self.assertEqual(
+            _receiver_url("http://192.168.1.15:8088/live.m3u8?ll=1", "LIVE", False),
+            "http://192.168.1.15:8088/live.m3u8?ll=1",
+        )
+        self.assertEqual(
+            _receiver_url("http://192.168.1.15:8088/track/1/video.mp4?ts=1&vod=1", "BUFFERED", True),
+            "http://192.168.1.15:8088/track/1/video.mp4?ts=1&vod=1&guard=1",
+        )
+
+    def test_cast_driver_queue_insert_tv_sync_and_live_append(self):
+        """Verify play() sends TYPE_QUEUE_INSERT with vod=1+contentUrl, monitor syncs TV track switches and live appends."""
+        from types import SimpleNamespace
+        from streaming_lan_cast.drivers.cast import CastDriver, _CAST_RECEIVER_APP
+        from streaming_lan_cast.core.session import MediaSession
+
+        with tempfile.TemporaryDirectory() as td:
+            pl_path = os.path.join(td, "playlist.json")
+            ctl_path = os.path.join(td, "proxy_ctl.json")
+            items = [
+                {"title": "V1", "url": "https://site.test/1", "media_url": "https://cdn.test/1.mp4", "duration": 100.0},
+                {"title": "V2", "url": "https://site.test/2", "media_url": "https://cdn.test/2.mp4", "duration": 200.0},
+                {"title": "V3", "url": "https://site.test/3", "media_url": "https://cdn.test/3.mp4", "duration": 300.0},
+            ]
+            with open(pl_path, "w", encoding="utf-8") as f:
+                json.dump({"items": items, "mode": "playlist"}, f)
+
+            sess = MediaSession(
+                local_url="http://192.168.1.15:8088/track/0/video.mp4",
+                mime_type="video/mp4",
+                title="V1",
+                is_vod=True,
+                strategy="file-proxy",
+            )
+            sess.playlist_items = items
+
+            drv = CastDriver("192.168.1.13", name="Hallway")
+            drv.cc = MagicMock()
+            drv.cc.app_id = _CAST_RECEIVER_APP
+            drv.cc.socket_client = MagicMock(is_connected=True)
+            drv.mc = MagicMock()
+            drv.mc.status = MagicMock(
+                media_session_id=77,
+                supported_media_commands=12303 | 64 | 128,
+                content_id="http://192.168.1.15:8088/track/0/video.mp4?vod=1&guard=1",
+                player_state="PLAYING",
+                idle_reason=None,
+                stream_type="BUFFERED",
+            )
+            drv.slc = MagicMock()
+            drv.slc.last = {"state": "playing", "t": 10.0, "buf": 5.0, "stalls": 0, "ver": "1.58"}
+
+            sent_msgs = []
+            drv.mc.send_message.side_effect = lambda msg, **kw: sent_msgs.append(msg)
+
+            with patch("streaming_lan_cast.drivers.cast.PLAYLIST_FILE", pl_path):
+                drv.play(sess, args=SimpleNamespace(meta=False, others=False, start_at=-1))
+
+            self.assertEqual(drv.mc.play_media.call_count, 1)
+            load_url = drv.mc.play_media.call_args[0][0]
+            self.assertIn("vod=1", load_url)
+            self.assertIn("guard=1", load_url)
+            self.assertEqual(drv.mc.play_media.call_args[1].get("media_info"), {"contentUrl": load_url})
+
+            self.assertEqual(len(sent_msgs), 1)
+            q_ins = sent_msgs[0]
+            self.assertEqual(q_ins["type"], "QUEUE_INSERT")
+            self.assertEqual(q_ins["mediaSessionId"], 77)
+            self.assertEqual(len(q_ins["items"]), 2)
+            self.assertIn("/track/1/video.mp4", q_ins["items"][0]["media"]["contentId"])
+            self.assertEqual(q_ins["items"][0]["media"]["contentId"], q_ins["items"][0]["media"]["contentUrl"])
+            self.assertIn("vod=1", q_ins["items"][0]["media"]["contentUrl"])
+            self.assertEqual(q_ins["items"][0]["media"]["streamType"], "BUFFERED")
+            self.assertEqual(q_ins["items"][0]["media"]["metadata"]["title"], "V2")
+            self.assertIn("/track/2/video.mp4", q_ins["items"][1]["media"]["contentUrl"])
+            self.assertEqual(q_ins["items"][1]["media"]["metadata"]["title"], "V3")
+
+            tick = {"n": 0}
+            fake_now = {"t": 10.0}
+            session_updates = []
+
+            def _tick_sleep(_sec):
+                fake_now["t"] += 1.0
+                tick["n"] += 1
+                if tick["n"] == 3:
+                    # Simulate user pressing Next on TV remote -> receiver reports track/1
+                    drv.mc.status.content_id = "http://192.168.1.15:8088/track/1/video.mp4?vod=1&guard=1"
+                elif tick["n"] == 6:
+                    # Simulate appending a 4th item to playlist mid-cast
+                    items.append({"title": "V4", "url": "https://site.test/4", "media_url": "https://cdn.test/4.mp4", "duration": 400.0})
+                    with open(pl_path, "w", encoding="utf-8") as f:
+                        json.dump({"items": items, "mode": "playlist"}, f)
+                elif tick["n"] == 10:
+                    drv.cc.app_id = None
+
+            with patch("streaming_lan_cast.drivers.cast.PROXY_CTL_FILE", ctl_path), \
+                 patch("streaming_lan_cast.drivers.cast.PLAYLIST_FILE", pl_path), \
+                 patch("streaming_lan_cast.drivers.cast.write_session", side_effect=lambda **kw: session_updates.append(kw)), \
+                 patch("streaming_lan_cast.drivers.cast.time.sleep", side_effect=_tick_sleep), \
+                 patch("streaming_lan_cast.drivers.cast.time.monotonic", side_effect=lambda: fake_now["t"]):
+                drv.monitor(sess, args=SimpleNamespace(meta=False, others=False))
+
+            self.assertEqual(drv.current_track, 1)
+            self.assertTrue(
+                any(u.get("current_track") == 1 and u.get("current_title") == "V2" and u.get("duration") == 200.0
+                    for u in session_updates),
+                f"Expected TV track sync in {session_updates}",
+            )
+            self.assertEqual(len(sent_msgs), 2, f"Expected live append QUEUE_INSERT, got {sent_msgs}")
+            self.assertEqual(sent_msgs[1]["type"], "QUEUE_INSERT")
+            self.assertEqual(len(sent_msgs[1]["items"]), 1)
+            self.assertIn("/track/3/video.mp4", sent_msgs[1]["items"][0]["media"]["contentUrl"])
+            self.assertEqual(sent_msgs[1]["items"][0]["media"]["metadata"]["title"], "V4")
+
+    def test_control_server_track_nav_endpoints_return_200(self):
+        """Verify POST /next, /prev, and /playlist/jump return 200 JSON without NameError."""
+        import http.server
+        import threading
+        import urllib.request
+        from streaming_lan_cast.control import server as srv_mod
+        from streaming_lan_cast.control.state import CastStateManager
+        from streaming_lan_cast.core.models import TransportProtocol
+        from streaming_lan_cast.drivers.player import CastPlayer
+
+        with tempfile.TemporaryDirectory() as td:
+            token = "track-nav-test-token"
+            ctl_file = os.path.join(td, "proxy_ctl.json")
+            holder = {"httpd": None, "port": 0, "mgr": None}
+            ready = threading.Event()
+            real_http_server = http.server.ThreadingHTTPServer
+            orig_serve = real_http_server.serve_forever
+            orig_mgr_cls = CastStateManager
+
+            def _make_mgr(*a, **kw):
+                mgr = orig_mgr_cls(*a, **kw)
+                mgr.update_session(
+                    url="https://example.test/1",
+                    device="127.0.0.1",
+                    name="Hallway",
+                    title="Track One",
+                    kind=TransportProtocol.CAST,
+                    media_url="https://cdn.test/1.mp4",
+                    strategy="file-proxy",
+                    duration=100.0,
+                )
+                mgr.append_item(PlaylistItem(
+                    index=1,
+                    url="https://example.test/2",
+                    media_url="https://cdn.test/2.mp4",
+                    title="Track Two",
+                    duration=200.0,
+                ))
+                mgr.state.queue_mode = "playlist"
+                mgr.set_player(CastPlayer("127.0.0.1"))
+                holder["mgr"] = mgr
+                return mgr
+
+            def _capture_server(addr, handler_cls):
+                holder["httpd"] = real_http_server(("127.0.0.1", 0), handler_cls)
+                holder["port"] = holder["httpd"].server_address[1]
+                return holder["httpd"]
+
+            def _wrapped_serve(self_srv, *a, **kw):
+                ready.set()
+                return orig_serve(self_srv, *a, **kw)
+
+            patches = [
+                patch.object(srv_mod, "CastStateManager", side_effect=_make_mgr),
+                patch("streaming_lan_cast.control.state.PROXY_CTL_FILE", ctl_file),
+                patch("streaming_lan_cast.control.state.proxy_alive", return_value=True),
+                patch("streaming_lan_cast.control.state.save_cast_state"),
+                patch("streaming_lan_cast.core.session_record.read_session", return_value={
+                    "local_url": "http://127.0.0.1:8088/track/0/video.mp4",
+                    "strategy": "file-proxy",
+                }),
+                patch.object(srv_mod, "ThreadingHTTPServer", side_effect=_capture_server),
+                patch.object(srv_mod.AppLifecycle, "bootstrap"),
+                patch.object(srv_mod, "load_or_create_token", return_value=token),
+                patch.object(srv_mod, "load_cast_state", return_value={}),
+                patch.object(srv_mod, "note_update_outcome"),
+                patch("streaming_lan_cast.servers.media_server.start_media_server"),
+                patch("streaming_lan_cast.servers.media_server.stop_media_server"),
+                patch.object(srv_mod, "update_check_loop"),
+                patch.object(srv_mod, "_refresh_ytdlp_loop"),
+                patch.object(srv_mod, "_refresh_devices"),
+                patch.object(srv_mod, "log"),
+                patch.object(real_http_server, "serve_forever", _wrapped_serve),
+            ]
+            started = []
+            t = None
+            try:
+                for p in patches:
+                    p.start()
+                    started.append(p)
+                t = threading.Thread(target=lambda: srv_mod.serve_control(port=0), daemon=True)
+                t.start()
+                self.assertTrue(ready.wait(timeout=5.0), "Control server failed to start")
+
+                def _call(path):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{holder['port']}{path}",
+                        data=b"{}",
+                        method="POST",
+                        headers={"X-LanCast-Token": token, "Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+                st1, d1 = _call("/playlist/jump?index=1")
+                self.assertEqual(st1, 200)
+                self.assertTrue(d1["ok"])
+                self.assertEqual(d1["current_track"], 1)
+                self.assertEqual(d1["title"], "Track Two")
+
+                st2, d2 = _call("/prev")
+                self.assertEqual(st2, 200)
+                self.assertTrue(d2["ok"])
+                self.assertEqual(d2["current_track"], 0)
+                self.assertEqual(d2["title"], "Track One")
+
+                st3, d3 = _call("/next")
+                self.assertEqual(st3, 200)
+                self.assertTrue(d3["ok"])
+                self.assertEqual(d3["current_track"], 1)
+                self.assertEqual(d3["title"], "Track Two")
+            finally:
+                if holder["httpd"] is not None:
+                    holder["httpd"].shutdown()
+                    holder["httpd"].server_close()
+                if t is not None:
+                    t.join(timeout=3.0)
+                for p in reversed(started):
+                    p.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

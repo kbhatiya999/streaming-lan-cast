@@ -119,6 +119,7 @@ class CastSessionState:
             "name": self.name,
             "title": self.title,
             "quality": self.quality,
+            "kind": self.kind.value if isinstance(self.kind, TransportProtocol) else str(self.kind),
             "strategy": self.strategy,
             "queue_mode": self.queue_mode,
         }

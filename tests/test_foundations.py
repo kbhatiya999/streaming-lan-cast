@@ -76,6 +76,7 @@ class TestCoreEnumsAndModels(unittest.TestCase):
             "name": "AirScreen",
             "title": "Cool Stream",
             "quality": "1080p",
+            "kind": "cast",
             "strategy": "",
             "queue_mode": "playlist",
         })

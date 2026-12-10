@@ -23,6 +23,7 @@ from ..config import (
     HELPER_VERSION,
     NO_WINDOW,
     PIDFILE,
+    PLAYLIST_FILE,
     PROXY_CTL_FILE,
     PROXY_ERR_FILE,
     PROXY_LINK_FILE,
@@ -374,7 +375,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
     def relaunch_current(
         u, d, qy, media, headers, kind="dlna", cast=None, title="",
         profile="", strategy="", force_hls=False, start_at=-1.0, params=None, pinned_by="",
-        hold=False,
+        hold=False, queue_mode="",
     ):
         # record previous attempt before replacing
         _finalize_and_record_previous_attempt(u, d, wait_s=2.0)
@@ -412,8 +413,46 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             params=effective_params,
             pinned_by=pinned_by,
             hold=hold,
+            queue_mode=queue_mode,
         )
         spawn_proxy(extra, headers=headers, self_script=self_script)
+
+    def _relaunch_playlist_track(item, target_idx):
+        from ..core.playlist import AppendedPlaylist
+        saved_items = list(state_mgr.playlist.items)
+        saved_mode = state_mgr.state.queue_mode
+        saved_snap = list(state_mgr.state.playlist)
+        saved_count = state_mgr.state.playlist_count
+        t_url = item.url or item.media_url
+        t_media = item.media_url or ""
+        t_title = item.title or f"Track {target_idx + 1}"
+        t_hdrs = [f"{k}={v}" for k, v in (item.headers or {}).items()]
+        cast_info = peek_device_by_host(state_mgr.state.device) if state_mgr.state.device else None
+        relaunch_current(
+            t_url,
+            state_mgr.state.device,
+            state_mgr.state.quality,
+            t_media,
+            t_hdrs,
+            state_mgr.state.kind.value,
+            cast=cast_info,
+            title=t_title,
+            profile=state_mgr.state.profile,
+            strategy=state_mgr.state.strategy,
+            queue_mode=saved_mode,
+        )
+        state_mgr.playlist = AppendedPlaylist()
+        for it in saved_items:
+            state_mgr.playlist.append(it)
+        state_mgr.state.url = t_url
+        state_mgr.state.title = t_title
+        state_mgr.state.media_url = t_media
+        state_mgr.state.playlist_count = saved_count
+        state_mgr.state.playlist = saved_snap
+        state_mgr.state.queue_mode = saved_mode
+        state_mgr.state.current_track = target_idx
+        state_mgr.state.current_track_title = t_title
+        save_cast_state(state_mgr.state.to_dict())
 
     class RequestHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -834,9 +873,13 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 self._json({
                     "ok": True,
                     "casting": True,
+                    "kind": state_mgr.state.kind.value,
                     "strategy": ctx.strategy,
                     "title": ctx.title or ctx.url,
                     "duration": state_mgr.state.duration,
+                    "queue_mode": state_mgr.state.queue_mode,
+                    "current_track": state_mgr.state.current_track,
+                    "current_track_title": state_mgr.state.current_track_title,
                     "playlist_count": state_mgr.state.playlist_count,
                     "playlist": state_mgr.state.playlist,
                 })
@@ -924,6 +967,9 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             req_mode = (q.get("mode", [""])[0] or q.get("queue_mode", [""])[0]).strip().lower()
             if not req_mode:
                 req_mode = "append" if (q.get("append_mode", ["0"])[0] in ("1", "true", "yes")) else (state_mgr.state.queue_mode or "append")
+            strat_l = (state_mgr.state.strategy or "").lower()
+            if state_mgr.state.kind.value == "cast" and strat_l not in ("proxied-hls", "stitched-mp4"):
+                req_mode = "playlist"
             state_mgr.state.queue_mode = req_mode
             is_append_mode = (req_mode == "append")
 
@@ -938,6 +984,21 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             )
             idx = state_mgr.append_item(new_item)
             write_session(playlist_count=state_mgr.state.playlist_count)
+            try:
+                pl_payload = [
+                    {
+                        "url": it.url,
+                        "media": it.media_url,
+                        "title": it.title,
+                        "duration": it.duration,
+                        "headers": it.headers,
+                    }
+                    for it in state_mgr.playlist.items
+                ]
+                with open(PLAYLIST_FILE, "w", encoding="utf-8") as pf:
+                    json.dump({"items": pl_payload, "mode": state_mgr.state.queue_mode}, pf)
+            except Exception as e_pl:
+                log(f"control: error updating PLAYLIST_FILE on append: {e_pl}", logging.WARNING)
 
             player = state_mgr.get_player()
             if isinstance(player, NullPlayer) and state_mgr.state.device:
@@ -954,16 +1015,8 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
 
             if not is_append_mode and idx == state_mgr.state.current_track + 1 and player:
                 try:
-                    rec = read_session() or {}
-                    loc_u = rec.get("local_url", "")
-                    if loc_u:
-                        p_split = urllib.parse.urlsplit(loc_u)
-                        nxt_u = f"{p_split.scheme}://{p_split.netloc}/track/{idx}/live.m3u8"
-                    else:
-                        nxt_u = new_item.media_url or new_item.url
-                    from ..drivers.dlna import didl_hls
-                    m = didl_hls(nxt_u, new_item.title) if (loc_u or ".m3u8" in nxt_u) else None
-                    player.set_next(nxt_u, new_item.title, meta=m)
+                    nxt_u, nxt_t, nxt_meta = state_mgr._get_track_target(idx)
+                    player.set_next(nxt_u, nxt_t, meta=nxt_meta)
                     log(f"control: staged track #{idx} '{new_item.title}' via SetNextAVTransportURI on {state_mgr.state.device}")
                 except Exception as e_next:
                     log(f"control: set_next for track #{idx} error: {e_next}")
@@ -974,9 +1027,12 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 "appended": True,
                 "index": idx,
                 "queue_mode": state_mgr.state.queue_mode,
+                "current_track": state_mgr.state.current_track,
+                "current_track_title": state_mgr.state.current_track_title,
                 "duration": dur,
                 "total_duration": state_mgr.state.duration,
                 "playlist_count": state_mgr.state.playlist_count,
+                "playlist": state_mgr.state.playlist,
                 "title": title,
             })
 
@@ -1085,27 +1141,32 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 state_mgr.set_last_error(res)
             self._json(res.to_dict())
 
-        def _next(self, q):
-            res = state_mgr.next_track()
-            if not res.ok:
-                state_mgr.set_last_error(res)
-            self._json({
+        def _track_nav_resp(self, res):
+            d = {
                 "ok": res.ok,
                 "current_track": state_mgr.state.current_track,
                 "title": state_mgr.state.current_track_title,
                 "playlist_count": state_mgr.state.playlist_count,
-            })
+                "queue_mode": state_mgr.state.queue_mode,
+                "playlist": state_mgr.state.playlist,
+            }
+            if res.reason:
+                d["reason"] = res.reason
+            if res.error_detail:
+                d["error"] = res.error_detail
+            self._json(d)
+
+        def _next(self, q):
+            res = state_mgr.next_track(relaunch_fn=_relaunch_playlist_track)
+            if not res.ok:
+                state_mgr.set_last_error(res)
+            self._track_nav_resp(res)
 
         def _prev(self, q):
-            res = state_mgr.prev_track()
+            res = state_mgr.prev_track(relaunch_fn=_relaunch_playlist_track)
             if not res.ok:
                 state_mgr.set_last_error(res)
-            self._json({
-                "ok": res.ok,
-                "current_track": state_mgr.state.current_track,
-                "title": state_mgr.state.current_track_title,
-                "playlist_count": state_mgr.state.playlist_count,
-            })
+            self._track_nav_resp(res)
 
         def _playlist_jump(self, q):
             idx_str = (q.get("index", ["0"])[0]).strip()
@@ -1116,40 +1177,10 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             if target_idx < 0 or target_idx >= len(state_mgr.playlist.items):
                 self._json({"ok": False, "error": "Index out of range"}, 400)
                 return
-            state_mgr.state.current_track = target_idx
-            state_mgr.state.duration = state_mgr.playlist.items[target_idx].duration
-            cur_url, cur_title, cur_meta = state_mgr._get_track_target(target_idx)
-            state_mgr.state.current_track_title = cur_title
-
-            player = state_mgr.get_player()
-            if player:
-                from ..drivers.player import DlnaPlayer, CastPlayer
-                if isinstance(player, DlnaPlayer):
-                    from ..drivers.dlna import set_and_play
-                    try:
-                        set_and_play(player.driver.control_url, cur_url, cur_title, meta=cur_meta)
-                    except Exception as e:
-                        log(f"control: playlist jump set_and_play failed: {e}")
-                elif isinstance(player, CastPlayer):
-                    try:
-                        content_type = "video/mp4" if ".mp4" in cur_url else "application/vnd.apple.mpegurl"
-                        player.driver.mc.play_media(cur_url, content_type=content_type, title=cur_title)
-                    except Exception as e:
-                        log(f"control: playlist jump cast play failed: {e}")
-
-            if player and target_idx + 1 < len(state_mgr.playlist.items):
-                nxt_url, nxt_title, nxt_meta = state_mgr._get_track_target(target_idx + 1)
-                try:
-                    player.set_next(nxt_url, nxt_title, meta=nxt_meta)
-                except Exception:
-                    pass
-            save_cast_state(state_mgr.state.to_dict())
-            self._json({
-                "ok": True,
-                "current_track": target_idx,
-                "title": cur_title,
-                "playlist_count": state_mgr.state.playlist_count,
-            })
+            res = state_mgr.jump_track(target_idx, relaunch_fn=_relaunch_playlist_track)
+            if not res.ok:
+                state_mgr.set_last_error(res)
+            self._track_nav_resp(res)
 
         def _queue_get(self, q=None):
             from ..servers.media_server import get_queue_items

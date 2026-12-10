@@ -356,6 +356,28 @@ class CastPlayer(BaseRemotePlayer):
     def connect(self, timeout: float = 15.0) -> None:
         self.driver.connect(timeout=timeout)
 
+    def _ensure_media_ready(self, timeout: float = 15.0) -> None:
+        """Connect to Chromecast and foreground receiver app if needed before issuing control commands."""
+        if self.driver.cc is None or self.driver.mc is None:
+            self.driver.connect(timeout=timeout)
+        self.driver.launch_app()
+
+    def play_track(self, url: str, title: str, content_type: Optional[str] = None, stream_type: str = "BUFFERED") -> ActionResponse:
+        """Load and play a specific track URL on Google Cast."""
+        if not url:
+            return ActionResponse(ok=False, reason="INVALID_URL", error_detail="No track URL available")
+        ct = content_type or ("application/x-mpegurl" if ".m3u8" in url.lower() else ("video/webm" if ".webm" in url.lower() else "video/mp4"))
+        try:
+            self._ensure_media_ready()
+            self.driver.mc.play_media(url, content_type=ct, title=title, stream_type=stream_type)
+            try:
+                self.driver.mc.block_until_active(timeout=8)
+            except Exception:
+                pass
+            return ActionResponse(ok=True)
+        except Exception as e:
+            return ActionResponse(ok=False, reason="CAST_ERROR", error_detail=str(e))
+
     def play(self) -> ActionResponse:
         try:
             if self.driver.mc:
