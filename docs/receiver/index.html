@@ -47,7 +47,7 @@
   <div id="spd"><span id="spdT"></span><span id="spdA"></span></div>
   <script>
     const NS = 'urn:x-cast:slc';
-    const RX_VERSION = '1.58-next3';
+    const RX_VERSION = '1.58-next4';
     const stats = { stalls: 0, lastError: null };
     // What this device says it can decode, read once: the display check the cast runtime answers and
     // the media source's own. A source in a codec the device cannot decode fetches and then never plays.
@@ -896,12 +896,10 @@
     function jumpQueue(dir) {
       if (Date.now() - lastJumpAt < 1500) return;   // a held key, or a second press while it loads
       lastJumpAt = Date.now();
-      try {
-        const req = new cast.framework.messages.QueueUpdateRequestData();
-        req.requestId = 0;
-        req.jump = dir;
-        playerManager.sendLocalMediaRequest(req);
-      } catch (x) { stats.lastError = 'queue-key/' + x.message; }
+      // The helper does the jump, with the same queue request it uses for the extension's Next.
+      // Sent from this page instead, the request was dropped without an error.
+      try { context.sendCustomMessage(NS, undefined, { type: 'qjump', dir, ver: RX_VERSION }); }
+      catch (x) { stats.lastError = 'queue-key/' + x.message; }
     }
 
     let lastKeyAt = 0;
