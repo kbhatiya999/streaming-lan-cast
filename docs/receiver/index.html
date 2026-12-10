@@ -47,7 +47,7 @@
   <div id="spd"><span id="spdT"></span><span id="spdA"></span></div>
   <script>
     const NS = 'urn:x-cast:slc';
-    const RX_VERSION = '1.58-next4';
+    const RX_VERSION = '1.58-next5';
     const stats = { stalls: 0, lastError: null };
     // What this device says it can decode, read once: the display check the cast runtime answers and
     // the media source's own. A source in a codec the device cannot decode fetches and then never plays.
@@ -748,6 +748,10 @@
     const SEEK_TIERS = [3000, 6000, 9000]; // ms held before each next step takes over
     const SEEK_TICK = 400;                 // how often a held key moves the playhead
     const SEEK_END = 700;                  // no key for this long ends the gesture, so it starts small again
+    // A recording starts with a bigger step, speeds up sooner, and its top speeds grow with its
+    // length, so a long video can be crossed in one short hold. A replayed live keeps the above.
+    const VOD_TIERS = [1200, 2500, 4000];
+    const vodSteps = (dur) => [30, 60, Math.max(120, dur / 20), Math.max(300, dur / 10)];
     let holdFrom = 0, lastSeekKey = 0, lastTick = 0, spdHide = 0, settleTimer = 0;
     const spdEl = document.getElementById('spd');
     const spdT = document.getElementById('spdT');
@@ -847,9 +851,11 @@
       if (now - lastTick >= SEEK_TICK) {
         lastTick = now;
         const held = now - holdFrom;
+        const steps = r ? SEEK_STEPS : vodSteps(dur);
+        const tiers = r ? SEEK_TIERS : VOD_TIERS;
         let tier = 1;                      // one step per threshold passed, so the list sets the pace
-        while (tier < SEEK_STEPS.length && held >= SEEK_TIERS[tier - 1]) tier++;
-        const target = Math.min(Math.max(lo, v.currentTime + dir * SEEK_STEPS[tier - 1]), hi);
+        while (tier < steps.length && held >= tiers[tier - 1]) tier++;
+        const target = Math.min(Math.max(lo, v.currentTime + dir * steps[tier - 1]), hi);
         // Seek through the player, not the media element: its own clock, scrubber and time readout
         // follow what it was told to do, and a raw element write leaves all three behind.
         try { playerManager.seek(target); } catch (x) {
