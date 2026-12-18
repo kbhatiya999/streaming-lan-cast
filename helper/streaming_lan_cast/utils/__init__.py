@@ -29,6 +29,8 @@ from .process import (
     streamlink_has_plugin,
     _write_pidfile,
     _ytdlp_cmd,
+    _ytdlp_env,
+    ensure_runtime_path,
     kill_previous_proxy,
     proxy_alive,
 )
@@ -114,6 +116,8 @@ __all__ = [
     "_write_header_config",
     "_write_pidfile",
     "_ytdlp_cmd",
+    "_ytdlp_env",
+    "ensure_runtime_path",
     "clear_cast_state",
     "find_available_port",
     "kill_previous_proxy",

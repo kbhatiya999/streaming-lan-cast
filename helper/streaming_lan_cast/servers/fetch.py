@@ -247,7 +247,8 @@ class FetchClient:
         """Fetches and returns the full byte content of a URL with pacing and size limits."""
         if getattr(self.pacer, "is_null", False):
             limit = getattr(self.pacer, "max_bytes", 1048576)
-            max_bytes = min(max_bytes or limit, limit)
+            if limit > 0:
+                max_bytes = min(max_bytes or limit, limit)
 
         resp = self.fetch(url, headers=headers, timeout=timeout, media_t=media_t)
         try:
@@ -378,3 +379,109 @@ class FetchClient:
                 time.sleep(backoff)
 
         raise FetchError(502, f"Urllib connection failed: {last_err}")
+
+
+def start_fetch_bridge(
+    targets: Dict[str, str],
+    default_headers: Optional[Dict[str, str]] = None,
+    pacer: Optional[PacerBase] = None,
+) -> Tuple[Dict[str, str], Callable[[], None]]:
+    """Spin up a lightweight loopback HTTP Range relay backed by FetchClient (curl_cffi + retries).
+
+    ffmpeg's libavformat HTTP stack hits intermittent 403 Forbidden errors on YouTube CDN URLs
+    (especially on Range seeks via -ss), whereas FetchClient passes reliably with browser TLS/HTTP2.
+    """
+    import http.server
+    import socketserver
+    import threading
+
+    clean_targets = {str(k): str(v) for k, v in (targets or {}).items() if k and v}
+    client = FetchClient(pacer=pacer or NullPacer(max_bytes=0), max_retries=2, default_headers=default_headers)
+
+    class _BridgeServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *args):
+            pass
+
+        def _handle(self, head_only: bool):
+            req_path = self.path.split("?", 1)[0]
+            upstream = clean_targets.get(req_path)
+            if not upstream:
+                self.send_error(404)
+                return
+            rng = self.headers.get("Range")
+            fetch_rng = rng if rng else ("bytes=0-0" if head_only else None)
+            resp = None
+            try:
+                resp = client.fetch(upstream, range_header=fetch_rng, timeout=20.0)
+                if resp.status_code >= 400:
+                    self.send_error(resp.status_code)
+                    return
+                ctype = resp.headers.get("Content-Type") or "application/octet-stream"
+                crange = resp.headers.get("Content-Range") or ""
+                clen = resp.headers.get("Content-Length") or ""
+                if head_only:
+                    if not rng and resp.status_code == 206 and "/" in crange:
+                        total = crange.rsplit("/", 1)[-1].strip()
+                        self.send_response(200)
+                        if total.isdigit():
+                            self.send_header("Content-Length", total)
+                    else:
+                        self.send_response(resp.status_code)
+                        if crange:
+                            self.send_header("Content-Range", crange)
+                        if clen:
+                            self.send_header("Content-Length", clen)
+                else:
+                    self.send_response(resp.status_code)
+                    if crange:
+                        self.send_header("Content-Range", crange)
+                    if clen:
+                        self.send_header("Content-Length", clen)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if not head_only:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            except Exception as exc:
+                log(f"fetch-bridge: {req_path} failed: {exc}", logging.DEBUG)
+                try:
+                    self.send_error(502)
+                except Exception:
+                    pass
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+        def do_HEAD(self):
+            self._handle(head_only=True)
+
+        def do_GET(self):
+            self._handle(head_only=False)
+
+    httpd = _BridgeServer(("127.0.0.1", 0), _BridgeHandler)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    local_map = {k: f"http://127.0.0.1:{port}{k}" for k in clean_targets}
+
+    def _close():
+        try:
+            httpd.shutdown()
+            httpd.server_close()
+        except Exception:
+            pass
+
+    return local_map, _close

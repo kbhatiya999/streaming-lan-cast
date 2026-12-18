@@ -234,7 +234,7 @@ def sanitize_playlist_item(raw: Any, index: int = 0) -> Dict[str, Any]:
         title = url
 
     item_id = _sanitize_id(raw.get("id")) or f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-    return {
+    item = {
         "id": item_id,
         "url": url,
         "media": media,
@@ -243,6 +243,16 @@ def sanitize_playlist_item(raw: Any, index: int = 0) -> Dict[str, Any]:
         "duration": _coerce_duration(raw.get("duration")),
         "headers": _sanitize_headers(raw.get("headers")),
     }
+    # the viewer's quality choice and what it was chosen from, so a loaded playlist keeps them
+    for key in ("quality", "res"):
+        if raw.get(key):
+            item[key] = re.sub(r"[\r\n\x00]+", " ", str(raw[key])).strip()[:32]
+    if isinstance(raw.get("ladder"), dict):
+        ladder = {str(h): str(u) for h, u in raw["ladder"].items()
+                  if str(h).isdigit() and _is_http_url(str(u))}
+        if ladder:
+            item["ladder"] = ladder
+    return item
 
 
 def sanitize_playlist_items(items: Any) -> List[Dict[str, Any]]:

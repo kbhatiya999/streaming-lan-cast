@@ -7,25 +7,53 @@
 // In Chrome the background is a service worker (no <script> tags), so the polyfill is loaded here
 // for browser.* and promise-returning onMessage. In Firefox it is an event page and the polyfill is
 // already loaded via the manifest's background.scripts, so importScripts is absent and this is skipped.
-if (typeof importScripts === "function") importScripts("browser-polyfill.js");
+if (typeof importScripts === "function") importScripts("browser-polyfill.js", "picker.js");
 
 // Headers the sniffer captures to replay. Keep in sync with the helper's _REPLAY_HEADERS
 // (helper/streaming-lan-cast-helper.py). That set is the security boundary; this must be a subset.
 const WANT = ["referer", "origin", "user-agent", "cookie"];
 
 const perTab = new Map();    // tabId -> Map(url -> {url, type, headers, ts, pageUrl})
-const tabUrl = new Map();    // tabId -> normalized page URL (origin + pathname)
+const tabUrl = new Map();    // tabId -> canonical page URL (with ?v=<id> on YouTube)
 const spaLadderTimer = new Map(); // tabId -> debounce timer for SPA route ladder scan
 
-function normalizePageUrl(u) {
+function extractYouTubeId(u) {
+  if (!u || typeof u !== "string") return "";
+  try {
+    const p = new URL(u);
+    const h = p.hostname.toLowerCase();
+    if (/(?:^|\.)youtu\.be$/.test(h)) {
+      const seg = p.pathname.replace(/^\/+/, "").split("/")[0];
+      return /^[A-Za-z0-9_-]+$/.test(seg) ? seg : "";
+    }
+    if (/(?:^|\.)youtube(?:-nocookie)?\.com$/.test(h)) {
+      if (p.pathname === "/watch" || p.pathname === "/watch/") {
+        const v = p.searchParams.get("v") || "";
+        return /^[A-Za-z0-9_-]+$/.test(v) ? v : "";
+      }
+      const m = p.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]+)(?:\/|$)/);
+      if (m) return m[1];
+    }
+  } catch {}
+  return "";
+}
+
+function canonicalPageKey(u) {
   if (!u || typeof u !== "string") return "";
   try {
     const p = new URL(u);
     if (p.protocol !== "http:" && p.protocol !== "https:") return "";
-    return p.origin + p.pathname;
+    const ytId = extractYouTubeId(u);
+    if (ytId) return `https://www.youtube.com/watch?v=${ytId}`;
+    const path = p.pathname.replace(/\/+$/, "") || "/";
+    return `${p.protocol}//${p.hostname.toLowerCase()}${p.port ? ":" + p.port : ""}${path}`;
   } catch {
     return "";
   }
+}
+
+function normalizePageUrl(u) {
+  return canonicalPageKey(u);
 }
 const hdrStash = new Map();  // requestId -> {Referer, Origin, User-Agent, Cookie}
 const dirTab = new Map();    // stream directory -> owning tabId, learned from tab-attributed requests
@@ -82,13 +110,9 @@ const libWriteAt = new Map();          // page -> when it was last written (live
 
 function normPageUrl(u) {
   if (!u) return "";
-  try {
-    const p = new URL(u);
-    const path = p.pathname.replace(/\/+$/, "") || "/";
-    return `${p.protocol}//${p.hostname.toLowerCase()}${path}`;
-  } catch {
-    return String(u).split("?")[0].split("#")[0].replace(/\/+$/, "");
-  }
+  const ck = canonicalPageKey(u);
+  if (ck) return ck;
+  return String(u).split("?")[0].split("#")[0].replace(/\/+$/, "");
 }
 
 function siteOfPage(u) {
@@ -148,10 +172,10 @@ async function readTabVideoMeta(tabId) {
     const res = await browser.scripting.executeScript({
       target: { tabId },
       func: () => {
-        let bestDur = 0, bestW = 0, bestH = 0;
+        let bestDur = 0, bestW = 0, bestH = 0, currentSrc = "";
         for (const v of document.querySelectorAll("video")) {
           const d = Number(v.duration);
-          if (d && isFinite(d) && d > bestDur) bestDur = d;
+          if (d && isFinite(d) && d > bestDur) { bestDur = d; currentSrc = v.currentSrc || ""; }
           if (v.videoHeight > bestH) {
             bestH = v.videoHeight;
             bestW = v.videoWidth;
@@ -181,7 +205,7 @@ async function readTabVideoMeta(tabId) {
             } catch {}
           }
         }
-        return { duration: bestDur, videoWidth: bestW, videoHeight: bestH };
+        return { duration: bestDur, videoWidth: bestW, videoHeight: bestH, currentSrc };
       }
     });
     return res && res[0] && res[0].result ? res[0].result : null;
@@ -269,32 +293,11 @@ function qualityScoreBg(str, prefOrder) {
   return qualityRankBg(str);
 }
 
-function isPreviewOrTrailer(url) {
-  return /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(String(url || ""));
-}
-
-// The source a list entry casts (what castLibraryEntry picks): prefer full video, top quality, longer duration, HLS master
-function libMain(sources, prefOrder) {
-  if (!sources || !sources.length) return null;
-  return [...sources].sort((a, b) => {
-    const aPrev = isPreviewOrTrailer(a.url);
-    const bPrev = isPreviewOrTrailer(b.url);
-    if (aPrev !== bPrev) return aPrev ? 1 : -1;
-
-    const aQ = qualityScoreBg(a.res || inferResBadgeBg(0, 0, a.url), prefOrder);
-    const bQ = qualityScoreBg(b.res || inferResBadgeBg(0, 0, b.url), prefOrder);
-    if (aQ !== bQ) return bQ - aQ;
-
-    const aDur = Number(a.duration) || 0;
-    const bDur = Number(b.duration) || 0;
-    if (aDur !== bDur) return bDur - aDur;
-
-    const typeRank = (t) => (t === "hls" ? 0 : t === "dash" ? 1 : 2);
-    const trA = typeRank(a.type), trB = typeRank(b.type);
-    if (trA !== trB) return trA - trB;
-
-    return (b.ts || 0) - (a.ts || 0);
-  })[0] || null;
+// A list entry that holds the full video is not overwritten by what the same page shows later when
+// that is only a preview, or far shorter (an ad, a hover clip, the link having run out).
+function keepsFull(prev, page, next) {
+  if (!prev || !prev.main || prev.trailerOnly || prev.page !== page) return false;
+  return !!(next.trailerOnly || (prev.dur >= 180 && next.dur && next.dur < prev.dur * 0.5));
 }
 
 async function snapshotPage(tabId, force) {
@@ -319,7 +322,9 @@ async function snapshotPage(tabId, force) {
     let prev = null;
     const filteredLib = [];
     for (const e of lib) {
-      const isSame = (normPageUrl(e.page) === normP) || (e.title && tab.title && e.title.trim() === tab.title.trim() && siteOfPage(e.page) === siteOfPage(page));
+      const ytA = extractYouTubeId(e.page), ytB = extractYouTubeId(page);
+      const sameYtConflict = !!(ytA && ytB && ytA !== ytB);
+      const isSame = !sameYtConflict && ((normPageUrl(e.page) === normP) || (e.title && tab.title && e.title.trim() === tab.title.trim() && siteOfPage(e.page) === siteOfPage(page)));
       if (isSame) {
         if (!prev) prev = e;
         else {
@@ -331,22 +336,16 @@ async function snapshotPage(tabId, force) {
       }
     }
 
-    const rawSources = [...m.values()].slice(-12);
-    const isPrevU = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
-    const nonPrevSources = rawSources.filter(s => s.type !== "file" || !isPrevU(s.url));
     const lr = await readPageLadderBg(tabId).catch(() => ({ ladder: {} }));
-    const lad = (lr && lr.ladder) || {};
-    const sources = (nonPrevSources.length || Object.keys(lad).length) ? nonPrevSources : rawSources;
-    const main = libMain(sources, prefOrder);
-
-    // Compute best duration from tab probe, sources, or previous entry
-    let finalDur = durFromTab;
-    if (!finalDur) {
-      for (const s of sources) {
-        if (s.duration && s.duration > finalDur) finalDur = s.duration;
-      }
-    }
-    if (!finalDur && prev && prev.dur) finalDur = prev.dur;
+    const lad = usableLadder(lr);
+    const pick = pickVideo({
+      sources: mergePlayerSources([...m.values()].slice(-12), lr, page), ladder: lad, lr,
+      pm: meta ? { d: durFromTab, currentSrc: meta.currentSrc } : null,
+      score: (q) => qualityScoreBg(q, prefOrder),
+    });
+    const sources = pick.sources;
+    const main = pick.url ? { url: pick.url, type: pick.type, headers: pick.headers } : null;
+    const finalDur = pick.duration || (prev && prev.dur) || 0;
 
     // Compute best resolution badge matching user priority
     let finalRes = inferResBadgeBg(hFromTab, wFromTab, null);
@@ -364,7 +363,7 @@ async function snapshotPage(tabId, force) {
 
     const finalSize = (prev && prev.size) || 0;
 
-    filteredLib.unshift({
+    const entry = {
       page,
       title: tab.title || (prev && prev.title) || page,
       tabId,
@@ -376,12 +375,16 @@ async function snapshotPage(tabId, force) {
       res: finalRes,
       size: finalSize,
       kind: (prev && prev.kind) || "",
-      durUrl: main ? main.url.split("?")[0] : ""
-    });
+      durUrl: main ? main.url.split("?")[0] : "",
+      main,
+      trailerOnly: pick.trailerOnly
+    };
+    filteredLib.unshift(keepsFull(prev, page, entry) ? Object.assign({}, prev, { tabId, ts: now }) : entry);
     if (filteredLib.length > LIB_MAX) filteredLib.length = LIB_MAX;
     await browser.storage.session.set({ library: filteredLib });
     if (main && (!finalDur || !finalSize)) describeEntry(page, main);
   } catch {}
+  queueRenew(tabId);
 }
 
 // Ask the helper for the entry's length (once per page and stream), so a trailer tells itself apart
@@ -857,14 +860,15 @@ async function readPageLadderBg(tabId) {
           if (s) push(q, s, false, !shortCard, false);
         }
 
-        // 5b. Performance resource timing entries (recover active HLS/MP4 URLs after SW restart)
+        // 5b. Performance resource timing entries (recover active HLS/MP4/DASH URLs after SW restart or without webRequest)
         try {
           if (typeof performance !== "undefined" && typeof performance.getEntriesByType === "function") {
             for (const entry of performance.getEntriesByType("resource")) {
               const nm = entry && entry.name;
               if (!nm || !/\.(?:m3u8|mp4|webm|mpd)(?:\?|$)/i.test(nm)) continue;
               if (/(?:preview|trailer|teaser|sample|short|heatmap|\bfree_|thumb)/i.test(nm)) continue;
-              push(null, nm, false, false, false);
+              const isManifest = /\.(?:m3u8|mpd)(?:\?|$)/i.test(nm);
+              push(null, nm, false, isManifest, false);
             }
           }
         } catch {}
@@ -1083,8 +1087,9 @@ async function precomputeQualities(tabId) {
     if (token) headers[HELPER_TOKEN_HEADER] = token;
     const r = await fetch(HELPER_CTRL + "/qualities", { method: "POST", cache: "no-store", headers, body });
     const j = await r.json().catch(() => null);
-    if (j && j.ok) {
+    if (j && j.ok && (!pageU || !tabUrl.get(tabId) || tabUrl.get(tabId) === pageU)) {
       qualCache.set(tabId, {
+        pageKey: pageU,
         qualities: j.qualities || [],
         matrix: j.matrix || [],
         renditions: j.renditions || [],
@@ -1238,6 +1243,7 @@ browser.tabs.onRemoved.addListener((tabId) => {
   qualCache.delete(tabId); clearTimeout(qualTimer.get(tabId)); qualTimer.delete(tabId); qualLast.delete(tabId);
   recCache.delete(tabId); recLast.delete(tabId);
   persistTab(tabId);
+  if (typeof handleScreenTabRemoved === "function") handleScreenTabRemoved(tabId);
 });
 // Track the focused tab so quality precompute only ever scans the page the user is actually on.
 browser.tabs.onActivated.addListener(async (info) => {
@@ -1268,7 +1274,7 @@ browser.tabs.onActivated.addListener(async (info) => {
           let origin = "";
           try { origin = new URL(tab.url).origin; } catch {}
           mm.set(topUrl.split("?")[0], {
-            type: /\.m3u8/i.test(topUrl) ? "hls" : "file",
+            type: /\.m3u8/i.test(topUrl) ? "hls" : (/\.mpd/i.test(topUrl) ? "dash" : "file"),
             url: topUrl,
             headers: { Referer: tab.url, Origin: origin },
             ts: Date.now(),
@@ -1301,6 +1307,10 @@ browser.tabs.onUpdated.addListener((tabId, info, tab) => {
       clearTabDirs(tabId);
       qualCache.delete(tabId);
       recCache.delete(tabId);
+      recLast.delete(tabId);
+      qualLast.delete(tabId);
+      clearTimeout(qualTimer.get(tabId));
+      qualTimer.delete(tabId);
       persistTab(tabId);
       clearTimeout(spaLadderTimer.get(tabId));
       spaLadderTimer.set(tabId, setTimeout(() => {
@@ -1331,7 +1341,7 @@ browser.tabs.onUpdated.addListener((tabId, info, tab) => {
             const topH = hs[0];
             const topUrl = lad[topH];
             mm.set(topUrl.split("?")[0], {
-              type: /\.m3u8/i.test(topUrl) ? "hls" : "file",
+              type: /\.m3u8/i.test(topUrl) ? "hls" : (/\.mpd/i.test(topUrl) ? "dash" : "file"),
               url: topUrl,
               headers: { Referer: info.url, Origin: origin },
               ts: Date.now(),
@@ -1381,7 +1391,7 @@ browser.tabs.onUpdated.addListener((tabId, info, tab) => {
           else if (topH >= 700) res = "720p";
           else if (topH > 0) res = `${topH}p`;
           m.set(topUrl.split("?")[0], {
-            type: /\.m3u8/i.test(topUrl) ? "hls" : "file",
+            type: /\.m3u8/i.test(topUrl) ? "hls" : (/\.mpd/i.test(topUrl) ? "dash" : "file"),
             url: topUrl,
             headers: { Referer: tab.url, Origin: origin },
             ts: Date.now(),
@@ -1402,7 +1412,11 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   // sender, a foreign extension id, and any content-script. This protects the
   // captured Cookie/header data from being read by a web page or another extension.
   if (!sender || sender.id !== browser.runtime.id) return;
-  if (sender.tab && sender.url && !sender.url.startsWith("chrome-extension://" + browser.runtime.id)) return;
+  const extOriginPrefix = browser.runtime.getURL("");
+  if (sender.tab && sender.url && !sender.url.startsWith(extOriginPrefix)) return;
+  if (msg.action && typeof handleScreenAction === "function") {
+    return handleScreenAction(msg);
+  }
   if (msg.cmd === "getLibrary") {
     return browser.storage.session.get("library").then(r => r.library || []).catch(() => []);
   }
@@ -1420,9 +1434,10 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         let origin = "";
         try { origin = new URL(page).origin; } catch {}
         const srcObj = {
-          type: (msg.fmt || "file").toLowerCase(),
+          type: msg.type || "file",
           url: mediaUrl,
-          headers: { Referer: page, Origin: origin },
+          // keep the headers caught on the wire (Cookie) over the card's plainer ones
+          headers: (m.get(key) && m.get(key).headers) || msg.headers || { Referer: page, Origin: origin },
           ts: now,
           duration: msg.dur || 0,
           res: msg.res || ""
@@ -1437,7 +1452,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         let prev = null;
         const filteredLib = [];
         for (const e of lib) {
-          const isSame = (normPageUrl(e.page) === normP) || (e.title && msg.title && e.title.trim() === msg.title.trim() && siteOfPage(e.page) === siteOfPage(page));
+          const ytA = extractYouTubeId(e.page), ytB = extractYouTubeId(page);
+          const sameYtConflict = !!(ytA && ytB && ytA !== ytB);
+          const isSame = !sameYtConflict && ((normPageUrl(e.page) === normP) || (e.title && msg.title && e.title.trim() === msg.title.trim() && siteOfPage(e.page) === siteOfPage(page)));
           if (isSame) {
             if (!prev) prev = e;
             else {
@@ -1477,7 +1494,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
         if (!finalRes && prev && prev.res) finalRes = prev.res;
 
         const finalTitle = msg.title || (prev && prev.title) || page;
-        filteredLib.unshift({
+        const saved = mediaUrl ? m.get(mediaUrl.split("?")[0]) : null;
+        const entry = {
           page,
           title: finalTitle,
           tabId,
@@ -1489,11 +1507,23 @@ browser.runtime.onMessage.addListener((msg, sender) => {
           res: finalRes,
           size: (prev && prev.size) || 0,
           kind: (prev && prev.kind) || "",
-          durUrl: mediaUrl ? mediaUrl.split("?")[0] : ""
-        });
+          durUrl: mediaUrl ? mediaUrl.split("?")[0] : "",
+          main: saved ? { url: mediaUrl, type: saved.type, headers: saved.headers } : (prev && prev.main) || null,
+          trailerOnly: !!msg.trailerOnly
+        };
+        filteredLib.unshift(keepsFull(prev, page, entry) ? Object.assign({}, prev, { tabId, ts: now }) : entry);
         if (filteredLib.length > LIB_MAX) filteredLib.length = LIB_MAX;
         await browser.storage.session.set({ library: filteredLib });
       } catch {}
+      return { ok: true };
+    })();
+  }
+  if (msg.cmd === "openPages") {
+    return (async () => {
+      for (const url of (msg.urls || []).filter(u => /^https?:/i.test(u))) {
+        await browser.tabs.create({ url, active: false }).catch(() => {});
+        await new Promise(r => setTimeout(r, 800));
+      }
       return { ok: true };
     })();
   }
@@ -1559,7 +1589,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
       }
       const rank = (t) => (t === "hls" ? 0 : t === "dash" ? 1 : 2);
       arr = [...arr].sort((a, b) => rank(a.type) - rank(b.type) || b.ts - a.ts);
-      return { sources: arr, qualities: qualCache.get(msg.tabId) || null,
+      const qHit = qualCache.get(msg.tabId) || null;
+      const validQ = (qHit && (!curNorm || !qHit.pageKey || qHit.pageKey === curNorm)) ? qHit : null;
+      return { sources: arr, qualities: validQ,
                rec: (recCache.get(msg.tabId) || {}).rec || "" };
     })();
   }
@@ -1574,3 +1606,765 @@ try {
 try {
   if (browser.sidebarAction && browser.sidebarAction.setPanel) browser.sidebarAction.setPanel({ panel: browser.runtime.getURL("popup.html?panel=1") });
 } catch {}
+
+// ---- Playlist: auto-save and link renewal ----
+// Both live here so they work with the popup closed. One chain, so two writes never overlap.
+let queueChain = Promise.resolve();
+const inQueueChain = (job) => { queueChain = queueChain.then(job).catch(() => {}); };
+
+async function helperJson(path, opts = {}) {
+  const token = (await browser.storage.local.get("token")).token || "";
+  const headers = Object.assign({}, opts.headers, token ? { [HELPER_TOKEN_HEADER]: token } : {});
+  const r = await fetch(HELPER_CTRL + path, Object.assign({ cache: "no-store" }, opts, { headers }));
+  return r.json();
+}
+
+// The queue is kept as a saved playlist as it changes: the one it was loaded from or saved as, else a
+// new "Auto-saved" one. An emptied queue never wipes a saved playlist.
+async function autoSavePlaylist() {
+  const st = await browser.storage.local.get(["castQueue", "queueAppendMode", "queuePlaylistId"]);
+  const items = st.castQueue || [];
+  if (!items.length) return;
+  const mode = st.queueAppendMode === false ? "playlist" : "append";
+  const res = await helperJson("/playlists");
+  if (!res || !res.ok) return;
+  const ids = (list) => (list || []).map(it => it.id).join();
+  const pl = res.playlists.find(p => p.id === st.queuePlaylistId)
+    || (!st.queuePlaylistId && res.playlists.find(p => ids(p.items) === ids(items)));
+  const sig = (list, m) => JSON.stringify([m, (list || []).map(it => [it.id, it.media, it.quality || "best"])]);
+  if (pl && sig(pl.items, pl.mode) === sig(items, mode)) {
+    if (pl.id !== st.queuePlaylistId) await browser.storage.local.set({ queuePlaylistId: pl.id });
+    return;
+  }
+  const saved = await helperJson("/playlists", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      id: pl ? pl.id : undefined, name: pl ? pl.name : `Auto-saved ${new Date().toLocaleString()}`,
+      mode, items, overwrite: !!pl,
+    }),
+  });
+  if (saved && saved.ok && saved.playlist) {
+    await browser.storage.local.set({ queuePlaylistId: saved.playlist.id, playlistsStamp: Date.now() });
+  }
+}
+
+let autoSaveTimer = 0;
+browser.storage.onChanged.addListener((ch, area) => {
+  if (area !== "local" || !(ch.castQueue || ch.queueAppendMode)) return;
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => inQueueChain(autoSavePlaylist), 1200);
+});
+
+// The page's video elements, for a page that has loaded its player but fetched nothing yet.
+async function pageElementUrls(tabId) {
+  try {
+    const res = await browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => [...document.querySelectorAll("video, video source, dl8-video, dl8-video source, dl8-source")]
+        .map(el => el.currentSrc || el.getAttribute("src") || "").filter(u => /^https?:\/\//i.test(u)),
+    });
+    return (res || []).flatMap(f => (f && f.result) || []);
+  } catch { return []; }
+}
+
+async function renewFromTab(tabId) {
+  const queued = (await browser.storage.local.get("castQueue")).castQueue || [];
+  if (!queued.length) return;
+  const tab = await browser.tabs.get(tabId);
+  const page = (tab && tab.url) || "";
+  if (!queued.some(it => pageOf(it.url) === pageOf(page))) return;
+  const [lr, elements] = await Promise.all([readPageLadderBg(tabId), pageElementUrls(tabId)]);
+  const caught = perTab.has(tabId) ? [...perTab.get(tabId).values()].slice(-12) : [];
+  const ladder = usableLadder(lr);
+  const pick = pickVideo({ sources: mergePlayerSources(caught, lr, page), ladder, lr });
+  const st = await browser.storage.local.get(["castQueue", "queueAppendMode"]);
+  const queue = st.castQueue || [];
+  let origin = "";
+  try { origin = new URL(page).origin; } catch {}
+  const headersFor = (url) => {
+    const hit = pick.sources.find(s => normalizeMediaUrl(s.url) === url);
+    return (hit && hit.headers) || { Referer: page, Origin: origin };
+  };
+  const urls = [pick.url, ...Object.values(ladder), ...pick.sources.map(s => s.url), ...elements];
+  if (!renewQueueItems(queue, page, urls, pick.duration, headersFor)) return;
+  await browser.storage.local.set({ castQueue: queue });
+  const mode = st.queueAppendMode === false ? "&mode=playlist" : "&mode=append&append_mode=1";
+  await helperJson("/queue", {
+    method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: "items=" + encodeURIComponent(JSON.stringify(queue)) + mode,
+  });
+}
+function queueRenew(tabId) { inQueueChain(() => renewFromTab(tabId)); }
+
+// A reopened page may build its player after it has loaded, so look a few times.
+browser.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status !== "complete") return;
+  for (const wait of [500, 5000, 15000]) setTimeout(() => queueRenew(tabId), wait);
+});
+
+// ---- Tab / Screen Cast relay & Surgical Full-Viewport Stage ----
+const screenState = {
+  sid: "",
+  sids: [],
+  pullUrl: "",
+  pageUrl: "",
+  title: "",
+  width: 0,
+  height: 0,
+  videoBoxW: 0,
+  videoBoxH: 0,
+  surgical: false,
+  captureTabId: null,
+  captureWindowId: null,
+  sourceWindowId: null,
+  targetTabId: null,
+  frameId: 0,
+  mutedByUs: false,
+  castActive: false,
+  previewActive: false,
+  chunksSent: 0,
+  bytesSent: 0,
+  stopped: false,
+  lastError: "",
+  chunkChain: Promise.resolve(),
+};
+
+async function getScreenToken() {
+  try { return (await browser.storage.local.get("token")).token || ""; } catch { return ""; }
+}
+
+async function screenHelperReq(path, opts = {}) {
+  const token = await getScreenToken();
+  const headers = Object.assign({}, opts.headers || {});
+  if (token) headers[HELPER_TOKEN_HEADER] = token;
+  return fetch(HELPER_CTRL + path, Object.assign({ cache: "no-store" }, opts, { headers }));
+}
+
+function b64ToUint8(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function enqueueScreenChunk(sid, u8, port) {
+  screenState.chunkChain = screenState.chunkChain.then(async () => {
+    if (!sid || screenState.stopped) return;
+    const r = await screenHelperReq(`/screen/chunk?sid=${encodeURIComponent(sid)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: u8,
+    });
+    if (r.status === 404 || r.status === 409) {
+      screenState.stopped = true;
+      try { port && port.postMessage({ type: "closed" }); } catch {}
+      return;
+    }
+    if (r.ok && screenState.sid === sid) {
+      screenState.chunksSent += 1;
+      screenState.bytesSent += u8.byteLength;
+    }
+  }).catch((e) => {
+    screenState.lastError = e && e.message ? e.message : "chunk upload failed";
+  });
+}
+
+async function probeCaptureTab(tabId) {
+  if (tabId == null) return { found: false, permitted: false };
+  try {
+    const res = await browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        const best = [...document.querySelectorAll("video")].reduce((pick, v) => {
+          const vw = v.videoWidth || 0;
+          const vh = v.videoHeight || 0;
+          const r = v.getBoundingClientRect();
+          const area = vw && vh ? vw * vh : Math.round(r.width * r.height);
+          const playing = !v.paused && !v.ended && v.readyState >= 2;
+          const score = (playing ? 1e12 : 0) + area + (v.currentSrc || v.src ? 1e6 : 0);
+          return (!pick || score > pick.score) ? { v, vw, vh, r, score } : pick;
+        }, null);
+        if (!best || (best.vw === 0 && best.vh === 0 && best.r.width < 10)) return null;
+        return {
+          found: true,
+          vw: best.vw,
+          vh: best.vh,
+          rw: Math.round(best.r.width),
+          rh: Math.round(best.r.height),
+          paused: !!best.v.paused,
+          drm: Boolean(best.v.mediaKeys),
+          hasAudio: true,
+        };
+      },
+    });
+    let top = null;
+    for (const item of res || []) {
+      const val = item && item.result;
+      if (!val || !val.found) continue;
+      const candScore = (val.paused ? 0 : 1e12) + ((val.vw || 0) * (val.vh || 0));
+      if (!top || candScore > top._score) {
+        top = Object.assign({}, val, { frameId: item.frameId || 0, permitted: true, _score: candScore });
+      }
+    }
+    if (top) {
+      delete top._score;
+      return top;
+    }
+    return { found: false, permitted: true };
+  } catch (e) {
+    return { found: false, permitted: false, error: e && e.message ? e.message : "no permission" };
+  }
+}
+
+async function applySurgicalStage(tabId, frameId, enable, opts = {}) {
+  if (tabId == null) return false;
+  const hideCursor = opts.hideCursor !== false;
+  try {
+    await browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => {
+        const st = document.getElementById("slc-surgical-stage-style");
+        if (st) st.remove();
+        document.documentElement.classList.remove("slc-surgical-doc", "slc-surgical-nocursor");
+        for (const el of document.querySelectorAll(".slc-surgical-stage, .slc-surgical-ancestor")) {
+          el.classList.remove("slc-surgical-stage", "slc-surgical-ancestor");
+        }
+      },
+    });
+  } catch {}
+  if (!enable) return true;
+
+  const targetFrame = Number.isFinite(frameId) ? frameId : 0;
+  const stageCss =
+    "html.slc-surgical-doc, html.slc-surgical-doc body { overflow:hidden !important; background:#000 !important; margin:0 !important; padding:0 !important; } " +
+    "html.slc-surgical-doc body * { visibility:hidden !important; } " +
+    "html.slc-surgical-doc .slc-surgical-ancestor { visibility:visible !important; transform:none !important; filter:none !important; perspective:none !important; contain:none !important; clip-path:none !important; mask:none !important; will-change:auto !important; overflow:visible !important; } " +
+    "html.slc-surgical-doc .slc-surgical-stage { visibility:visible !important; position:fixed !important; inset:0 !important; width:100vw !important; " +
+    "height:100vh !important; max-width:none !important; max-height:none !important; " +
+    "min-width:100vw !important; min-height:100vh !important; object-fit:contain !important; " +
+    "background:#000 !important; z-index:2147483647 !important; margin:0 !important; " +
+    "padding:0 !important; border:none !important; transform:none !important; opacity:1 !important; } " +
+    "html.slc-surgical-nocursor, html.slc-surgical-nocursor * { cursor:none !important; }";
+
+  try {
+    await browser.scripting.executeScript({
+      target: { tabId, frameIds: [targetFrame] },
+      args: [stageCss, hideCursor],
+      func: (cssText, noCursor) => {
+        const best = [...document.querySelectorAll("video")].reduce((pick, v) => {
+          const vw = v.videoWidth || 0;
+          const vh = v.videoHeight || 0;
+          const r = v.getBoundingClientRect();
+          const area = vw && vh ? vw * vh : Math.round(r.width * r.height);
+          const playing = !v.paused && !v.ended && v.readyState >= 2;
+          const score = (playing ? 1e12 : 0) + area;
+          return (!pick || score > pick.score) ? { v, score } : pick;
+        }, null);
+        if (!best || !best.v) return false;
+        const st = document.createElement("style");
+        st.id = "slc-surgical-stage-style";
+        st.textContent = cssText;
+        (document.head || document.documentElement).appendChild(st);
+        document.documentElement.classList.add("slc-surgical-doc");
+        if (noCursor) document.documentElement.classList.add("slc-surgical-nocursor");
+        let cur = best.v.parentElement;
+        while (cur && cur !== document.documentElement) {
+          cur.classList.add("slc-surgical-ancestor");
+          cur = cur.parentElement;
+        }
+        best.v.classList.add("slc-surgical-stage");
+        return true;
+      },
+    });
+    if (targetFrame !== 0) {
+      await browser.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        args: [stageCss, hideCursor],
+        func: (cssText, noCursor) => {
+          const frames = [...document.querySelectorAll("iframe")].map((f) => {
+            const r = f.getBoundingClientRect();
+            return { f, area: Math.round(r.width * r.height), w: r.width, h: r.height };
+          }).filter((x) => x.w >= 200 && x.h >= 120).sort((a, b) => b.area - a.area);
+          if (!frames.length) return false;
+          const st = document.createElement("style");
+          st.id = "slc-surgical-stage-style";
+          st.textContent = cssText;
+          (document.head || document.documentElement).appendChild(st);
+          document.documentElement.classList.add("slc-surgical-doc");
+          if (noCursor) document.documentElement.classList.add("slc-surgical-nocursor");
+          let cur = frames[0].f.parentElement;
+          while (cur && cur !== document.documentElement) {
+            cur.classList.add("slc-surgical-ancestor");
+            cur = cur.parentElement;
+          }
+          frames[0].f.classList.add("slc-surgical-stage");
+          return true;
+        },
+      }).catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function startDirectVideoCapture(msg) {
+  const { tabId, frameId = 0, sid, mimeType = "video/webm", fps = 30 } = msg;
+  screenState.sid = sid;
+  screenState.targetTabId = tabId;
+  screenState.chunksSent = 0;
+  screenState.bytesSent = 0;
+  screenState.stopped = false;
+  screenState.lastError = "";
+  screenState.chunkChain = Promise.resolve();
+
+  try {
+    const res = await browser.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      args: [sid, mimeType, fps],
+      func: (sessionId, mime, capFps) => {
+        try { if (typeof window.__slcStopDirectCapture === "function") window.__slcStopDirectCapture(); } catch {}
+        const best = [...document.querySelectorAll("video")].reduce((pick, v) => {
+          const vw = v.videoWidth || 0;
+          const vh = v.videoHeight || 0;
+          const r = v.getBoundingClientRect();
+          const area = vw && vh ? vw * vh : Math.round(r.width * r.height);
+          const playing = !v.paused && !v.ended && v.readyState >= 2;
+          const score = (playing ? 1e12 : 0) + area + (v.currentSrc || v.src ? 1e6 : 0);
+          return (!pick || score > pick.score) ? { v, vw, vh, score } : pick;
+        }, null);
+        if (!best || !best.v) return { ok: false, reason: "no-video" };
+        if (best.v.mediaKeys) return { ok: false, reason: "drm" };
+
+        let stream = null;
+        try {
+          stream = best.v.captureStream
+            ? best.v.captureStream(capFps)
+            : (best.v.mozCaptureStream ? best.v.mozCaptureStream(capFps) : null);
+        } catch (err) {
+          return { ok: false, reason: "tainted", error: err && err.message ? err.message : "captureStream blocked" };
+        }
+        if (!stream || !stream.getVideoTracks || stream.getVideoTracks().length === 0) {
+          return { ok: false, reason: "no-tracks" };
+        }
+
+        const vw = best.vw || 1280;
+        const vh = best.vh || 720;
+        const bps = vh >= 2160 ? 16000000 : (vh >= 1440 ? 12000000 : (vh >= 1080 ? 8000000 : (vh >= 720 ? 5000000 : 3500000)));
+        const rt = (typeof browser !== "undefined" && browser.runtime && browser.runtime.connect)
+          ? browser.runtime
+          : chrome.runtime;
+        const port = rt.connect({ name: "slcScreenPort" });
+
+        let rec = null;
+        try {
+          rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bps });
+        } catch {
+          rec = new MediaRecorder(stream);
+        }
+
+        let stopped = false;
+        let encodeChain = Promise.resolve();
+        const onVidPause = () => { try { if (!stopped && rec && rec.state === "recording") rec.pause(); } catch {} };
+        const onVidPlay = () => { try { if (!stopped && rec && rec.state === "paused") rec.resume(); } catch {} };
+        const onVidEnded = () => { cleanup(); };
+        best.v.addEventListener("pause", onVidPause);
+        best.v.addEventListener("play", onVidPlay);
+        best.v.addEventListener("ended", onVidEnded);
+        const cleanup = () => {
+          if (stopped) return;
+          stopped = true;
+          best.v.removeEventListener("pause", onVidPause);
+          best.v.removeEventListener("play", onVidPlay);
+          best.v.removeEventListener("ended", onVidEnded);
+          try { if (rec && rec.state !== "inactive") rec.stop(); } catch {}
+          try { stream.getTracks().forEach((t) => { try { t.stop(); } catch {} }); } catch {}
+          try { port.disconnect(); } catch {}
+        };
+        window.__slcStopDirectCapture = cleanup;
+        port.onMessage.addListener((m) => { if (m && m.type === "closed") cleanup(); });
+        port.onDisconnect.addListener(cleanup);
+
+        rec.ondataavailable = (ev) => {
+          if (!ev.data || ev.data.size === 0 || stopped) return;
+          encodeChain = encodeChain.then(async () => {
+            if (stopped) return;
+            const buf = await ev.data.arrayBuffer();
+            const u8 = new Uint8Array(buf);
+            let bin = "";
+            for (let i = 0; i < u8.length; i += 0x8000) {
+              bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+            }
+            port.postMessage({ type: "chunk", sid: sessionId, b64: btoa(bin) });
+          }).catch(cleanup);
+        };
+        rec.start(400);
+        return { ok: true, vw, vh };
+      },
+    });
+    return (res && res[0] && res[0].result) || { ok: false, reason: "no-result" };
+  } catch (e) {
+    return { ok: false, reason: "script-error", error: e && e.message ? e.message : "executeScript failed" };
+  }
+}
+
+async function controlCaptureVideo(tabId, frameId, op, time = 0, muteTab = null, startAt = null) {
+  const tid = tabId != null ? Number(tabId) : screenState.targetTabId;
+  if (tid == null || Number.isNaN(tid)) return { ok: false, error: "no targetTabId" };
+  const fid = Number.isFinite(Number(frameId)) ? Number(frameId) : (screenState.frameId || 0);
+  if (muteTab === true) {
+    try {
+      const tb = await browser.tabs.get(tid);
+      if (tb && (!tb.mutedInfo || !tb.mutedInfo.muted)) {
+        await browser.tabs.update(tid, { muted: true });
+        screenState.mutedByUs = true;
+      }
+    } catch {}
+  } else if (muteTab === false && screenState.mutedByUs) {
+    try { await browser.tabs.update(tid, { muted: false }); } catch {}
+    screenState.mutedByUs = false;
+  }
+  try {
+    const startVal = (startAt !== null && startAt !== undefined && Number.isFinite(Number(startAt))) ? Number(startAt) : -1;
+    const res = await browser.scripting.executeScript({
+      target: { tabId: tid, frameIds: [fid] },
+      args: [op, Number(time) || 0, startVal],
+      func: async (action, seekTime, initSeek) => {
+        const best = [...document.querySelectorAll("video")].reduce((pick, v) => {
+          const vw = v.videoWidth || 0;
+          const vh = v.videoHeight || 0;
+          const r = v.getBoundingClientRect();
+          const area = vw && vh ? vw * vh : Math.round(r.width * r.height);
+          const playing = !v.paused && !v.ended && v.readyState >= 2;
+          const score = (playing ? 1e12 : 0) + area + (v.currentSrc || v.src ? 1e6 : 0);
+          return (!pick || score > pick.score) ? { v, score } : pick;
+        }, null);
+        if (!best || !best.v) return { ok: false, error: "no-video" };
+        const v = best.v;
+        let playErr = "";
+        let mutedAutoplay = false;
+        const waitReady = (timeoutMs) => new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            v.removeEventListener("playing", finish);
+            v.removeEventListener("canplay", finish);
+            v.removeEventListener("seeked", finish);
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, timeoutMs);
+          v.addEventListener("playing", finish);
+          v.addEventListener("canplay", finish);
+          v.addEventListener("seeked", finish);
+          if (!v.paused && v.readyState >= 2) finish();
+        });
+        const seekPlayer = async (targetSec) => {
+          const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+          const clamped = dur > 0 ? Math.max(0, Math.min(dur - 0.5, targetSec)) : Math.max(0, targetSec);
+          const ui = document.querySelector(".bmpui-ui-uicontainer");
+          if (ui) {
+            ui.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+            await new Promise((r) => setTimeout(r, 120));
+          }
+          const bmpSb = document.querySelector(".bmpui-ui-seekbar");
+          if (bmpSb && dur > 0) {
+            const r = bmpSb.getBoundingClientRect();
+            if (r.width > 10) {
+              const ratio = Math.max(0, Math.min(1, clamped / dur));
+              const x = r.left + (clamped <= 2 ? 2 : Math.max(2, r.width * ratio));
+              const y = r.top + Math.max(1, r.height / 2);
+              const hitEl = document.querySelector(".bmpui-ui-seekbar .bmpui-seekbar-markers") || document.elementFromPoint(x, y) || bmpSb;
+              for (const evType of ["mousedown", "mousemove", "mouseup", "click"]) {
+                hitEl.dispatchEvent(new MouseEvent(evType, {
+                  bubbles: true, cancelable: true, view: window,
+                  clientX: x, clientY: y, button: 0,
+                }));
+              }
+              return;
+            }
+          }
+          v.currentTime = clamped;
+        };
+        try {
+          if (action === "play") {
+            if (v.paused) {
+              try {
+                await v.play();
+              } catch (e) {
+                playErr = (e && e.message) || "play() blocked";
+                const bmpPlay = document.querySelector(".bmpui-ui-hugeplaybacktogglebutton, .bmpui-ui-playbacktogglebutton");
+                try { (bmpPlay || v).click(); } catch {}
+                if (v.paused) {
+                  try {
+                    v.muted = true;
+                    await v.play();
+                    mutedAutoplay = true;
+                    playErr = "";
+                  } catch (e2) {
+                    playErr = (e2 && e2.message) || playErr;
+                  }
+                }
+              }
+            }
+            if (v.paused || v.readyState < 2) {
+              await waitReady(4000);
+            }
+            if (initSeek >= 0 && !v.paused) {
+              const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+              const target = dur > 0 ? Math.max(0, Math.min(dur - 0.5, initSeek)) : Math.max(0, initSeek);
+              if (Math.abs((v.currentTime || 0) - target) > 2.0) {
+                await seekPlayer(target);
+                await waitReady(4000);
+              }
+            }
+          } else if (action === "pause") {
+            v.pause();
+          } else if (action === "seek") {
+            await seekPlayer(seekTime);
+          }
+        } catch {}
+        const isPlaying = !v.paused && !v.ended && v.readyState >= 2;
+        return {
+          ok: action === "play" ? isPlaying : true,
+          playing: isPlaying,
+          paused: !!v.paused,
+          ended: !!v.ended,
+          mutedAutoplay,
+          readyState: v.readyState || 0,
+          currentTime: Number.isFinite(v.currentTime) ? v.currentTime : 0,
+          duration: Number.isFinite(v.duration) ? v.duration : 0,
+          error: (!isPlaying && playErr) ? playErr : "",
+        };
+      },
+    });
+    return (res && res[0] && res[0].result) || { ok: false, error: "no-result" };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || "script failed" };
+  }
+}
+
+async function stopScreenCastBg(opts = {}) {
+  const { sid, targetTabId, stopHelper = false } = opts;
+  const activeSid = sid || screenState.sid;
+  const tid = targetTabId != null ? targetTabId : screenState.targetTabId;
+  const shouldStopHelper = Boolean(stopHelper && screenState.castActive);
+
+  screenState.stopped = true;
+  if (tid != null) {
+    try {
+      await browser.scripting.executeScript({
+        target: { tabId: tid, allFrames: true },
+        func: () => { try { if (typeof window.__slcStopDirectCapture === "function") window.__slcStopDirectCapture(); } catch {} },
+      });
+    } catch {}
+    await applySurgicalStage(tid, 0, false).catch(() => {});
+    if (screenState.mutedByUs) {
+      try { await browser.tabs.update(tid, { muted: false }); } catch {}
+      screenState.mutedByUs = false;
+    }
+  }
+  if (activeSid) {
+    await screenHelperReq("/screen/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sid: activeSid, reason: "stopped" }),
+    }).catch(() => {});
+  }
+  if (shouldStopHelper) {
+    await screenHelperReq("/stop", { method: "POST" }).catch(() => {});
+  }
+  screenState.sid = "";
+  screenState.sids = [];
+  screenState.pullUrl = "";
+  screenState.title = "";
+  screenState.width = 0;
+  screenState.height = 0;
+  screenState.castActive = false;
+  screenState.previewActive = false;
+  return { ok: true };
+}
+
+browser.runtime.onConnect.addListener((port) => {
+  if (!port || port.name !== "slcScreenPort") return;
+  port.onMessage.addListener((msg) => {
+    if (msg && msg.type === "chunk" && msg.sid && msg.b64) {
+      enqueueScreenChunk(msg.sid, b64ToUint8(msg.b64), port);
+    }
+  });
+});
+
+function handleScreenTabRemoved(tabId) {
+  if (screenState.captureTabId != null && tabId === screenState.captureTabId) {
+    screenState.captureTabId = null;
+    screenState.captureWindowId = null;
+    stopScreenCastBg({ stopHelper: true }).catch(() => {});
+  } else if (screenState.targetTabId != null && tabId === screenState.targetTabId) {
+    browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: () => { try { if (typeof window.__slcStopDirectCapture === "function") window.__slcStopDirectCapture(); } catch {} },
+    }).catch(() => {});
+  }
+}
+
+function handleScreenAction(msg) {
+  if (msg.action === "getScreenConfig") {
+    return getScreenToken().then((token) => ({
+      controlUrl: HELPER_CTRL,
+      token,
+      targetTabId: screenState.targetTabId,
+    }));
+  }
+  if (msg.action === "probeCaptureTab") {
+    return probeCaptureTab(msg.tabId);
+  }
+  if (msg.action === "setSurgicalStage") {
+    if (msg.frameId != null) screenState.frameId = Number(msg.frameId) || 0;
+    return applySurgicalStage(msg.tabId, msg.frameId || 0, !!msg.enable, {
+      hideCursor: msg.hideCursor !== false,
+    }).then((ok) => ({ ok }));
+  }
+  if (msg.action === "controlCaptureVideo") {
+    return controlCaptureVideo(msg.tabId, msg.frameId, msg.op || "status", msg.time, msg.muteTab, msg.startAt);
+  }
+  if (msg.action === "getTabCaptureStreamId") {
+    return new Promise((resolve) => {
+      const cr = globalThis.chrome;
+      if (!cr || !cr.tabCapture || typeof cr.tabCapture.getMediaStreamId !== "function") {
+        resolve({ ok: false, error: "tabCapture unavailable" });
+        return;
+      }
+      const tid = msg.tabId != null ? Number(msg.tabId) : screenState.targetTabId;
+      if (!tid) {
+        resolve({ ok: false, error: "no targetTabId" });
+        return;
+      }
+      cr.tabCapture.getMediaStreamId({ targetTabId: tid }, (streamId) => {
+        const err = cr.runtime && cr.runtime.lastError;
+        if (err || !streamId) {
+          resolve({ ok: false, error: (err && err.message) || "getMediaStreamId failed" });
+        } else {
+          resolve({ ok: true, streamId });
+        }
+      });
+    });
+  }
+  if (msg.action === "startDirectCapture") {
+    return startDirectVideoCapture(msg);
+  }
+  if (msg.action === "registerScreenSession") {
+    screenState.sid = msg.sid || "";
+    if (Array.isArray(msg.sids)) screenState.sids = msg.sids.slice();
+    if (msg.pullUrl != null) screenState.pullUrl = msg.pullUrl;
+    if (msg.pageUrl != null) screenState.pageUrl = msg.pageUrl;
+    if (msg.title != null) screenState.title = msg.title;
+    if (msg.width != null) screenState.width = msg.width;
+    if (msg.height != null) screenState.height = msg.height;
+    if (msg.videoBoxW != null) screenState.videoBoxW = msg.videoBoxW;
+    if (msg.videoBoxH != null) screenState.videoBoxH = msg.videoBoxH;
+    if (msg.surgical != null) screenState.surgical = !!msg.surgical;
+    if (msg.targetTabId != null) screenState.targetTabId = msg.targetTabId;
+    screenState.stopped = false;
+    return Promise.resolve({ ok: true });
+  }
+  if (msg.action === "playScreenInExtension") {
+    if (msg.sid) screenState.sid = msg.sid;
+    if (Array.isArray(msg.sids)) screenState.sids = msg.sids.slice();
+    if (msg.pullUrl) screenState.pullUrl = msg.pullUrl;
+    if (msg.pageUrl != null) screenState.pageUrl = msg.pageUrl;
+    if (msg.title) screenState.title = msg.title;
+    if (msg.width) screenState.width = msg.width;
+    if (msg.height) screenState.height = msg.height;
+    if (msg.videoBoxW != null) screenState.videoBoxW = msg.videoBoxW;
+    if (msg.videoBoxH != null) screenState.videoBoxH = msg.videoBoxH;
+    if (msg.surgical != null) screenState.surgical = !!msg.surgical;
+    screenState.previewActive = true;
+    const payload = {
+      action: "playScreenInExtension",
+      sid: screenState.sid,
+      sids: screenState.sids,
+      pullUrl: screenState.pullUrl,
+      pageUrl: screenState.pageUrl,
+      title: screenState.title,
+      width: screenState.width,
+      height: screenState.height,
+      videoBoxW: screenState.videoBoxW,
+      videoBoxH: screenState.videoBoxH,
+      surgical: screenState.surgical,
+      targetTabId: screenState.targetTabId,
+      frameId: screenState.frameId,
+    };
+    return (async () => {
+      browser.runtime.sendMessage(payload).catch(() => {});
+      return { ok: true };
+    })();
+  }
+  if (msg.action === "markScreenCastActive") {
+    if (msg.sid) screenState.sid = msg.sid;
+    if (msg.targetTabId != null) screenState.targetTabId = msg.targetTabId;
+    screenState.castActive = true;
+    return Promise.resolve({ ok: true });
+  }
+  if (msg.action === "getScreenRelayStatus") {
+    return Promise.resolve({
+      sid: screenState.sid,
+      sids: screenState.sids,
+      pullUrl: screenState.pullUrl,
+      pageUrl: screenState.pageUrl,
+      title: screenState.title,
+      width: screenState.width,
+      height: screenState.height,
+      videoBoxW: screenState.videoBoxW,
+      videoBoxH: screenState.videoBoxH,
+      surgical: screenState.surgical,
+      targetTabId: screenState.targetTabId,
+      frameId: screenState.frameId,
+      castActive: screenState.castActive,
+      previewActive: screenState.previewActive,
+      chunksSent: screenState.chunksSent,
+      bytesSent: screenState.bytesSent,
+      stopped: screenState.stopped,
+      lastError: screenState.lastError,
+    });
+  }
+  if (msg.action === "stopScreenCast") {
+    return stopScreenCastBg(msg);
+  }
+  if (msg.action === "openScreenCaptureWindow") {
+    return (async () => {
+      if (screenState.captureWindowId != null) {
+        try { await browser.windows.remove(screenState.captureWindowId); } catch {}
+        screenState.captureWindowId = null;
+        screenState.captureTabId = null;
+      }
+      const p = msg.params || {};
+      let srcWinId = p.sourceWindowId != null && p.sourceWindowId !== "" ? parseInt(p.sourceWindowId, 10) : null;
+      if (srcWinId == null) {
+        try {
+          const fw = await browser.windows.getLastFocused();
+          if (fw && fw.id != null) srcWinId = fw.id;
+        } catch {}
+      }
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(p)) {
+        if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+      }
+      const url = browser.runtime.getURL("capture.html?" + qs.toString());
+      const win = await browser.windows.create({ url, type: "popup", width: 470, height: 580 });
+      screenState.captureWindowId = win && win.id != null ? win.id : null;
+      screenState.captureTabId = (win && win.tabs && win.tabs[0] && win.tabs[0].id != null) ? win.tabs[0].id : null;
+      screenState.sourceWindowId = srcWinId;
+      screenState.targetTabId = p.tabId != null && p.tabId !== "" ? parseInt(p.tabId, 10) : null;
+      screenState.pullUrl = "";
+      screenState.pageUrl = p.pageUrl || "";
+      screenState.title = p.title || "";
+      screenState.width = 0;
+      screenState.height = 0;
+      screenState.castActive = false;
+      screenState.previewActive = false;
+      screenState.stopped = false;
+      return { ok: true, windowId: screenState.captureWindowId };
+    })();
+  }
+}

@@ -704,6 +704,76 @@ class TestPlaylistTrackNavigation(unittest.TestCase):
             self.assertTrue(any("/track/1/video.mp4" in u for u in play_urls), f"Expected /track/1/video.mp4 in {play_urls}")
             self.assertTrue(any("/track/0/video.mp4" in u for u in play_urls), f"Expected /track/0/video.mp4 in {play_urls}")
 
+    def test_cast_driver_follows_the_tv_remote_queue_keys(self):
+        """A qjump from the receiver (channel keys on the TV remote) moves one track, and not past the ends."""
+        import tempfile
+        from types import SimpleNamespace
+        from streaming_lan_cast.core.session import MediaSession
+        from streaming_lan_cast.drivers.cast import CastDriver, _CAST_RECEIVER_APP
+
+        with tempfile.TemporaryDirectory() as td:
+            ctl_path = os.path.join(td, "ctl.json")
+            pl_path = os.path.join(td, "playlist.json")
+            items = [
+                {"url": "http://site.com/1", "media": "http://cdn/1.mp4", "title": "First Video", "duration": 120.0},
+                {"url": "http://site.com/2", "media": "http://cdn/2.mp4", "title": "Second Video", "duration": 180.0},
+            ]
+            with open(pl_path, "w", encoding="utf-8") as f:
+                json.dump({"items": items, "mode": "playlist"}, f)
+
+            sess = MediaSession(
+                local_url="http://192.168.1.15:8088/abc/first.mp4",
+                mime_type="video/mp4",
+                title="First Video",
+                is_vod=True,
+                strategy="file-proxy",
+            )
+            sess.playlist_items = items
+
+            drv = CastDriver("192.168.1.13", name="Hallway")
+            drv.base_url = "http://192.168.1.15:8088"
+            drv.playlist_items = items
+            drv.mode = "playlist"
+            drv.cc = MagicMock()
+            drv.cc.app_id = _CAST_RECEIVER_APP
+            drv.cc.socket_client = MagicMock(is_connected=True)
+            drv.mc = MagicMock()
+            drv.slc = MagicMock()
+            drv.slc.last = {"state": "playing", "t": 119.0, "buf": 0.0, "stalls": 0, "ver": "1.58"}
+
+            play_urls = []
+            def _rec_play(url, ct, **kw):
+                play_urls.append(url)
+            drv.mc.play_media.side_effect = _rec_play
+
+            drv.slc.jump = 0
+            seen = []
+            tick = {"n": 0}
+            fake_now = {"t": 100.0}
+            def _advance_sleep(_sec):
+                fake_now["t"] += 1.0
+                tick["n"] += 1
+                if tick["n"] == 5:
+                    drv.slc.jump = 1
+                elif tick["n"] == 13:
+                    seen.append(drv.current_track)
+                    drv.slc.jump = 1        # already on the last track
+                elif tick["n"] == 21:
+                    drv.slc.jump = -1
+                elif tick["n"] == 30:
+                    drv.cc.app_id = None
+
+            with patch("streaming_lan_cast.drivers.cast.PROXY_CTL_FILE", ctl_path), \
+                 patch("streaming_lan_cast.drivers.cast.PLAYLIST_FILE", pl_path), \
+                 patch("streaming_lan_cast.drivers.cast.write_session"), \
+                 patch("streaming_lan_cast.drivers.cast.time.sleep", side_effect=_advance_sleep), \
+                 patch("streaming_lan_cast.drivers.cast.time.monotonic", side_effect=lambda: fake_now["t"]):
+                drv.monitor(sess, args=SimpleNamespace(meta=False, others=True))
+
+            self.assertEqual(seen, [1])
+            self.assertEqual(drv.current_track, 0)
+            self.assertEqual([u.split("/track/")[1][0] for u in play_urls], ["1", "0"])
+
     def test_file_vod_post_append_routes_new_track(self):
         """Verify make_file_vod_handler handles POST /append and serves GET /track/1/video.mp4."""
         import io

@@ -42,6 +42,7 @@ class HlsSegment:
     title: str = ""
     byterange: Optional[str] = None
     key_tag: Optional[HlsTag] = None
+    map_tag: Optional[HlsTag] = None
     discontinuity: bool = False
     sequence_number: int = 0
 
@@ -123,6 +124,7 @@ class ManifestAST:
         cur_title = ""
         cur_byterange = None
         cur_key = None
+        cur_map = None
         cur_discont = False
         seq_counter = 0
 
@@ -147,6 +149,8 @@ class ManifestAST:
                         pass
                 elif tag.name == "EXT-X-KEY":
                     cur_key = tag
+                elif tag.name == "EXT-X-MAP":
+                    cur_map = tag
                 elif tag.name == "EXT-X-BYTERANGE":
                     cur_byterange = tag.value
                 elif tag.name == "EXT-X-DISCONTINUITY":
@@ -215,6 +219,7 @@ class ManifestAST:
                             title=cur_title,
                             byterange=cur_byterange,
                             key_tag=cur_key,
+                            map_tag=cur_map,
                             discontinuity=cur_discont,
                             sequence_number=seq_counter,
                         )

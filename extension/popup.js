@@ -12,6 +12,53 @@ function isSupported(u) {
   try { h = new URL(u).hostname.toLowerCase(); } catch { return false; }
   return SUPPORTED.some(s => h === s || h.endsWith("." + s));
 }
+function extractYouTubeId(u) {
+  if (!u || typeof u !== "string") return "";
+  try {
+    const p = new URL(u);
+    const h = p.hostname.toLowerCase();
+    if (/(?:^|\.)youtu\.be$/.test(h)) {
+      const seg = p.pathname.replace(/^\/+/, "").split("/")[0];
+      return /^[A-Za-z0-9_-]+$/.test(seg) ? seg : "";
+    }
+    if (/(?:^|\.)youtube(?:-nocookie)?\.com$/.test(h)) {
+      if (p.pathname === "/watch" || p.pathname === "/watch/") {
+        const v = p.searchParams.get("v") || "";
+        return /^[A-Za-z0-9_-]+$/.test(v) ? v : "";
+      }
+      const m = p.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]+)(?:\/|$)/);
+      if (m) return m[1];
+    }
+  } catch {}
+  return "";
+}
+function isYouTubeUrl(u) {
+  let h;
+  try { h = new URL(u).hostname.toLowerCase(); } catch { return false; }
+  return /(?:^|\.)youtube(?:-nocookie)?\.com$/.test(h) || /(?:^|\.)youtu\.be$/.test(h);
+}
+function canonicalPageKey(u) {
+  if (!u || typeof u !== "string") return "";
+  try {
+    const p = new URL(u);
+    if (p.protocol !== "http:" && p.protocol !== "https:") return "";
+    const ytId = extractYouTubeId(u);
+    if (ytId) return `https://www.youtube.com/watch?v=${ytId}`;
+    const path = p.pathname.replace(/\/+$/, "") || "/";
+    return `${p.protocol}//${p.hostname.toLowerCase()}${p.port ? ":" + p.port : ""}${path}`;
+  } catch {
+    return "";
+  }
+}
+function samePageTarget(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (isYouTubeUrl(a) || isYouTubeUrl(b)) {
+    const ka = canonicalPageKey(a), kb = canonicalPageKey(b);
+    return !!(ka && kb && ka === kb);
+  }
+  return a === b;
+}
 const $ = (id) => document.getElementById(id);
 
 let selectedId = null;
@@ -32,6 +79,7 @@ let pagePos = 0;         // where the page's own player sits, offered as a start
 let pageDur = 0;         // its runtime, as the page's own player reports it
 let pageLive = false;    // the page says it is showing a broadcast that is still running
 let pageLiveKnown = false; // ...and has said so, or the opposite, at least once
+let pageYtState = "";    // YouTube canonical state: "" | "vod" | "ended_live" | "live" | "upcoming"
 let pageBehind = 0;      // how far behind its edge that broadcast is being watched
 let castBehind = 0;      // the distance the next cast should open at, for a replayable live source
 let castSeekable = false;  // the running cast carries its own timeline, so it can be asked for a moment
@@ -87,6 +135,7 @@ function notify(msg, kind) {       // kind: "" = info, "err" = error
 // otherwise the generic "couldn't cast" plus the helper's detail.
 const FAIL_KEY = { drm: "errDrm", unplayable: "errStreamUnavailable" };
 function castFailMsg(r) {
+  if (r && r.reason === "upcoming") return tOr("errUpcoming", "This YouTube premiere/stream is scheduled and has not started yet.");
   const k = r && FAIL_KEY[r.reason];
   if (k) { const m = t(k); if (m && m !== k) return m; }
   return t("errCantCast") + (r && r.error ? "\n" + r.error : "");
@@ -205,10 +254,16 @@ function castEnabled() {
   const disabled = !selectedId || selectedUnresponsive();
   if ($("castBtn")) $("castBtn").disabled = disabled;
   if ($("castQueueBtn")) $("castQueueBtn").disabled = disabled;
+  const sc = $("screenCastBtn");
+  if (sc) {
+    sc.disabled = selectedUnresponsive();
+    sc.title = selectedId ? "Cast this tab, DRM video, window, or screen" : "Select a discovered device above first";
+  }
 }
 async function activeTab() {
   const [tb] = await browser.tabs.query({ active: true, currentWindow: true });
-  if (tb && (!tb.url || tb.url.startsWith("chrome-extension://") || tb.url.startsWith("chrome://"))) {
+  const selfUrl = (browser.runtime && browser.runtime.getURL) ? browser.runtime.getURL("") : "";
+  if (tb && selfUrl && tb.url && tb.url.startsWith(selfUrl)) {
     const all = await browser.tabs.query({ currentWindow: true });
     const normal = all.filter(t => t.url && !t.url.startsWith("chrome-extension://") && !t.url.startsWith("chrome://"));
     if (normal.length) return normal[0];
@@ -523,7 +578,7 @@ async function loadQueue() {
     try {
       const modeParam = queueAppendMode ? "&mode=append&append_mode=1" : "&mode=playlist";
       const body = "items=" + encodeURIComponent(JSON.stringify(castQueue)) + modeParam;
-      call("/queue", { method: "POST", body }).catch(() => null);
+      call("/queue", { method: "POST", body }).then(pullQueueQuality).catch(() => null);
     } catch {}
   }
 }
@@ -589,9 +644,73 @@ async function saveQueue() {
   try {
     const modeParam = queueAppendMode ? "&mode=append&append_mode=1" : "&mode=playlist";
     const body = "items=" + encodeURIComponent(JSON.stringify(castQueue)) + modeParam;
-    call("/queue", { method: "POST", body }).catch(() => null);
+    call("/queue", { method: "POST", body }).then(pullQueueQuality).catch(() => null);
   } catch {}
   refreshShareStatus();
+}
+
+// The helper reads each queued video's real size in the background; show it as it arrives.
+let queueQualityTimer = 0;
+function pullQueueQuality(tries = 5) {
+  if (typeof tries !== "number") tries = 5;
+  clearTimeout(queueQualityTimer);
+  queueQualityTimer = setTimeout(async () => {
+    const r = await call("/queue").catch(() => null);
+    if (!r || !Array.isArray(r.items)) return;
+    const byId = new Map(r.items.map(x => [x.id, x.res]));
+    let changed = false;
+    for (const it of castQueue) {
+      const res = byId.get(it.id);
+      if (res && res !== it.res) { it.res = res; changed = true; }
+    }
+    if (changed) {
+      await browser.storage.local.set({ castQueue }).catch(() => null);
+      renderQueue();
+    }
+    if (tries > 1 && castQueue.some(it => !it.res)) pullQueueQuality(tries - 1);
+  }, 2500);
+}
+
+async function refreshQueueLinks(pageUrl, urls, duration, headers) {
+  if (renewQueueItems(castQueue, pageUrl, urls, duration, () => headers)) { await saveQueue(); renderQueue(); }
+}
+
+// The background renews links and auto-saves while this is open; show what it wrote.
+browser.storage.onChanged.addListener((ch, area) => {
+  if (area !== "local") return;
+  if (ch.castQueue && Array.isArray(ch.castQueue.newValue)
+      && JSON.stringify(ch.castQueue.newValue) !== JSON.stringify(castQueue)) {
+    castQueue = ch.castQueue.newValue;
+    renderQueue();
+  }
+  if (ch.playlistsStamp) loadSavedPlaylists();
+});
+
+async function openAllQueuePages() {
+  const urls = [...new Set(castQueue.map(it => it.url).filter(isHttpUrl))];
+  if (!urls.length) return;
+  if (!(await hasDetectPermission())) {
+    notify("Turn on source detection first, or opened pages cannot renew their links", "err");
+    return;
+  }
+  notify(`Opening ${urls.length} page(s) to renew links. Press play on any that stays unrenewed.`, "info");
+  await browser.runtime.sendMessage({ cmd: "openPages", urls }).catch(() => {});
+}
+
+// Every saved playlist in one file that Import reads back. Cookies are left out of the file.
+async function backupPlaylists() {
+  const r = await call("/playlists").catch(() => null);
+  const list = (r && Array.isArray(r.playlists)) ? r.playlists : savedPlaylists;
+  if (!list.length) { notify("No saved playlists to back up", "err"); return; }
+  const playlists = list.map(pl => Object.assign({}, pl, {
+    items: (pl.items || []).map(it => Object.assign({}, it, {
+      headers: Object.fromEntries(Object.entries(it.headers || {}).filter(([k]) => k.toLowerCase() !== "cookie")),
+    })),
+  }));
+  const now = new Date();
+  triggerFileDownload(JSON.stringify({ version: 1, exported_at: now.toISOString(), playlists }, null, 2),
+    `slc-playlists-backup-${now.toISOString().slice(0, 10)}.json`, "application/json;charset=utf-8");
+  notify(`Backed up ${playlists.length} playlist(s)`, "info");
 }
 
 let shareInfo = null;
@@ -703,6 +822,7 @@ function renderQueue() {
     if (emptyEl) emptyEl.hidden = false;
     if (listEl) { listEl.hidden = true; listEl.replaceChildren(); }
     if (clearBtn) clearBtn.hidden = true;
+    if ($("renewLinksBtn")) $("renewLinksBtn").hidden = true;
     if (castQueueBtn) castQueueBtn.hidden = true;
     if (playQueueBtn) playQueueBtn.hidden = true;
     if (vrHint) vrHint.hidden = true;
@@ -711,6 +831,7 @@ function renderQueue() {
 
   if (emptyEl) emptyEl.hidden = true;
   if (clearBtn) clearBtn.hidden = false;
+  if ($("renewLinksBtn")) $("renewLinksBtn").hidden = false;
   if (vrHint) vrHint.hidden = false;
   if (playQueueBtn) {
     playQueueBtn.hidden = false;
@@ -763,7 +884,9 @@ function renderQueue() {
       const dur = Number(it.duration) || 0;
       const isAuto = !it.quality || it.quality === "best" || it.quality === "auto";
       const qualMeta = qBadge ? (isAuto ? `Auto (${qBadge})` : qBadge) : (isAuto ? "" : it.quality);
-      metaEl.textContent = [dur > 0 ? clock(dur) : "VOD", qualMeta].filter(Boolean).join(" · ");
+      metaEl.textContent = [dur > 0 ? clock(dur) : "VOD", qualMeta, siteOf(it.url),
+        it.renewedAt ? `✓ renewed ${ago(it.renewedAt)}` : ""].filter(Boolean).join(" · ");
+      metaEl.title = it.url || "";
 
       infoEl.appendChild(titleRow);
       infoEl.appendChild(metaEl);
@@ -808,6 +931,16 @@ function renderQueue() {
         btnGroup.appendChild(qSel);
       }
 
+      if (isHttpUrl(it.url)) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "queue-item-move";
+        openBtn.textContent = "↗";
+        openBtn.title = `Open page: ${it.url}`;
+        openBtn.addEventListener("click", () => browser.tabs.create({ url: it.url, active: false }));
+        btnGroup.appendChild(openBtn);
+      }
+
       const upBtn = document.createElement("button");
       upBtn.type = "button";
       upBtn.className = "queue-item-move";
@@ -831,7 +964,9 @@ function renderQueue() {
       playItemBtn.title = "Play in Extension";
       playItemBtn.addEventListener("click", () => {
         const picked = pickPlayableExtensionUrl(it.media || it.url, it.medias);
-        playInExtension(picked, it.title, qBadge, it.headers, it.medias, it.url);
+        playInExtension(picked || it.url, it.title, qBadge, it.headers, it.medias, it.url, it.duration || 0, {
+          quality: it.quality || "best",
+        });
       });
 
       const delBtn = document.createElement("button");
@@ -862,11 +997,13 @@ function queueAddedMsg(count) {
   return `Added to queue (${count} videos)`;
 }
 
-async function addToQueue() {
-  const tb = await activeTab();
+async function addToQueue(tabArg, quiet) {
+  const other = !!(tabArg && tabArg.id != null && typeof tabArg.url === "string");
+  const tb = other ? tabArg : await activeTab();
   const url = tb.url || "";
   let media = "", headers = {}, dur = 0;
-  const supplied = manualMedia();
+  // the quality picker and manual link belong to the tab in front; other tabs get the best
+  const supplied = other ? "" : manualMedia();
   const title = supplied ? tOr("manualTitle", "Stream") : ((tb.title || "").trim() || url);
 
   const det = await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null);
@@ -882,42 +1019,35 @@ async function addToQueue() {
     media = supplied;
     const seen = (det && det.sources || []).find(s => s.headers && Object.keys(s.headers).length);
     headers = (seen && seen.headers) || {};
-  } else if (!isSupported(url)) {
-    const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
-    const rawSources = mergePlayerSources((det && det.sources) || [], lr, url);
-    const nonPreviewSources = rawSources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
-    const cleanSources = nonPreviewSources.length ? nonPreviewSources : rawSources;
-    const hls = cleanSources.filter(s => s.type === "hls");
-    const src = hls[0] || cleanSources[0] || null;
-    const pickedQ = qCtx.quality.value;
-    const pickedH = pickedQ && pickedQ !== "best" ? qualityRank(pickedQ) : 0;
-    if (pickedH && ladObj[pickedH]) {
-      media = ladObj[pickedH];
-      if (src && src.headers) headers = src.headers;
-      if (src && src.duration) dur = Number(src.duration) || 0;
-    } else if (ladderRungs.length) {
-      media = ladderRungs[0];
-      if (src && src.headers) headers = src.headers;
-      if (src && src.duration) dur = Number(src.duration) || 0;
-    } else if (src && !(src.type === "file" && isPreviewUrl(src.url) && !src.canonical)) {
-      media = src.url;
-      headers = src.headers || {};
-      dur = Number(src.duration) || 0;
-    } else {
-      const el = await readPageMedia(tb.id);
-      if (el.url && !isPreviewUrl(el.url)) media = el.url;
-      dur = Number(el.duration) || 0;
+  }
+  let pick = null;
+  if (!supplied && !isSupported(url)) {
+    const pageVideo = await readPageMedia(tb.id).catch(() => null);
+    const pickedQ = other ? "best" : qCtx.quality.value;
+    pick = pickVideo({
+      sources: mergePlayerSources((det && det.sources) || [], lr, url), ladder: ladObj, lr, pm: pageVideo,
+      height: pickedQ && pickedQ !== "best" ? qualityRank(pickedQ) : 0, score: prefScore,
+    });
+    // a lone preview is not the video: leave the media empty so the page itself is resolved
+    if (!pick.trailerOnly || (pick.source && pick.source.canonical)) {
+      media = pick.url;
+      headers = pick.headers;
+      dur = pick.duration;
     }
   }
 
   const pm = await readPageMedia(tb.id).catch(() => null);
-  if (pm && pm.duration && !dur) dur = Number(pm.duration) || 0;
-  if (!media && pm && pm.url && !isPreviewOrTrailer(pm.url)) media = pm.url;
+  if (!dur && !pick && pm) dur = saneDuration(pm.d);
 
   const effectiveUrl = (url && (url.startsWith("http://") || url.startsWith("https://"))) ? url : (media || url);
   if (!effectiveUrl) {
-    notify(t("noSourceFound") || "No castable video found on this tab", "err");
-    return;
+    if (!quiet) {
+      const hasPerm = await hasDetectPermission();
+      notify((!hasPerm && tb.id != null)
+        ? tOr("enableDetectHint", "Enable source detection, then reload the page and try again.")
+        : (t("noSourceFound") || "No castable video found on this tab"), "err");
+    }
+    return false;
   }
 
   if (!headers || !Object.keys(headers).length) {
@@ -930,28 +1060,20 @@ async function addToQueue() {
     } catch {}
   }
 
-  const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
   const candidateUrls = [];
   if (media) candidateUrls.push(normalizeMediaUrl(media));
-  if (ladderRungs.length > 0) {
-    for (const r of ladderRungs) {
-      const nr = normalizeMediaUrl(r);
-      if (nr && !candidateUrls.includes(nr)) candidateUrls.push(nr);
-    }
-  } else if (det && det.sources) {
-    const nonPrev = det.sources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
-    const fallbackSrcs = nonPrev.length ? nonPrev : det.sources;
-    for (const s of fallbackSrcs) {
-      const ns = normalizeMediaUrl(s.url);
-      if (ns && !candidateUrls.includes(ns)) candidateUrls.push(ns);
-    }
+  const others = ladderRungs.length ? ladderRungs
+    : (pick ? pick.sources : pickVideo({ sources: (det && det.sources) || [] }).sources).map(x => x.url);
+  for (const u of others) {
+    const nu = normalizeMediaUrl(u);
+    if (nu && !candidateUrls.includes(nu)) candidateUrls.push(nu);
   }
 
-  const pickedQueueQ = qCtx.quality.value || "best";
+  const pickedQueueQ = (other ? "best" : qCtx.quality.value) || "best";
   const pickedQueueH = pickedQueueQ !== "best" ? qualityRank(pickedQueueQ) : 0;
   const inferredQueueRes = pickedQueueH > 0
     ? heightToShortLabel(pickedQueueH)
-    : (inferResBadge(0, 0, media) || (ladderRungs.length ? inferResBadge(0, 0, ladderRungs[0]) : "") || (qCtx.quality.qualities && qCtx.quality.qualities[0]) || "");
+    : (inferResBadge(0, 0, media) || (ladderRungs.length ? inferResBadge(0, 0, ladderRungs[0]) : "") || (!other && qCtx.quality.qualities && qCtx.quality.qualities[0]) || "");
 
   castQueue.push({
     id: Date.now() + "_" + Math.random().toString(36).slice(2, 6),
@@ -966,9 +1088,29 @@ async function addToQueue() {
     headers: headers,
   });
 
+  if (quiet) return true;
   await saveQueue();
   renderQueue();
   notify(queueAddedMsg(castQueue.length), "info");
+  return true;
+}
+
+// Every web page open in this window, left to right, skipping ones already in the queue.
+async function addAllTabs() {
+  const tabs = (await browser.tabs.query({ currentWindow: true }))
+    .filter(x => /^https?:/i.test(x.url || ""))
+    .sort((a, b) => a.index - b.index);
+  const have = new Set(castQueue.map(q => String(q.url || "").split("#")[0]));
+  let added = 0, skipped = 0;
+  for (const tb of tabs) {
+    if (have.has(tb.url.split("#")[0])) { skipped++; continue; }
+    try {
+      if (await addToQueue(tb, true)) { added++; have.add(tb.url.split("#")[0]); }
+    } catch {}
+  }
+  if (added) { await saveQueue(); renderQueue(); }
+  notify(added ? `Added ${added} tab${added === 1 ? "" : "s"} to the queue` + (skipped ? ` (${skipped} already there)` : "")
+    : (skipped ? "Those tabs are already in the queue" : "No web pages open in this window"), added ? "info" : "err");
 }
 
 async function removeFromQueue(idx) {
@@ -989,6 +1131,7 @@ async function moveQueueItem(idx, delta) {
 }
 
 async function clearQueue() {
+  await browser.storage.local.remove("queuePlaylistId").catch(() => null);   // the saved copy stays
   castQueue = [];
   await saveQueue();
   renderQueue();
@@ -1156,6 +1299,7 @@ async function confirmPlaylistNamePrompt(overwriteExisting = false) {
     if (r && r.ok && r.playlist) {
       savedPlaylists = Array.isArray(r.playlists) ? r.playlists : [...savedPlaylists, r.playlist];
       activePlaylistId = r.playlist.id;
+      await browser.storage.local.set({ queuePlaylistId: r.playlist.id }).catch(() => null);
       if (isNewEmpty) {
         castQueue = [];
         await saveQueue();
@@ -1217,7 +1361,7 @@ async function loadSavedPlaylistIntoQueue(pid, castAfter = false) {
   activePlaylistId = pl.id;
   castQueue = Array.isArray(pl.items) ? pl.items.map(it => ({ ...it })) : [];
   queueAppendMode = (pl.mode || "append") === "append";
-  await browser.storage.local.set({ castQueue, queueAppendMode, activePlaylistId }).catch(() => null);
+  await browser.storage.local.set({ castQueue, queueAppendMode, activePlaylistId, queuePlaylistId: pl.id }).catch(() => null);
   updateQueueModeDisplay();
   renderQueue();
   renderSavedPlaylists();
@@ -1417,6 +1561,7 @@ async function castQueueVideos() {
     (it0.ladder && Object.keys(it0.ladder).length ? `&ladder=${encodeURIComponent(JSON.stringify(it0.ladder))}` : "") +
     `&items=${encodeURIComponent(JSON.stringify(castQueue))}&queue=1` +
     modeParam +
+    (castOpts.castOthers ? `&others=1` : ``) +
     (castOpts.deviceProfile && castOpts.deviceProfile !== "auto" ? `&profile=${encodeURIComponent(castOpts.deviceProfile)}` : ``);
 
   try {
@@ -1630,16 +1775,12 @@ async function onSwitchAddQueue() {
 }
 
 async function addLibraryEntryToQueue(e, btn, quality = "best") {
-  const rank = (t) => (t === "hls" ? 0 : t === "dash" ? 1 : 2);
-  const srcs = [...(e.sources || [])].sort((a, b) => rank(a.type) - rank(b.type) || b.ts - a.ts);
-  const hls = srcs.filter(x => x.type === "hls");
-  const src = hls[0] || srcs[0];
+  const pick = entryPick(e, quality);
   const lad = e.ladder || {};
   const ladKeys = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
-  const pickedH = quality && quality !== "best" && quality !== "auto" ? qualityRank(quality) : 0;
-  let media = (pickedH && lad[pickedH]) ? lad[pickedH] : (ladKeys.length ? lad[ladKeys[0]] : (src ? src.url : ""));
-  const headers = (src && src.headers) || {};
-  const dur = Number(e.dur || (src && src.duration)) || 0;
+  let media = pick.trailerOnly && !(pick.source && pick.source.canonical) ? "" : pick.url;
+  const headers = pick.headers;
+  const dur = Number(e.dur || pick.duration) || 0;
   const title = e.title || e.page || "Video";
 
   if (!media && !e.page) {
@@ -1668,21 +1809,11 @@ async function addLibraryEntryToQueue(e, btn, quality = "best") {
       notify(err.message || "Failed to add to cast", "err");
     }
   } else {
-    const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
     const candidateUrls = [];
     if (media) candidateUrls.push(normalizeMediaUrl(media));
-    if (ladKeys.length > 0) {
-      for (const h of ladKeys) {
-        const nu = normalizeMediaUrl(lad[h]);
-        if (nu && !candidateUrls.includes(nu)) candidateUrls.push(nu);
-      }
-    } else if (e.sources) {
-      const nonPrev = e.sources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
-      const fallbackSrcs = nonPrev.length ? nonPrev : e.sources;
-      for (const s of fallbackSrcs) {
-        const ns = normalizeMediaUrl(s.url);
-        if (ns && !candidateUrls.includes(ns)) candidateUrls.push(ns);
-      }
+    for (const u of (ladKeys.length ? ladKeys.map(h => lad[h]) : pick.sources.map(x => x.url))) {
+      const nu = normalizeMediaUrl(u);
+      if (nu && !candidateUrls.includes(nu)) candidateUrls.push(nu);
     }
 
     const libPickedH = (quality && quality !== "best" && quality !== "auto") ? qualityRank(quality) : 0;
@@ -1740,9 +1871,22 @@ function resetDetectedState(tabUrl = "") {
   lastDetectedResBadge = "";
   lastDetectedDim = "";
   lastDetectedDur = 0;
+  pagePos = 0;
+  pageDur = 0;
+  pageLive = false;
+  pageLiveKnown = false;
+  pageYtState = "";
+  pageBehind = 0;
+  pageWindow = 0;
+  castBehind = 0;
+  castBehindNow = 0;
+  castReplay = false;
+  castFrom = -1;
   if (qCtx && qCtx.quality) {
     qCtx.quality.ladder = {};
     qCtx.quality.ladderForUrl = "";
+    qCtx.quality.upcoming = false;
+    qCtx.quality.ytState = "";
   }
 }
 
@@ -1922,33 +2066,6 @@ function qualityScore(str, prefOrder) {
     return 1000000 - (idx * 10000);
   }
   return qualityRank(str);
-}
-
-function isPreviewOrTrailer(url) {
-  return /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(String(url || ""));
-}
-
-function libMain(sources) {
-  if (!sources || !sources.length) return null;
-  return [...sources].sort((a, b) => {
-    const aPrev = isPreviewOrTrailer(a.url);
-    const bPrev = isPreviewOrTrailer(b.url);
-    if (aPrev !== bPrev) return aPrev ? 1 : -1;
-
-    const aQ = qualityScore(a.res || inferResBadge(0, 0, a.url), cachedPrefOrder);
-    const bQ = qualityScore(b.res || inferResBadge(0, 0, b.url), cachedPrefOrder);
-    if (aQ !== bQ) return bQ - aQ;
-
-    const aDur = Number(a.duration) || 0;
-    const bDur = Number(b.duration) || 0;
-    if (aDur !== bDur) return bDur - aDur;
-
-    const typeRank = (t) => (t === "hls" ? 0 : t === "dash" ? 1 : 2);
-    const trA = typeRank(a.type), trB = typeRank(b.type);
-    if (trA !== trB) return trA - trB;
-
-    return (b.ts || 0) - (a.ts || 0);
-  })[0] || null;
 }
 
 function collectAllQualities(qCtxQuals, detQuals, sources, ladderHeights) {
@@ -2202,67 +2319,70 @@ async function changeCastQuality(val) {
 }
 
 // Offer to start a cast inside the recording, when this tab has one.
-// A live stream can be cast from behind its edge only where the helper can ask its source for
-// earlier segments, which today means YouTube; every other site keeps the plain cast it has always
-// had. Offering the choice more widely would promise a rewind that arrives at the live edge anyway.
-function replayableLive(url) {
-  let h;
-  try { h = new URL(url).hostname; } catch { return false; }
-  return /(^|\.)youtube\.com$/.test(h) || /(^|\.)youtu\.be$/.test(h);
-}
-
+// Only an active YouTube live stream (never VOD, ended_live, or upcoming) supports replayable DVR.
 async function refreshStartRow() {
   const row = $("startRow");
   const tb = await activeTab();
   if (tb.id == null || !isSupported(tb.url || "")) { row.hidden = true; $("castRow").hidden = false; return; }
   const shown = readPageMedia(tb.id).then(async (pm) => {
-    // A player reporting a finite runtime with its position right behind it may be a broadcast
-    // whose runtime grows (see readPageMedia): read it again a moment later before deciding.
-    if (!pm.live && Number.isFinite(pm.d) && pm.d > 1 && pm.d - (pm.t || 0) < 60) {
+    if (pm.settling) {
+      tellPage(pm);
+      pagePos = 0;
+      pageDur = 0;
+      pageLive = false;
+      pageLiveKnown = false;
+      pageYtState = "";
+      pageBehind = 0;
+      pageWindow = 0;
+      $("startAtHere").hidden = true;
+      return;
+    }
+    // For non-YouTube players reporting a finite runtime with position near the end, re-check once
+    // in case it is a growing live stream. YouTube reports authoritative vd.isLive directly.
+    if (!pm.ytState && !pm.live && Number.isFinite(pm.d) && pm.d > 1 && pm.d - (pm.t || 0) < 60) {
       await new Promise(r => setTimeout(r, 2200));
       const again = await readPageMedia(tb.id).catch(() => null);
-      if (again && again.url) pm = again;
+      if (again && (again.url || again.ytState)) pm = again;
     }
     tellPage(pm);
     pagePos = pm.t || 0;
     pageDur = pm.d || 0;
-    // A player that is starting up reports a runtime of nothing for a moment, which says nothing
-    // about what it is about to show: what it showed last stands until it answers, and on a page
-    // that has not answered yet, what the site is known to keep.
-    const settled = pm.live || (Number.isFinite(pm.d) && pm.d > 1);
-    pageLive = settled ? !!pm.live : (pageLiveKnown ? pageLive : replayableLive(tb.url || ""));
-    pageLiveKnown = pageLiveKnown || settled;
-    // On a running broadcast the point on offer is how far back it is being watched, which the page's
-    // player answers directly. Sitting at the edge is nothing to offer at all.
+    if (pm.ytState) {
+      pageYtState = pm.ytState;
+      pageLive = (pm.ytState === "live");
+      pageLiveKnown = true;
+    } else {
+      const settled = !!(pm.live || (Number.isFinite(pm.d) && pm.d > 1));
+      if (settled) {
+        pageLive = !!pm.live;
+        pageLiveKnown = true;
+      } else if (!pageLiveKnown) {
+        pageLive = false;
+      }
+    }
+    // Only active live broadcasts compute behind/dvrWindow; VOD & ended_live stay strictly 0.
     pageBehind = pageLive && !pm.atEdge ? (pm.behind || 0) : 0;
     pageWindow = pageLive ? (pm.dvrWindow || 0) : 0;
     const off = pageLive ? pageBehind : pagePos;
-    const enough = pageLive ? pageBehind > 60 : pagePos > 30;
+    const enough = pageLive ? pageBehind > 60 : (pageYtState !== "upcoming" && pagePos > 30);
     $("startAtHere").querySelector(".lbl").textContent =
       enough ? hms(off) : tOr("rewindHere", "Position");
     $("startAtHere").hidden = !enough;     // a page at the edge has no point of its own to offer
   }).catch(() => {});
   const rec = await tabRecording(tb.id);
   await shown;
-  // With a recording in hand these replace the plain cast: on a page whose broadcast has ended there
-  // is no live to cast, and where there is one the casting view still offers a way back to it. A page
-  // with no separate recording still gets them once its own player is known to sit inside a finite
-  // video, which is what a source that casts as a seekable VOD looks like from here.
-  // A page still showing a running broadcast is left out: its cast opens on the live edge, which has
-  // no earlier point to start from, so the buttons would promise something they cannot deliver.
+  if (pageYtState === "upcoming") {
+    row.hidden = true;
+    $("castRow").hidden = false;
+    return;
+  }
+  const ytLiveReplay = pageLive && isYouTubeUrl(tb.url || "") && (pageYtState === "live" || !pageYtState);
   const atPos = !rec && (pageLive
-    ? replayableLive(tb.url || "") && pageBehind > 60
+    ? ytLiveReplay && pageBehind > 60
     : Number.isFinite(pageDur) && pageDur > 0 && pagePos > 30);
-  // A running broadcast offers its beginning only where something reaches back to it: a recording,
-  // or a window the source keeps behind its edge, whose oldest moment is the source's answer. The
-  // edge itself is offered on any running broadcast, which a page moved back into its recording
-  // still is: the helper says so for a channel it looked up, and a channel page with a recording
-  // is one on a site that keeps recordings of running broadcasts only.
-  $("startAtZero").hidden = !!pageLive && !rec && !replayableLive(tb.url || "");
+  $("startAtZero").hidden = !!pageLive && !rec && !ytLiveReplay;
   const kickChannel = /^https?:\/\/(www\.)?kick\.com\/[^/?#]+\/?$/i.test(tb.url || "");
   $("startLive").hidden = !(pageLive || recLive || (kickChannel && !!rec));
-  // A device reached over DLNA takes a continuous stream of the live edge and nothing else, so
-  // the points to start from are offered only to a device that plays through the receiver.
   const dev = deviceMap.get(selectedId) && deviceMap.get(selectedId).device;
   const offers = !!(dev && dev.kind === "cast") && (rec || atPos);
   row.hidden = !offers;
@@ -2313,7 +2433,7 @@ async function showPicker(opts) {
   deviceMap.clear(); rowMap.clear(); $("devices").replaceChildren();
   selectedId = (await browser.storage.local.get("lastDevice")).lastDevice || null;
   const tb = await activeTab();
-  if ((tb.url || "") !== activeUrl) {
+  if (!samePageTarget(tb.url || "", activeUrl)) {
     recUrl = ""; recLive = false; recTried = 0;
     resetDetectedState(tb.url || "");
   }   // another page, another recording
@@ -2477,23 +2597,6 @@ function pickHeader(headers, name) {   // sniffed headers keep original casing; 
   return "";
 }
 
-function normalizeMediaUrl(u) {
-  if (!u || typeof u !== "string") return u;
-  let clean = u.replace(/&amp;/g, "&").trim();
-  return clean.replace(/([?&]token=)(\d{10})(-[A-Za-z0-9%_\-]+)/i, (match, prefix, ts, rest) => {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const nowStr = String(nowSec);
-    const nowP2 = nowStr.slice(0, 2);
-    const nowP3 = nowStr.slice(0, 3);
-    let fixed = ts;
-    if (ts.startsWith("71") && nowP2 === "17") {
-      fixed = "17" + ts.slice(2);
-    } else if (ts.startsWith("197") && nowP3 === "179") {
-      fixed = "179" + ts.slice(3);
-    }
-    return `${prefix}${fixed}${rest}`;
-  });
-}
 // Read a quality ladder the page lists in its own player config (a set of {quality, url} HLS renditions
 // exposed before any one is fetched, so the sniffer only ever sees the playing quality). Runs in the
 // loaded page's MAIN world via activeTab (the isolated world can't see inline <script> globals), reads
@@ -2511,36 +2614,34 @@ function effectivePageLadder(lr, pageUrl) {
   if (qCtx.quality && qCtx.quality.ladderForUrl && pageUrl && qCtx.quality.ladderForUrl === pageUrl) {
     return qCtx.quality.ladder || {};
   }
-  const rawLad = (lr && lr.ladder) || {};
-  const hasPlayer = !!(lr && lr.playerUrls && lr.playerUrls.length);
-  if (lr && lr.downloadOnly && hasPlayer) return {};
-  return rawLad;
+  return usableLadder(lr);
 }
 
-function mergePlayerSources(detSources, lr, pageUrl) {
-  const out = [...(detSources || [])];
-  const seen = new Set(out.map(s => s && s.url).filter(Boolean));
-  let origin = "";
-  if (pageUrl) { try { origin = new URL(pageUrl).origin; } catch {} }
-  const playerHdrs = pageUrl ? { Referer: pageUrl, Origin: origin } : {};
-  const added = [];
-  for (const pu of ((lr && lr.playerUrls) || [])) {
-    if (!pu || typeof pu !== "string" || !/^https?:\/\//i.test(pu) || seen.has(pu)) continue;
-    seen.add(pu);
-    added.push({
-      url: pu,
-      type: /\.m3u8/i.test(pu) ? "hls" : (/\.mpd/i.test(pu) ? "dash" : "file"),
-      canonical: true,
-      headers: playerHdrs,
-      duration: (lr && lr.duration) || 0,
-    });
+const prefScore = (q) => qualityScore(q, cachedPrefOrder);
+
+// What a detected-videos entry plays: the same rule as the current-tab card, starting from what the
+// card saved for the page.
+function entryPick(e, quality) {
+  const height = quality && quality !== "best" && quality !== "auto" ? qualityRank(quality) : 0;
+  const pick = pickVideo({ sources: e.sources, ladder: e.ladder || {}, height, score: prefScore });
+  const hasLadder = Object.keys(e.ladder || {}).length > 0;
+  if (!hasLadder && e.main && e.main.url) {
+    return Object.assign({}, pick, { url: e.main.url, headers: e.main.headers || pick.headers, trailerOnly: !!e.trailerOnly });
   }
-  // Prepend player/canonical streams so they take priority over noisy thumbnail or secondary requests
-  return [...added, ...out];
+  return pick;
 }
 
 async function loadQualities() {
-  qCtx.quality.matrix = []; qCtx.quality.qualities = [];   // keep the picked value across stop/re-cast
+  qCtx.quality.matrix = []; qCtx.quality.qualities = []; qCtx.quality.drm = false;   // keep the picked value across stop/re-cast
+  if (!activeUrl) {
+    const tb = await activeTab();
+    if (tb && !tb.url) {
+      if (!qValid("quality")) qCtx.quality.value = "best";
+      qSyncTrig("quality");
+      qRefresh("quality");
+      return;
+    }
+  }
   setPickQSpin(true);                                      // show it's loading so the menu isn't opened empty
   let resolvedLad = {};
   let currentTabId = null;
@@ -2568,27 +2669,20 @@ async function loadQualities() {
         if (!qValid("quality")) qCtx.quality.value = "best";
         qSyncTrig("quality"); qRefresh("quality"); setPickQSpin(false);
       }
-      const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
       const rawSrcs = mergePlayerSources((det && det.sources) || [], lr, activeUrl);
       const lad = (lr && lr.ladder) || {};
       if (!Object.keys(resolvedLad).length && !(lr && lr.downloadOnly && (lr.playerUrls || []).length)) {
         resolvedLad = lad;
       }
-      const ladHeights = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
-      const topLadUrl = ladHeights.length ? lad[ladHeights[0]] : "";
-      const nonPreviewSrcs = rawSrcs.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
-      const srcs = (nonPreviewSrcs.length || ladHeights.length) ? nonPreviewSrcs : rawSrcs;
-      const hasVideoSignal = !!(srcs.length || ladHeights.length || (lr && ((lr.playerUrls || []).length || (lr.diag && lr.diag.hits > 0))) || (pm && (pm.url || pm.currentSrc)));
+      const pick = pickVideo({ sources: rawSrcs, ladder: usableLadder(lr), lr, pm, score: prefScore });
+      const srcs = pick.sources;
+      const hasVideoSignal = !!(pick.url || (lr && ((lr.playerUrls || []).length || (lr.diag && lr.diag.hits > 0))) || (pm && (pm.url || pm.currentSrc)));
       const hs = {};   // Referer/Origin/UA that the host needs to serve the master (never the Cookie, in a URL)
-      const primary = srcs[0] || {};
-      for (const k of ["Referer", "Origin", "User-Agent"]) { const v = pickHeader(primary.headers, k); if (v) hs[k] = v; }
+      for (const k of ["Referer", "Origin", "User-Agent"]) { const v = pickHeader(pick.headers, k); if (v) hs[k] = v; }
       if (!hs["Referer"] && activeUrl) hs["Referer"] = activeUrl;
       if (!hs["Origin"] && activeUrl) { try { hs["Origin"] = new URL(activeUrl).origin; } catch {} }
 
-      let primaryUrl = primary.url || "";
-      if (!primaryUrl || (topLadUrl && !(lr && lr.downloadOnly) && qualityRank(topLadUrl) > qualityRank(primaryUrl))) {
-        primaryUrl = topLadUrl || primaryUrl || activeUrl || "";
-      }
+      const primaryUrl = pick.url || activeUrl || "";
       const allUrls = [...new Set([...(srcs.map(s => s.url)), ...Object.values(lad)])].filter(Boolean);
       body = "url=" + encodeURIComponent(primaryUrl)
            + "&page_url=" + encodeURIComponent(activeUrl || "")
@@ -2605,6 +2699,9 @@ async function loadQualities() {
     qCtx.quality.matrix = res.matrix || [];
     qCtx.quality.qualities = [...(res.qualities || [])].sort((a, b) => qualityRank(b) - qualityRank(a));
     qCtx.quality.renditions = res.renditions || [];
+    qCtx.quality.drm = !!(res && res.drm);
+    qCtx.quality.upcoming = !!(res && res.upcoming);
+    qCtx.quality.ytState = (res && res.yt_state) || "";
     if (res.ladder && typeof res.ladder === "object") {
       qCtx.quality.ladder = res.ladder;
       qCtx.quality.ladderForUrl = activeUrl || "";
@@ -2638,13 +2735,18 @@ async function hasDetectPermission() {
   try { return await browser.permissions.contains(DETECT_PERM); } catch { return false; }
 }
 async function refreshDetectUI() {
-  $("enableDetect").hidden = await hasDetectPermission();
+  const hasPerm = await hasDetectPermission();
+  $("enableDetect").hidden = hasPerm;
+  if ($("grantTabBtn") && hasPerm) $("grantTabBtn").hidden = true;
 }
 async function enableDetection() {
   let granted = false;
   try { granted = await browser.permissions.request(DETECT_PERM); } catch {}
   await refreshDetectUI();
-  if (granted) notify(t("detectEnabledReload"));
+  if (granted) {
+    notify(t("detectEnabledReload"));
+    if (!$("pickerView").hidden) await showPicker({ nudge: false });
+  }
 }
 async function detectedSource(tabId) {
   try {
@@ -2668,16 +2770,22 @@ async function updateSourceStatus(opts = {}) {
   const st = $("status");
   const tb = await activeTab();
   const url = tb.url || "";
+  const hasPerm = await hasDetectPermission();
   if (!url) {
+    resetDetectedState("");
     if (card) card.hidden = true;
-    if (st) st.textContent = "";
+    if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = true;
+    if ($("grantTabBtn")) $("grantTabBtn").hidden = hasPerm || tb.id == null;
+    if (st) st.textContent = (!hasPerm && tb.id != null)
+      ? tOr("enableDetectHint", "Enable source detection (or click the extension toolbar icon on this tab) to read its video.")
+      : "";
     return;
   }
-  if (url !== lastDetectedTabUrl) {
+  if ($("grantTabBtn")) $("grantTabBtn").hidden = true;
+  if (!samePageTarget(url, lastDetectedTabUrl)) {
     resetDetectedState(url);
   }
   const supported = isSupported(url);
-  const hasPerm = await hasDetectPermission();
   const [det, pm, lr] = await Promise.all([
     (supported || !hasPerm) ? Promise.resolve(null) : browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null),
     readPageMedia(tb.id).catch(() => null),
@@ -2685,37 +2793,19 @@ async function updateSourceStatus(opts = {}) {
   ]);
 
   const rawSources = mergePlayerSources((det && det.sources) || [], lr, url);
-  const nonPrevSrcs = rawSources.filter(s => s && (s.type !== "file" || !isPreviewOrTrailer(s.url)));
-  const allSources = nonPrevSrcs.length ? nonPrevSrcs : rawSources;
-  const primarySrc = allSources[0] || null;
-
-  const pmCurr = (pm && isHttpUrl(pm.currentSrc) && !isPreviewOrTrailer(pm.currentSrc)) ? pm.currentSrc : "";
-  const pmUrl = (pm && isHttpUrl(pm.url) && !isPreviewOrTrailer(pm.url)) ? pm.url : "";
-  let mediaUrl = (primarySrc && isHttpUrl(primarySrc.url) ? primarySrc.url : "") || pmCurr || pmUrl || "";
-  let fmt = (primarySrc && primarySrc.type) ? primarySrc.type.toUpperCase() : "";
-  if (!fmt && mediaUrl) {
-    if (/\.m3u8/i.test(mediaUrl)) fmt = "HLS";
-    else if (/\.mpd/i.test(mediaUrl)) fmt = "DASH";
-    else if (/\.webm/i.test(mediaUrl)) fmt = "WEBM";
-    else if (/\.mp4/i.test(mediaUrl)) fmt = "MP4";
-    else fmt = "STREAM";
-  }
-
-  let ladderHeights = [];
   let effectiveLad = {};
   if (!supported) {
-    try {
-      effectiveLad = effectivePageLadder(lr, url);
-      ladderHeights = Object.keys(effectiveLad).map(Number).sort((a, b) => qualityScore(`${b}p`, cachedPrefOrder) - qualityScore(`${a}p`, cachedPrefOrder));
-      if (ladderHeights.length) {
-        const topLadderUrl = effectiveLad[ladderHeights[0]];
-        if (!mediaUrl || (qCtx.quality && qCtx.quality.ladderForUrl === url) || qualityScore(ladderHeights[0], cachedPrefOrder) > qualityScore(mediaUrl, cachedPrefOrder)) {
-          mediaUrl = topLadderUrl;
-          fmt = /\.m3u8/i.test(mediaUrl) ? "HLS" : "MP4";
-        }
-      }
-    } catch {}
+    try { effectiveLad = effectivePageLadder(lr, url); } catch {}
   }
+  const ladderHeights = Object.keys(effectiveLad).map(Number).sort((a, b) => qualityScore(`${b}p`, cachedPrefOrder) - qualityScore(`${a}p`, cachedPrefOrder));
+  const pick = pickVideo({ sources: rawSources, ladder: effectiveLad, lr, pm, score: prefScore });
+  const allSources = pick.sources;
+  const primarySrc = pick.source;
+  const mediaUrl = pick.url;
+  const hasDrm = !!(pm && pm.drm) || !!(qCtx.quality && qCtx.quality.drm && activeUrl === url);
+  let fmt = pick.type ? pick.type.toUpperCase() : "";
+  if (fmt === "FILE") fmt = /\.webm/i.test(mediaUrl) ? "WEBM" : "MP4";
+  if (hasDrm) fmt = fmt ? `${fmt} · DRM` : "DRM";
 
   // Collect all available qualities across all streams and ladders
   const qualList = collectAllQualities(
@@ -2766,24 +2856,11 @@ async function updateSourceStatus(opts = {}) {
     dimStr = formatQualityTag(resBadge);
   }
 
-  // Determine duration: check video element, ladder, sniffed sources, and previous cache
-  let dur = (pm && pm.d && isFinite(pm.d) && pm.d > 0 && pm.d < 1e7) ? pm.d : 0;
-  if (!dur && lr && lr.duration && isFinite(lr.duration) && lr.duration > 0 && lr.duration < 1e7) {
-    dur = lr.duration;
-  }
-  if (!dur && primarySrc && primarySrc.duration && isFinite(primarySrc.duration) && primarySrc.duration > 0 && primarySrc.duration < 1e7) {
-    dur = primarySrc.duration;
-  }
-  if (!dur && allSources.length > 0) {
-    for (const s of allSources) {
-      if (s.duration && isFinite(s.duration) && s.duration > 0 && s.duration < 1e7) {
-        dur = s.duration;
-        break;
-      }
-    }
-  }
+  let dur = (pm && pm.live) ? 0 : pick.duration;
   if (dur > 0) lastDetectedDur = dur;
-  else if (!dur && lastDetectedDur && lastDetectedUrl === mediaUrl) dur = lastDetectedDur;
+  else if (!(pm && pm.live) && !dur && lastDetectedDur && lastDetectedUrl === mediaUrl) dur = lastDetectedDur;
+  refreshQueueLinks(tb.url, [mediaUrl, ...Object.values((qCtx.quality && qCtx.quality.ladder) || {}),
+    ...allSources.map(s => s && s.url)], pick.trailerOnly ? 0 : dur, pick.headers).catch(() => {});
 
   // Detect quality switch in the tab's player (skip when loadQualities itself refreshed verified URLs)
   if (!fromLoadQualities && lastDetectedUrl && mediaUrl && (mediaUrl !== lastDetectedUrl || (resBadge && resBadge !== lastDetectedResBadge))) {
@@ -2817,7 +2894,7 @@ async function updateSourceStatus(opts = {}) {
         if (!cleanName && mediaUrl) {
           try { cleanName = decodeURIComponent(mediaUrl.split("?")[0].split("/").pop()); } catch {}
         }
-        nameEl.textContent = cleanName || "Video Media";
+        nameEl.textContent = (pick.trailerOnly ? `${tOr("libTrailer", "TRAILER")} · ` : "") + (cleanName || "Video Media");
         nameEl.title = cleanName;
       }
       if (dimEl) {
@@ -2831,11 +2908,14 @@ async function updateSourceStatus(opts = {}) {
         }
       }
       if (durEl) {
-        if (dur > 0) {
-          durEl.textContent = `⏱ ${hms(dur)}`;
+        if ((pm && pm.ytState === "upcoming") || (qCtx.quality && qCtx.quality.upcoming)) {
+          durEl.textContent = "⏳ Upcoming";
           durEl.hidden = false;
         } else if (pm && pm.live) {
           durEl.textContent = "🔴 Live";
+          durEl.hidden = false;
+        } else if (dur > 0) {
+          durEl.textContent = `⏱ ${hms(dur)}`;
           durEl.hidden = false;
         } else {
           durEl.textContent = "";
@@ -2884,7 +2964,7 @@ async function updateSourceStatus(opts = {}) {
 
       card.hidden = false;
       if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = false;
-      if (st) st.textContent = "";
+      if (st) st.textContent = hasDrm ? (tOr("errDrm", "This stream is DRM-protected, so it can't be cast.")) : "";
       qSyncTrig("quality");
       if (mediaUrl) {
         browser.runtime.sendMessage({
@@ -2896,6 +2976,9 @@ async function updateSourceStatus(opts = {}) {
           dur: dur,
           res: resBadge,
           fmt: fmt,
+          type: pick.type,
+          headers: pick.headers,
+          trailerOnly: pick.trailerOnly,
           ladder: effectiveLad
         }).then(() => { renderLibrary(); }).catch(() => {});
       }
@@ -2927,45 +3010,82 @@ function manualMedia() {
 async function readPageMedia(tabId) {
   if (!(browser.scripting && browser.scripting.executeScript)) return { url: "", blobOnly: false };
   const probe = () => {
-    // A live edge and a recording look alike from the media element: on a stream that has run for
-    // hours with its whole window seekable, the runtime and the seekable end both sit still while
-    // playback advances. The page's player answers for what it is showing now. The page's own
-    // markup (isLiveBroadcast without an endDate) describes what the page first loaded, which on a
-    // site that moves between videos without reloading can be another video altogether, so it is
-    // read only when the player answers nothing. The player's live styling is the last word.
+    // Canonical YouTube 4-state detector: verify vd.videoId matches the URL's video ID before
+    // trusting player state, so SPA transitions never read stale DOM/meta from the outgoing video.
+    const host = (window.location.hostname || "").toLowerCase();
+    const isYt = /(?:^|\.)youtube(?:-nocookie)?\.com$/.test(host) || /(?:^|\.)youtu\.be$/.test(host);
+    let urlVid = "";
+    if (isYt) {
+      try {
+        const sp = new URLSearchParams(window.location.search || "");
+        urlVid = sp.get("v") || "";
+        if (!urlVid) {
+          const pmVid = (window.location.pathname || "").match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]+)/);
+          if (pmVid) urlVid = pmVid[1];
+        }
+      } catch {}
+    }
     const mp = document.querySelector('#movie_player');
-    let live = false, liveSrc = "";
-    try {
-      const pr = mp && mp.getPlayerResponse ? mp.getPlayerResponse() : null;
-      const vd = pr && pr.videoDetails;
-      if (vd) { live = !!vd.isLive; liveSrc = "p"; }
-    } catch (e) {}
-    if (!liveSrc) {
+    let live = false, liveSrc = "", ytState = "", settling = false, vdDuration = 0;
+    if (isYt) {
+      let vd = null;
+      try {
+        const pr = mp && mp.getPlayerResponse ? mp.getPlayerResponse() : null;
+        vd = pr && pr.videoDetails ? pr.videoDetails : null;
+      } catch (e) {}
+      if (urlVid && (!vd || (vd.videoId && vd.videoId !== urlVid))) {
+        return {
+          url: "", currentSrc: "", vw: 0, vh: 0, area: -1, blobOnly: false, drm: false,
+          t: 0, d: 0, live: false, liveSrc: "settling", ytState: "", settling: true,
+          behind: 0, atEdge: false, dvrWindow: 0, og: "", href: window.location.href,
+        };
+      }
+      if (vd) {
+        if (vd.isUpcoming === true) {
+          ytState = "upcoming";
+          live = false;
+          liveSrc = "p:upcoming";
+        } else if (vd.isLive === true) {
+          ytState = "live";
+          live = true;
+          liveSrc = "p:live";
+        } else if (vd.isLiveContent === true) {
+          ytState = "ended_live";
+          live = false;
+          liveSrc = "p:ended_live";
+        } else {
+          ytState = "vod";
+          live = false;
+          liveSrc = "p:vod";
+        }
+        const ls = Number(vd.lengthSeconds);
+        if (isFinite(ls) && ls > 0 && ls < 1e7) vdDuration = ls;
+      }
+    } else {
       const lb = document.querySelector('meta[itemprop="isLiveBroadcast"]');
       if (lb) {
         live = String(lb.content || "").toLowerCase() !== "false"
                && !document.querySelector('meta[itemprop="endDate"]');
         liveSrc = "m";
       }
+      if (!live && mp && mp.classList && mp.classList.contains("ytp-live")) { live = true; liveSrc += "c"; }
     }
-    if (!live && mp && mp.classList && mp.classList.contains("ytp-live")) { live = true; liveSrc += "c"; }
-    // A running broadcast's media element reports a runtime that is a placeholder, so how far behind
-    // the edge it is being watched cannot be taken from it: on one stream it read as 188 days, on
-    // another as fourteen hours, and neither moved with playback. The page's own player keeps the
-    // seekable bounds that do mean something, and says whether it is sitting at the edge at all.
+    // Only compute behind/dvrWindow when live === true; normal VODs and ended_live stay strictly 0.
     let behind = 0, atEdge = false, dvrWindow = 0;
-    try {
-      const ps = mp && mp.getProgressState ? mp.getProgressState() : null;
-      if (ps && isFinite(ps.seekableEnd) && isFinite(ps.current)) {
-        behind = Math.max(0, ps.seekableEnd - ps.current);
-        dvrWindow = Math.max(0, ps.seekableEnd - (ps.seekableStart || 0));
-        atEdge = !!ps.isAtLiveHead;
-      }
-    } catch (e) {}
+    if (live === true) {
+      try {
+        const ps = mp && mp.getProgressState ? mp.getProgressState() : null;
+        if (ps && isFinite(ps.seekableEnd) && isFinite(ps.current)) {
+          atEdge = !!ps.isAtLiveHead;
+          behind = atEdge ? 0 : Math.max(0, ps.seekableEnd - ps.current);
+          dvrWindow = Math.max(0, ps.seekableEnd - (ps.seekableStart || 0));
+        }
+      } catch (e) {}
+    }
     // The address comes from the largest element with an ordinary one. The position comes from
     // the element that is playing, else the largest: a page that moves between a broadcast and a
     // recording of it can keep both elements around, the same size, the idle one at zero.
-    let best = "", bestArea = -1, bestPrev = "", bestPrevArea = -1, blobOnly = false, bestT = 0, bestD = 0, el = null, elScore = -1;
+    let best = "", bestArea = -1, bestPrev = "", bestPrevArea = -1, blobOnly = false, drm = false, bestT = 0, bestD = 0, el = null, elScore = -1;
     const isPrevSrc = (u) => /(?:preview|trailer|teaser|sample|short|heatmap|\bfree_)/i.test(String(u || ""));
     for (const v of document.querySelectorAll("video")) {
       const srcEl = v.querySelector("source");
@@ -2973,6 +3093,7 @@ async function readPageMedia(tabId) {
       const vw = v.videoWidth || 0, vh = v.videoHeight || 0;
       const a = (vw || v.clientWidth || 0) * (vh || v.clientHeight || 0);
       const dur = (isFinite(v.duration) && v.duration > 0 && v.duration < 1e7) ? v.duration : 0;
+      if (v.mediaKeys) drm = true;
       if (/^https?:\/\//i.test(s)) {
         if (!isPrevSrc(s) && !v.closest("a")) {
           if (a > bestArea) { bestArea = a; best = s; }
@@ -2989,6 +3110,11 @@ async function readPageMedia(tabId) {
       } else if (!bestD && dur > 0) {
         bestD = dur;
       }
+    }
+    if (ytState === "live" || ytState === "upcoming") {
+      bestD = 0;
+    } else if (vdDuration > 0 && (!bestD || !isFinite(bestD))) {
+      bestD = vdDuration;
     }
     if (!best && bestPrev && !blobOnly && !(bestD >= 60)) {
       best = bestPrev;
@@ -3063,7 +3189,8 @@ async function readPageMedia(tabId) {
       }
     }
     // If <video> element did not report duration, check page metadata, JSON-LD, and player globals
-    if (!bestD) {
+    // (skip stale page DOM/global metadata when YouTube #movie_player already settled authoritatively).
+    if (!bestD && !ytState) {
       const parseLocalDur = (val) => {
         if (val == null) return 0;
         if (typeof val === "number") return (isFinite(val) && val > 0 && val < 1e7) ? val : 0;
@@ -3211,7 +3338,7 @@ async function readPageMedia(tabId) {
         else if (k === "sd" || k.startsWith("480")) { bestVh = 480; bestVw = 854; }
       }
     }
-    return { url: best, currentSrc: bestCurrSrc || best, vw: bestVw, vh: bestVh, area: bestArea, blobOnly, t: bestT, d: bestD, live, liveSrc, behind, atEdge, dvrWindow, og };
+    return { url: best, currentSrc: bestCurrSrc || best, vw: bestVw, vh: bestVh, area: bestArea, blobOnly, drm, t: bestT, d: bestD, live, liveSrc, ytState, settling, behind, atEdge, dvrWindow, og, href: window.location.href };
   };
   // In the page's own world, where a player that answers for its live bounds is reachable: those are
   // methods the page script hangs on its element, and an isolated world sees the element without
@@ -3222,7 +3349,7 @@ async function readPageMedia(tabId) {
   // reaching into each is what makes the reading slow.
   let res, err = "";
   const why = (e) => String((e && e.message) || e).slice(0, 60);
-  const hasVideo = (rs) => (rs || []).some((f) => f && f.result && (f.result.url || f.result.blobOnly));
+  const hasVideo = (rs) => (rs || []).some((f) => f && f.result && (f.result.url || f.result.blobOnly || f.result.settling || f.result.ytState));
   try {
     res = await browser.scripting.executeScript({ target: { tabId }, world: "MAIN", func: probe });
     if (!hasVideo(res)) {
@@ -3237,11 +3364,13 @@ async function readPageMedia(tabId) {
       }
     } catch (e4) { return { url: "", blobOnly: false, err: err + "|" + why(e4) }; }
   }
-  let url = "", currentSrc = "", vw = 0, vh = 0, area = -1, blobOnly = false, t = 0, d = 0, live = false, liveSrc = "", og = "";
+  let url = "", currentSrc = "", vw = 0, vh = 0, area = -1, blobOnly = false, drm = false, t = 0, d = 0, live = false, liveSrc = "", ytState = "", settling = false, og = "", href = "";
   let behind = 0, atEdge = false, dvrWindow = 0;
   for (const f of res || []) {
     const r = f && f.result;
     if (!r) continue;
+    if (r.settling) settling = true;
+    if (r.href && !href) href = r.href;
     if (r.og && !og) og = r.og;
     if (r.url && r.area > area) { area = r.area; url = r.url; }
     if (r.vw && r.vh && r.area >= area) { vw = r.vw; vh = r.vh; }
@@ -3249,13 +3378,20 @@ async function readPageMedia(tabId) {
     if (r.t > t) { t = r.t; }
     if (r.d > 0 && (!d || r.d > d)) { d = r.d; }
     blobOnly = blobOnly || !!r.blobOnly;
+    drm = drm || !!r.drm;
+    if (r.ytState && !ytState) ytState = r.ytState;
     if (r.live && !live) { live = true; liveSrc = r.liveSrc || ""; }   // the frame carrying the page's own player is the one that knows
+    else if (r.liveSrc && !liveSrc) { liveSrc = r.liveSrc; }
     if (r.behind > behind) { behind = r.behind; atEdge = !!r.atEdge; }
     else if (r.atEdge) atEdge = true;
     // The page reports the window wherever its player sits, the edge included, where how far behind
     // it is reads as zero.
     if ((r.dvrWindow || 0) > dvrWindow) dvrWindow = r.dvrWindow;
   }
+  if (settling && !ytState) {
+    return { url: "", currentSrc: "", vw: 0, vh: 0, blobOnly: false, drm: false, t: 0, d: 0, live: false, liveSrc: "settling", ytState: "", settling: true, behind: 0, atEdge: false, dvrWindow: 0, og: "", err, frames: (res || []).length };
+  }
+  if (!live) { behind = 0; atEdge = false; dvrWindow = 0; }
   if (!vw && !vh) {
     for (const f of res || []) {
       const r = f && f.result;
@@ -3266,17 +3402,26 @@ async function readPageMedia(tabId) {
   // what has arrived so far: it grows in step with the clock, and the position sits a few seconds
   // short of it. Two readings a few seconds apart tell it from a video, which keeps its runtime.
   const now = Date.now();
-  if (!live && Number.isFinite(d) && d > 0 && probeSeen.at && now - probeSeen.at >= 1500) {
-    const grew = d - probeSeen.d, dt = (now - probeSeen.at) / 1000;
+  const seenKey = `${tabId}|${canonicalPageKey(href) || href || ""}`;
+  const prevSeen = probeSeenByVideo.get(seenKey);
+  if (!live && !ytState && Number.isFinite(d) && d > 0 && prevSeen && prevSeen.at && now - prevSeen.at >= 1500) {
+    const grew = d - prevSeen.d, dt = (now - prevSeen.at) / 1000;
     if (grew >= 0.7 * dt && grew <= 1.5 * dt + 2 && d - t < 60) {
       live = true; liveSrc = (liveSrc || "e") + "g";
       behind = Math.max(0, d - t); atEdge = behind < 12; dvrWindow = 0;
     }
   }
-  probeSeen = { d, t, at: now };
-  return { url, currentSrc, vw, vh, blobOnly, t, d, live, liveSrc, behind, atEdge, dvrWindow, og, err, frames: (res || []).length };
+  probeSeenByVideo.set(seenKey, { d, t, at: now });
+  while (probeSeenByVideo.size > 32) probeSeenByVideo.delete(probeSeenByVideo.keys().next().value);
+  return { url, currentSrc, vw, vh, blobOnly, drm, t, d, live, liveSrc, ytState, settling: false, behind, atEdge, dvrWindow, og, err, frames: (res || []).length };
 }
-let probeSeen = { d: 0, t: 0, at: 0 };   // the last reading of the page's player, for the growth check above
+const probeSeenByVideo = new Map();   // per-tab/per-video last player reading for the growth check above
+
+function isDashPlaylist(u) {
+  let p;
+  try { p = new URL(u).pathname.toLowerCase(); } catch { return false; }
+  return p.endsWith(".mpd");
+}
 
 // Read off the path, so a signed query string does not hide the extension.
 function isHlsPlaylist(u) {
@@ -3317,6 +3462,15 @@ async function castCurrentTab(over) {
   let castOpts = {};
   try { castOpts = await browser.storage.local.get(["castMeta", "castOthers", "castAwake", "deviceProfile", "forceHls", "deliveryStrategy"]); } catch {}
   const supplied = manualMedia();
+  if (!supplied && !url) {
+    castEnabled();
+    if (isAppend && $("appendCurrentBtn")) $("appendCurrentBtn").disabled = false;
+    const hasPerm = await hasDetectPermission();
+    notify(!hasPerm
+      ? tOr("enableDetectHint", "Enable source detection (or click the extension toolbar icon on this tab) to read its video.")
+      : (t("noSourceFound") || "No castable video found on this tab"), "err");
+    return;
+  }
   // A supplied address is unrelated to the open page, so the tab's title names the wrong thing; sent
   // empty, the helper reads a title off the page url, which is the tab again. So send a fixed label.
   const what = supplied ? tOr("manualTitle", "Stream") : ((tb.title || "").trim() || url);
@@ -3335,44 +3489,33 @@ async function castCurrentTab(over) {
     // unknown site -> use the media the background sniffer captured or page ladder rungs. Prefer the HLS sources;
     // fall back to direct file or discovered ladder rendition.
     const det = await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null);
-    const isPreviewUrl = (u) => /preview|trailer|teaser|sample|\bfree_/i.test(u || "");
     const lr = await readPageLadder(tb.id).catch(() => ({ ladder: {} }));
-    const allSources = mergePlayerSources((det && det.sources) || [], lr, url);
-    const hls = allSources.filter(s => s.type === "hls");
-    const nonPreview = allSources.filter(s => s.type !== "file" || !isPreviewUrl(s.url));
-    const canonicalSrc = allSources.find(s => s.canonical) || null;
-    let src = canonicalSrc || hls[0] || nonPreview[0] || allSources[0] || null;
+    const el = await readPageMedia(tb.id);
     const lad = effectivePageLadder(lr, url);
     const hs = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
-    if (hs.length) {
-      ladder = JSON.stringify(lad);
-      const pickedQ = qCtx.quality.value;
-      const pickedH = pickedQ ? qualityRank(pickedQ) : 0;
-      if (pickedH && lad[pickedH]) {
-        media = lad[pickedH];
-      } else if (!src || (src.type === "file" && isPreviewUrl(src.url)) || qualityScore(hs[0], cachedPrefOrder) > qualityScore(src.url, cachedPrefOrder)) {
-        media = lad[hs[0]];
-      }
-    }
-    if (!media && src && !(src.type === "file" && isPreviewUrl(src.url) && !src.canonical)) {
-      media = src.url;
-    }
+    if (hs.length) ladder = JSON.stringify(lad);
+    const pickedQ = qCtx.quality.value;
+    const pick = pickVideo({
+      sources: mergePlayerSources((det && det.sources) || [], lr, url), ladder: lad, lr, pm: el,
+      height: pickedQ ? qualityRank(pickedQ) : 0, score: prefScore,
+    });
+    const src = pick.source;
+    // a lone preview is not the video: send no media and let the page itself be resolved
+    const previewOnly = pick.trailerOnly && !(src && src.canonical);
+    if (!previewOnly) media = pick.url;
     if (!headers && src && src.headers && Object.keys(src.headers).length) {
       headers = JSON.stringify(src.headers);
     }
     if (!headers && url) {
       try { headers = JSON.stringify({ Referer: url, Origin: new URL(url).origin }); } catch {}
     }
-    if (!media) {
-      const el = await readPageMedia(tb.id);
-      pageImage = el.og || "";
-      if (el.url && !isPreviewUrl(el.url)) media = el.url;
-    }
-    if (!media && !(src && src.type === "file" && isPreviewUrl(src.url))) {
+    if (!media || media === el.url) pageImage = el.og || "";
+    if (!media && !previewOnly) {
       castEnabled();
       notify(tOr("noSourceFound", "No video source detected yet (start playing the video if needed)"));
       return;
     }
+    const hls = pick.sources.filter(s => s.type === "hls");
     if (hls.length && !medias) medias = JSON.stringify(hls.map(s => s.url));
     if (hs.length && !medias) medias = JSON.stringify(hs.map(h => lad[h]));
   } else {
@@ -3381,19 +3524,20 @@ async function castCurrentTab(over) {
     // the helper tells the recording apart from the live window by content, and only then offers a
     // rewind. Watching live stays on the low-latency edge either way.
     dvrRec = await tabRecording(tb.id);
-    // Read the page again now: what it shows may have moved since the picker was drawn, and a
-    // popup opened onto a running cast never drew it at all.
     const pm = await readPageMedia(tb.id);
-    pageLive = !!pm.live;
+    if (pm.ytState === "upcoming" || (qCtx.quality && qCtx.quality.upcoming)) {
+      castEnabled();
+      if (isAppend && $("appendCurrentBtn")) $("appendCurrentBtn").disabled = false;
+      notify(tOr("errUpcoming", "This YouTube premiere/stream is scheduled and has not started yet."), "err");
+      return;
+    }
+    pageYtState = pm.ytState || pageYtState || "";
+    pageLive = pm.ytState ? (pm.ytState === "live") : !!pm.live;
     pageBehind = pageLive && !pm.atEdge ? (pm.behind || 0) : 0;
     pageWindow = pageLive ? (pm.dvrWindow || 0) : 0;
     pgNote = pageNote(pm);
     pageImage = pm.og || "";
   }
-  // A YouTube broadcast that keeps a window behind its edge is cast as that window wherever the page
-  // sits, so the television can move back through it even when the cast opens at the edge.
-  const castWindow = !dvrRec && !supplied && pageWindow > 0
-    && (castBehind > 0 || (pageLive && replayableLive(url)));
   try {
     // POST: the captured request headers (incl. Cookie) go in the body, never the URL/query.
     const body =
@@ -3406,8 +3550,6 @@ async function castCurrentTab(over) {
       (dvrRec ? `&dvrrec=${encodeURIComponent(dvrRec)}` : ``) +
       (dvrRec && castFrom >= 0 ? `&dvrstart=${Math.floor(castFrom)}` : ``) +
       (!dvrRec && castFrom > 0 ? `&start=${Math.floor(castFrom)}` : ``) +
-      (!dvrRec && castBehind > 0 ? `&behind=${Math.floor(castBehind)}` : ``) +
-      (castWindow ? `&window=${Math.floor(pageWindow)}` : ``) +
       // what the page reported, for the helper's log
       (pgNote ? `&pg=${encodeURIComponent(pgNote)}` : ``) +
       // what the cast shows the other devices on the network, and whether they can control it (settings page)
@@ -3491,12 +3633,8 @@ function isDirectBrowserMedia(u) {
 }
 
 function pickPlayableExtensionUrl(mediaUrl, candidateSources) {
-  const vid = $("extPlayer");
-  const nativeHls = !!(vid && typeof vid.canPlayType === "function" && (
-    vid.canPlayType("application/vnd.apple.mpegurl") || vid.canPlayType("application/x-mpegURL")
-  ));
   const cleanPrimary = isHttpUrl(mediaUrl) ? normalizeMediaUrl(mediaUrl) : "";
-  if (cleanPrimary && (nativeHls || !isHlsPlaylist(cleanPrimary))) {
+  if (cleanPrimary && !isPreviewOrTrailer(cleanPrimary)) {
     return cleanPrimary;
   }
   const cands = [];
@@ -3506,17 +3644,41 @@ function pickPlayableExtensionUrl(mediaUrl, candidateSources) {
       if (isHttpUrl(raw)) cands.push(normalizeMediaUrl(raw));
     }
   }
-  if (!nativeHls) {
-    const directCands = cands.filter(u => isDirectBrowserMedia(u) && !isPreviewOrTrailer(u));
-    if (directCands.length) {
-      directCands.sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
-      return directCands[0];
-    }
+  const nonPreview = cands.filter(u => !isPreviewOrTrailer(u));
+  if (nonPreview.length) {
+    nonPreview.sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
+    return nonPreview[0];
   }
   return cleanPrimary || cands[0] || "";
 }
 
 let extCombinedState = null;
+let activeSinglePreviewToken = null;
+let activeExtPreviewHandle = null;
+let screenRemoteTimer = null;
+
+function cleanupExtPreview(vid) {
+  if (screenRemoteTimer) {
+    clearInterval(screenRemoteTimer);
+    screenRemoteTimer = null;
+  }
+  if (activeExtPreviewHandle) {
+    try { activeExtPreviewHandle.destroy(true); } catch {}
+    activeExtPreviewHandle = null;
+  }
+  if (vid) {
+    vid.onerror = null;
+    vid.onloadedmetadata = null;
+    vid.onresize = null;
+    vid.onplay = null;
+    vid.onpause = null;
+    vid.ontimeupdate = null;
+    vid.onended = null;
+    vid.pause();
+    vid.removeAttribute("src");
+    vid.load();
+  }
+}
 
 function formatExtClock(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -3527,28 +3689,66 @@ function formatExtClock(sec) {
   return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
 }
 
-async function buildExtensionPreviewSrc(mediaUrl, pageUrl, headers, candidateSources, startSec = 0, fallbackDummy = false) {
-  let streamSrc = mediaUrl;
+async function startPlannedPreviewOnVideo(vid, req, opts = {}) {
   const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
-  if (tok && mediaUrl && !mediaUrl.includes("127.0.0.1")) {
-    const q = new URLSearchParams();
-    q.set("url", mediaUrl);
-    q.set("token", tok);
-    q.set("preview", "1");
-    if (pageUrl) q.set("page_url", pageUrl);
-    if (headers && Object.keys(headers).length > 0) q.set("headers", JSON.stringify(headers));
-    if (startSec > 0) q.set("t", String(Math.round(startSec * 100) / 100));
-    if (fallbackDummy) q.set("fallback_dummy", "1");
-    if (Array.isArray(candidateSources) && candidateSources.length > 0) {
-      const cUrls = candidateSources
+  if (!tok) {
+    if (isDirectBrowserMedia(req.url) && req.url.includes("127.0.0.1")) {
+      vid.src = req.url;
+      return { mode: "progressive", timeline_kind: "vod", duration: 0, yt_state: "", quality: "" };
+    }
+    const err = new Error(t("needTokenHint") || "Helper token required to preview this stream.");
+    err.status = 401;
+    err.reason = "unauthorized";
+    throw err;
+  }
+
+  const cUrls = Array.isArray(req.candidates)
+    ? req.candidates
         .map(s => (s && s.url) ? normalizeMediaUrl(s.url) : normalizeMediaUrl(s))
         .filter(u => isHttpUrl(u))
-        .slice(0, 10);
-      if (cUrls.length > 0) q.set("medias", JSON.stringify(cUrls));
-    }
-    streamSrc = `${CONTROL}/stream?${q.toString()}`;
+        .slice(0, 12)
+    : [];
+
+  const supportedCodecs = (typeof SlcMsePlayer !== "undefined")
+    ? SlcMsePlayer.probeSupportedMseCodecs()
+    : [];
+
+  const plan = await SlcMsePlayer.planPreviewStream(CONTROL, tok, {
+    url: req.url,
+    page_url: req.pageUrl || "",
+    quality: (req.quality && req.quality !== "auto") ? req.quality : "best",
+    headers: req.headers || {},
+    candidates: cUrls,
+    supported_codecs: supportedCodecs,
+    title: req.title || "",
+  });
+
+  if (typeof opts.isCurrent === "function" && !opts.isCurrent()) {
+    SlcMsePlayer.closePreviewOnServer(CONTROL, plan.sid, tok);
+    return null;
   }
-  return { streamSrc, tok };
+
+  const startAt = Math.max(0, Number(opts.startAt) || 0);
+  if (plan.mode === "progressive" || plan.mode === "live") {
+    const mediaPath = plan.media_url || "";
+    const mediaSrc = mediaPath.startsWith("http") ? mediaPath : `${CONTROL}${mediaPath}`;
+    activeExtPreviewHandle = {
+      sid: plan.sid,
+      destroy(notifyServer = true) {
+        if (notifyServer && plan.sid) {
+          SlcMsePlayer.closePreviewOnServer(CONTROL, plan.sid, tok);
+        }
+      },
+    };
+    vid.src = mediaSrc;
+  } else {
+    activeExtPreviewHandle = SlcMsePlayer.attachMsePreview(vid, plan, CONTROL, tok, {
+      startAt,
+      onReady: opts.onReady,
+      onError: opts.onMseError,
+    });
+  }
+  return plan;
 }
 
 async function playQueueInExtension(startGlobalSec = 0) {
@@ -3580,6 +3780,7 @@ async function playQueueInExtension(startGlobalSec = 0) {
       pageUrl: isHttpUrl(it.url) ? it.url : "",
       headers: it.headers || {},
       medias: it.medias || [],
+      quality: it.quality || "best",
       resBadge: resolveQueueItemQuality(it),
       start: curStart,
       dur,
@@ -3595,8 +3796,8 @@ async function playQueueInExtension(startGlobalSec = 0) {
     curIdx: -1,
     isDummy: false,
     userScrubbing: false,
-    seekBaseLocal: 0,
   };
+  activeSinglePreviewToken = null;
   extCombinedState = state;
 
   box.hidden = false;
@@ -3618,7 +3819,7 @@ async function playQueueInExtension(startGlobalSec = 0) {
     if (idx < 0 || idx >= state.slots.length) return;
     const slot = state.slots[idx];
     const cleanLocal = Math.max(0, Math.min(localSec, Math.max(0, slot.dur - 0.5)));
-    const sameLoaded = (state.curIdx === idx && !state.isDummy && !isHlsPlaylist(slot.mediaUrl) && vid.src);
+    const sameLoaded = (state.curIdx === idx && !state.isDummy && vid.src);
     if (sameLoaded && vid.readyState >= 1) {
       try {
         vid.currentTime = cleanLocal;
@@ -3630,26 +3831,20 @@ async function playQueueInExtension(startGlobalSec = 0) {
 
     state.curIdx = idx;
     state.isDummy = false;
-    state.seekBaseLocal = isHlsPlaylist(slot.mediaUrl) ? cleanLocal : 0;
 
     if (tEl) tEl.textContent = `Appended Queue (${state.slots.length} videos)`;
     if (bEl) { bEl.textContent = slot.resBadge || ""; bEl.hidden = !slot.resBadge; }
     if (chEl) chEl.textContent = `Part ${idx + 1}/${state.slots.length} · ${slot.title}`;
-    if (prevBtn) prevBtn.disabled = idx <= 0;
-    if (nextBtn) nextBtn.disabled = idx >= state.slots.length - 1;
+    if (prevBtn) { prevBtn.hidden = false; prevBtn.disabled = idx <= 0; }
+    if (nextBtn) { nextBtn.hidden = false; nextBtn.disabled = idx >= state.slots.length - 1; }
     if (nEl) nEl.textContent = slot.mediaUrl ? "Loading part..." : "No source URL — playing white frame placeholder...";
     updateReadout(slot.start + cleanLocal);
 
-    vid.onerror = null;
-    vid.onloadedmetadata = null;
-    vid.ontimeupdate = null;
-    vid.onended = null;
-    vid.pause();
-    vid.removeAttribute("src");
-    vid.load();
+    cleanupExtPreview(vid);
 
     const playDummySlate = async (reason) => {
       if (extCombinedState !== state || state.isDummy) return;
+      cleanupExtPreview(vid);
       state.isDummy = true;
       if (nEl) nEl.textContent = `Part ${idx + 1} unavailable (${reason}) — white frame placeholder`;
       const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
@@ -3659,14 +3854,14 @@ async function playQueueInExtension(startGlobalSec = 0) {
 
     vid.onloadedmetadata = () => {
       if (extCombinedState !== state) return;
-      if (!state.isDummy && !isHlsPlaylist(slot.mediaUrl) && cleanLocal > 0.5) {
+      if (!state.isDummy && activeExtPreviewHandle && !activeExtPreviewHandle.mediaSource && cleanLocal > 0.5) {
         try { vid.currentTime = cleanLocal; } catch {}
       }
       if (nEl && nEl.textContent.startsWith("Loading")) nEl.textContent = "";
     };
     vid.ontimeupdate = () => {
       if (extCombinedState !== state) return;
-      const gNow = slot.start + (state.isDummy ? cleanLocal : (state.seekBaseLocal + (vid.currentTime || 0)));
+      const gNow = slot.start + (state.isDummy ? cleanLocal : (vid.currentTime || 0));
       updateReadout(gNow);
     };
     vid.onended = () => {
@@ -3684,15 +3879,36 @@ async function playQueueInExtension(startGlobalSec = 0) {
       await playDummySlate("missing media");
       return;
     }
-    const { streamSrc } = await buildExtensionPreviewSrc(
-      slot.mediaUrl, slot.pageUrl, slot.headers, slot.medias,
-      isHlsPlaylist(slot.mediaUrl) ? cleanLocal : 0, true
-    );
-    if (extCombinedState !== state) return;
-    vid.src = streamSrc;
-    vid.play().catch(() => {
-      if (nEl && !vid.error && !state.isDummy) nEl.textContent = "Click play on video controls to start.";
-    });
+    try {
+      const plan = await startPlannedPreviewOnVideo(
+        vid,
+        {
+          url: slot.mediaUrl,
+          pageUrl: slot.pageUrl,
+          quality: slot.quality,
+          headers: slot.headers,
+          candidates: slot.medias,
+          title: slot.title,
+        },
+        {
+          startAt: cleanLocal,
+          isCurrent: () => extCombinedState === state && state.curIdx === idx,
+          onMseError: () => {
+            if (extCombinedState === state && !state.isDummy) playDummySlate("MSE error");
+          },
+        }
+      );
+      if (!plan || extCombinedState !== state) return;
+      if (plan.duration > 0 && Math.abs(plan.duration - slot.dur) > 2) {
+        slot.dur = plan.duration;
+      }
+      vid.play().catch(() => {
+        if (nEl && !vid.error && !state.isDummy) nEl.textContent = "Click play on video controls to start.";
+      });
+    } catch (err) {
+      if (extCombinedState !== state) return;
+      await playDummySlate((err && err.message) || "unavailable");
+    }
   };
 
   if (seekEl) {
@@ -3714,7 +3930,7 @@ async function playQueueInExtension(startGlobalSec = 0) {
   await loadSlotAt(initSlot.idx, Math.max(0, startGlobalSec - initSlot.start));
 }
 
-async function playInExtension(mediaUrl, title, resBadge, headers, candidateSources, pageUrl) {
+async function playInExtension(mediaUrl, title, resBadge, headers, candidateSources, pageUrl, knownDuration = 0, opts = {}) {
   extCombinedState = null;
   const cBar = $("extCombinedBar");
   if (cBar) cBar.hidden = true;
@@ -3742,21 +3958,21 @@ async function playInExtension(mediaUrl, title, resBadge, headers, candidateSour
     return;
   }
 
-  if (tEl) tEl.textContent = title || "Media Preview";
-  if (bEl) {
-    bEl.textContent = resBadge || "";
-    bEl.hidden = !resBadge;
-  }
-  if (nEl) nEl.textContent = "";
+  const isLiveHint = !!(opts && opts.isLive);
+  const previewQuality = (opts && opts.quality) ? String(opts.quality) : "best";
+  const applyBadge = (liveFlag, qLabel) => {
+    const qTxt = qLabel || resBadge || "";
+    const txt = liveFlag ? (qTxt ? `${qTxt} · 🔴 Live` : "🔴 Live") : qTxt;
+    if (bEl) {
+      bEl.textContent = txt;
+      bEl.hidden = !txt;
+    }
+  };
 
+  if (tEl) tEl.textContent = title || "Media Preview";
+  applyBadge(isLiveHint, "");
+  if (nEl) nEl.textContent = isLiveHint ? "Loading live stream..." : "Loading media preview...";
   box.hidden = false;
-  vid.onerror = null;
-  vid.onloadedmetadata = null;
-  vid.ontimeupdate = null;
-  vid.onended = null;
-  vid.pause();
-  vid.removeAttribute("src");
-  vid.load();
 
   let hdrs = headers;
   if (!hdrs || typeof hdrs !== "object" || Object.keys(hdrs).length === 0) {
@@ -3765,40 +3981,84 @@ async function playInExtension(mediaUrl, title, resBadge, headers, candidateSour
     }
   }
 
-  const { streamSrc, tok } = await buildExtensionPreviewSrc(mediaUrl, resolvedTabUrl, hdrs, candidateSources, 0, false);
-  if (!tok && (isHlsPlaylist(mediaUrl) || mediaUrl === resolvedTabUrl)) {
-    if (nEl) nEl.textContent = t("needTokenHint") || "Helper token required to proxy this stream.";
-  }
+  const singleToken = { active: true };
+  activeSinglePreviewToken = singleToken;
+  cleanupExtPreview(vid);
+
+  const showPreviewError = async (err) => {
+    if (activeSinglePreviewToken !== singleToken || !nEl) return;
+    const reason = (err && err.reason) || "";
+    const status = (err && err.status) || 0;
+    const msg = (err && err.message) || "";
+    if (status === 451 || reason === "drm") {
+      nEl.textContent = tOr("errDrm", "This stream is DRM-protected. Try 'Switch to Screen / Tab Cast' above instead.");
+      return;
+    }
+    if (status === 425 || reason === "upcoming") {
+      nEl.textContent = tOr("errUpcoming", "This YouTube premiere/stream is scheduled and has not started yet.");
+      return;
+    }
+    if (status === 401 || status === 403 || reason === "unauthorized") {
+      nEl.textContent = t("needTokenHint") || "Helper token required to preview this stream.";
+      return;
+    }
+    if (reason === "ffmpeg_required") {
+      nEl.textContent = "ffmpeg is required on the helper machine to preview this stream in the browser. You can still cast directly to your device.";
+      return;
+    }
+    const needsPerm = (mediaUrl === resolvedTabUrl && !(await hasDetectPermission()));
+    if (needsPerm && /html|login|unsupported/i.test(msg)) {
+      nEl.textContent = "Could not extract stream URL (page requires login/session). Click 'Enable source detection' below and reload the tab.";
+      return;
+    }
+    nEl.textContent = msg ? `Preview failed: ${msg}` : "Playback error in extension preview. Try casting directly to your device.";
+  };
 
   vid.onloadedmetadata = () => {
+    if (activeSinglePreviewToken !== singleToken) return;
     if (nEl && nEl.textContent.startsWith("Loading")) nEl.textContent = "";
   };
   vid.onerror = () => {
-    if (!nEl) return;
+    if (activeSinglePreviewToken !== singleToken || !nEl) return;
     const errCode = vid.error ? vid.error.code : 0;
-    if (isHlsPlaylist(mediaUrl) || mediaUrl === resolvedTabUrl) {
-      nEl.textContent = "Preview failed to load in browser (HLS/resolved stream requires helper + ffmpeg). You can still cast directly to your device.";
-    } else if (errCode === 4) {
+    if (errCode === 4) {
       nEl.textContent = "Video format or codec not supported by browser preview. Cast directly to your device.";
     } else {
       nEl.textContent = "Playback error in extension preview. Try casting directly to your device.";
     }
   };
 
-  if (nEl && (isHlsPlaylist(mediaUrl) || mediaUrl === resolvedTabUrl)) {
-    nEl.textContent = "Loading stream preview via local helper...";
-  }
-  vid.src = streamSrc;
-  vid.play().catch(err => {
-    console.warn("In-extension playback info:", err);
-    if (nEl && !vid.error) {
-      if (isHlsPlaylist(mediaUrl)) {
-        nEl.textContent = "HLS stream loaded. If browser playback fails, cast directly to your DLNA/Cast device.";
-      } else {
+  try {
+    const plan = await startPlannedPreviewOnVideo(
+      vid,
+      {
+        url: mediaUrl,
+        pageUrl: resolvedTabUrl,
+        quality: previewQuality,
+        headers: hdrs,
+        candidates: candidateSources,
+        title: title || "",
+      },
+      {
+        isCurrent: () => activeSinglePreviewToken === singleToken,
+        onMseError: (err) => showPreviewError(err),
+      }
+    );
+    if (!plan || activeSinglePreviewToken !== singleToken) return;
+    const isLivePlan = plan.timeline_kind === "live";
+    applyBadge(isLivePlan, plan.quality || "");
+    if (nEl && !isLivePlan && nEl.textContent.startsWith("Loading")) {
+      nEl.textContent = "Buffering stream via local helper...";
+    }
+    vid.play().catch(err => {
+      console.warn("In-extension playback info:", err);
+      if (nEl && !vid.error) {
         nEl.textContent = "Autoplay paused: click play on the video controls.";
       }
-    }
-  });
+    });
+  } catch (err) {
+    await showPreviewError(err);
+  }
 }
 
 async function togglePlayPause() {
@@ -3861,41 +4121,14 @@ $("detectedPlayBtn")?.addEventListener("click", async () => {
   } catch {}
 
   const rawSources = mergePlayerSources(((det && det.sources) || []).filter(s => s && isHttpUrl(s.url)), lr, tabUrl);
-  const nonPreviewSources = rawSources.filter(s => s.type !== "file" || !isPreviewOrTrailer(s.url));
-  const sources = (nonPreviewSources.length || ladderSources.length) ? nonPreviewSources : rawSources;
-  const main = libMain(sources);
-  const allCandidates = [];
-  if (ladderSources.length > 0) {
-    for (const ls of ladderSources) {
-      if (ls && !allCandidates.some(c => (c.url || c) === ls)) allCandidates.push(ls);
-    }
-  } else if (sources.length > 0) {
-    allCandidates.push(...sources);
-  }
-
-  const cachedUrl = (tabUrl && tabUrl === lastDetectedTabUrl)
-    ? ((isHttpUrl(lastDetectedMediaUrl) && !isPreviewOrTrailer(lastDetectedMediaUrl) && lastDetectedMediaUrl) ||
-       (isHttpUrl(lastDetectedUrl) && !isPreviewOrTrailer(lastDetectedUrl) && lastDetectedUrl) || "")
-    : "";
-  const pmCurr = (pm && isHttpUrl(pm.currentSrc) && !isPreviewOrTrailer(pm.currentSrc)) ? pm.currentSrc : "";
-  const pmUrl = (pm && isHttpUrl(pm.url) && !isPreviewOrTrailer(pm.url)) ? pm.url : "";
-
   const pickedQ = (qCtx.quality && qCtx.quality.value) || "best";
   const pickedH = pickedQ && pickedQ !== "best" && pickedQ !== "auto" ? qualityRank(pickedQ) : 0;
+  const pick = pickVideo({ sources: rawSources, ladder: lad, lr, pm, height: pickedH, score: prefScore });
+  const allCandidates = ladderSources.length ? [...new Set(ladderSources)] : [...pick.sources];
+  const cachedUrl = (tabUrl && tabUrl === lastDetectedTabUrl && isHttpUrl(lastDetectedMediaUrl)
+    && !isPreviewOrTrailer(lastDetectedMediaUrl)) ? lastDetectedMediaUrl : "";
 
-  let bestUrl = "";
-  if (pickedH && lad[pickedH] && isHttpUrl(lad[pickedH])) {
-    bestUrl = lad[pickedH];
-  } else if (ladderSources.length > 0) {
-    bestUrl = ladderSources[0];
-  } else {
-    bestUrl = (main && main.url)
-      || cachedUrl
-      || (sources[0] && sources[0].url)
-      || pmCurr
-      || pmUrl
-      || "";
-  }
+  let bestUrl = (pick.trailerOnly && cachedUrl) || pick.url || cachedUrl;
   bestUrl = pickPlayableExtensionUrl(bestUrl, allCandidates);
   if (!bestUrl && tabUrl) {
     bestUrl = tabUrl;
@@ -3904,7 +4137,39 @@ $("detectedPlayBtn")?.addEventListener("click", async () => {
   const title = (det && det.title) || (pm && pm.title) || (tb && tb.title) || $("detectedName")?.textContent || "Detected Media";
   const res = (pickedQ && pickedQ !== "best") ? formatQualityTag(pickedQ) : ($("detectedResBadge")?.textContent || "");
 
-  let hdrs = (main && main.headers) || (sources[0] && sources[0].headers) || (rawSources[0] && rawSources[0].headers) || {};
+  if ((pm && pm.drm || (qCtx.quality && qCtx.quality.drm)) && (!pick.url || isDashPlaylist(bestUrl) || bestUrl === tabUrl)) {
+    const box = $("extPlayerBox");
+    const vid = $("extPlayer");
+    const cBar = $("extCombinedBar");
+    const tEl = $("extPlayerTitle");
+    const bEl = $("extPlayerBadge");
+    const nEl = $("extPlayerNote");
+    if (cBar) cBar.hidden = true;
+    cleanupExtPreview(vid);
+    if (tEl) tEl.textContent = title;
+    if (bEl) { bEl.textContent = res ? `${res} · DRM` : "DRM"; bEl.hidden = false; }
+    if (nEl) nEl.textContent = tOr("errDrm", "This stream is DRM-protected, so it can't be cast.");
+    if (box) box.hidden = false;
+    return;
+  }
+
+  if ((pm && pm.ytState === "upcoming") || (qCtx.quality && qCtx.quality.upcoming)) {
+    const box = $("extPlayerBox");
+    const vid = $("extPlayer");
+    const cBar = $("extCombinedBar");
+    const tEl = $("extPlayerTitle");
+    const bEl = $("extPlayerBadge");
+    const nEl = $("extPlayerNote");
+    if (cBar) cBar.hidden = true;
+    cleanupExtPreview(vid);
+    if (tEl) tEl.textContent = title;
+    if (bEl) { bEl.textContent = "⏳ Upcoming"; bEl.hidden = false; }
+    if (nEl) nEl.textContent = tOr("errUpcoming", "This YouTube premiere/stream is scheduled and has not started yet.");
+    if (box) box.hidden = false;
+    return;
+  }
+
+  let hdrs = pick.headers || (rawSources[0] && rawSources[0].headers) || {};
   if (!hdrs || typeof hdrs !== "object") hdrs = {};
   else hdrs = Object.assign({}, hdrs);
 
@@ -3919,26 +4184,25 @@ $("detectedPlayBtn")?.addEventListener("click", async () => {
 
   if (bestUrl) {
     bestUrl = normalizeMediaUrl(bestUrl);
-    playInExtension(bestUrl, title, res, hdrs, allCandidates, tabUrl);
+    const isLivePlay = !!(pm && pm.live);
+    const knownDur = (!isLivePlay && pm && Number.isFinite(pm.d) && pm.d > 0) ? pm.d : 0;
+    playInExtension(bestUrl, title, res, hdrs, allCandidates, tabUrl, knownDur, {
+      quality: pickedQ,
+      isLive: isLivePlay,
+      ytState: (pm && pm.ytState) || "",
+    });
   } else {
     notify(t("noSourceFound") || "No playable media detected yet", "err");
   }
 });
 $("extPlayerClose")?.addEventListener("click", () => {
   extCombinedState = null;
+  activeSinglePreviewToken = null;
   const cBar = $("extCombinedBar");
   if (cBar) cBar.hidden = true;
   const box = $("extPlayerBox");
   const vid = $("extPlayer");
-  if (vid) {
-    vid.onerror = null;
-    vid.onloadedmetadata = null;
-    vid.ontimeupdate = null;
-    vid.onended = null;
-    vid.pause();
-    vid.removeAttribute("src");
-    vid.load();
-  }
+  cleanupExtPreview(vid);
   if (box) box.hidden = true;
 });
 $("playQueueBtn")?.addEventListener("click", () => playQueueInExtension(0));
@@ -3950,9 +4214,12 @@ $("switchAddQueueBtn")?.addEventListener("click", onSwitchAddQueue);
 $("prevTrackBtn")?.addEventListener("click", skipPrevTrack);
 $("nextTrackBtn")?.addEventListener("click", skipNextTrack);
 $("appendCurrentBtn")?.addEventListener("click", () => castCurrentTab({ append: true }));
-$("addToQueueBtn")?.addEventListener("click", addToQueue);
+$("addToQueueBtn")?.addEventListener("click", () => addToQueue());
+$("addAllTabsBtn")?.addEventListener("click", addAllTabs);
 $("castQueueBtn")?.addEventListener("click", castQueueVideos);
 $("clearQueueBtn")?.addEventListener("click", clearQueue);
+$("renewLinksBtn")?.addEventListener("click", openAllQueuePages);
+$("backupPlaylistsBtn")?.addEventListener("click", backupPlaylists);
 $("savedPlaylistSelect")?.addEventListener("change", (e) => {
   activePlaylistId = e.target.value || "";
   const actions = $("savedPlaylistActions");
@@ -4004,7 +4271,12 @@ document.addEventListener("click", (e) => {   // click outside a trigger/menu cl
   $("qualityMenu").hidden = true; $("castQualityMenu").hidden = true;
 }, true);
 $("enableDetect").addEventListener("click", enableDetection);
-$("stopBtn").addEventListener("click", stopCast);
+$("grantTabBtn")?.addEventListener("click", enableDetection);
+$("screenCastBtn")?.addEventListener("click", startScreenCast);
+$("stopBtn").addEventListener("click", () => {
+  browser.runtime.sendMessage({ action: "stopScreenCast" }).catch(() => {});
+  return stopCast();
+});
 $("retryHelper").addEventListener("click", init);
 $("getHelper").addEventListener("click", () => browser.tabs.create({ url: SITE_URL }));
 $("openOptions").addEventListener("click", () => browser.runtime.openOptionsPage());
@@ -4620,6 +4892,15 @@ function pickerDevice() {
 async function capturedForOptions(tb) {
   const url = tb.url || "";
   const supplied = manualMedia();
+  if (!supplied && !url) {
+    castEnabled();
+    if (isAppend && $("appendCurrentBtn")) $("appendCurrentBtn").disabled = false;
+    const hasPerm = await hasDetectPermission();
+    notify(!hasPerm
+      ? tOr("enableDetectHint", "Enable source detection (or click the extension toolbar icon on this tab) to read its video.")
+      : (t("noSourceFound") || "No castable video found on this tab"), "err");
+    return;
+  }
   const det = (supplied || !isSupported(url))
     ? await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null) : null;
   const srcs = (det && det.sources) || [];
@@ -4709,7 +4990,14 @@ async function castWithTuneChoice() {
 // ---- the tab in view vs. the tab casting ----
 // A docked panel stays open while tabs change. When the tab in view isn't the one casting and has a
 // video, offer to cast it instead: the helper replaces the running cast, so there's no stop first.
-function pageKey(u) { return (u || "").split("#")[0]; }
+function pageKey(u) {
+  if (!u) return "";
+  if (isYouTubeUrl(u)) {
+    const ck = canonicalPageKey(u);
+    if (ck) return ck;
+  }
+  return (u || "").split("#")[0];
+}
 async function refreshSwitchBanner(s) {
   const bar = $("switchBanner");
   if (!bar) return;
@@ -4820,13 +5108,9 @@ async function renderLibrary() {
 
   function normPUrl(u) {
     if (!u) return "";
-    try {
-      const p = new URL(u);
-      const path = p.pathname.replace(/\/+$/, "") || "/";
-      return `${p.protocol}//${p.hostname.toLowerCase()}${path}`;
-    } catch {
-      return String(u).split("?")[0].split("#")[0].replace(/\/+$/, "");
-    }
+    const ck = canonicalPageKey(u);
+    if (ck) return ck;
+    return String(u).split("?")[0].split("#")[0].replace(/\/+$/, "");
   }
 
   // Deduplicate entries by normalized URL or matching title on the same site,
@@ -4837,9 +5121,10 @@ async function renderLibrary() {
   const deduped = [];
   for (const e of (lib || [])) {
     const np = normPUrl(e.page);
-    if (activeNorm && np === activeNorm && !(casting && e.page === playing)) continue;
+    if (activeNorm && np === activeNorm && !(casting && pageKey(e.page) === playing)) continue;
     const site = siteOf(e.page);
-    const tKey = (e.title && site) ? `${site}||${e.title}` : "";
+    const ytId = extractYouTubeId(e.page);
+    const tKey = (e.title && site && !ytId) ? `${site}||${e.title}` : "";
     if (seenUrls.has(np)) continue;
     if (tKey && seenTitles.has(tKey)) continue;
     seenUrls.add(np);
@@ -4886,7 +5171,7 @@ async function renderLibrary() {
     quals.sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
     const bestRes = quals[0] || (e.quality ? formatQualityTag(e.quality) : "");
 
-    const short = e.kind !== "live" && durVal > 0 && durVal < 180;
+    const short = e.trailerOnly || (e.kind !== "live" && durVal > 0 && durVal < 180);
     const titleRow = qmk("div", "ln");
     const titleText = qmk("span", "ln-title", e.title || e.page);
     titleRow.append(titleText);
@@ -4914,8 +5199,8 @@ async function renderLibrary() {
     txt.append(qmk("div", "lm muted", metaParts.join(" · ")));
     txt.title = e.page;
     row.append(txt);
-    if (!(casting && e.page === playing)) {
-      if (activeUrl && e.page && e.page.split("#")[0].split("?")[0] === activeUrl.split("#")[0].split("?")[0]) {
+    if (!(casting && pageKey(e.page) === playing)) {
+      if (activeUrl && e.page && normPUrl(e.page) === normPUrl(activeUrl)) {
         const ab = qmk("span", "lib-active-badge", "Active");
         row.append(ab);
       }
@@ -4946,18 +5231,21 @@ async function renderLibrary() {
       pb.title = tOr("playInExt", "Play in Extension (Preview)");
       pb.style.cssText = "padding:4px 7px; font-size:11px; cursor:pointer;";
       pb.addEventListener("click", () => {
-        const src = libMain(e.sources);
         const qVal = qSel ? qSel.value : "best";
         const pickedH = qVal && qVal !== "best" && qVal !== "auto" ? qualityRank(qVal) : 0;
         const ladOrdered = ladHeights.length ? [...ladHeights].sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder)) : [];
         const chosenLadUrl = (pickedH && lad[pickedH]) ? lad[pickedH] : (ladOrdered.length ? lad[ladOrdered[0]] : "");
         const candList = ladOrdered.length ? ladOrdered.map(h => lad[h]) : e.sources;
-        const rawTarget = chosenLadUrl || (src && src.url) || (e.sources && e.sources[0] && e.sources[0].url) || e.page;
+        const pick = entryPick(e, qVal);
+        const rawTarget = chosenLadUrl || pick.url || e.page;
         const targetUrl = pickPlayableExtensionUrl(rawTarget, candList);
         if (targetUrl) {
-          const hdrs = (src && src.headers) || (e.sources && e.sources[0] && e.sources[0].headers) || null;
+          const hdrs = pick.headers || null;
           const badge = (qVal && qVal !== "best") ? formatQualityTag(qVal) : bestRes;
-          playInExtension(targetUrl, e.title || e.page, badge, hdrs, candList, e.page);
+          playInExtension(targetUrl, e.title || e.page, badge, hdrs, candList, e.page, e.dur || 0, {
+            quality: qVal || "best",
+            isLive: e.kind === "live",
+          });
         } else {
           notify(t("noSourceFound") || "No playable source found", "err");
         }
@@ -5010,23 +5298,23 @@ async function libraryDevice() {
 async function castLibraryEntry(e, btn, quality = "best") {
   const dev = await libraryDevice();
   if (!dev) { notify(tOr("pickDeviceFirst", "Choose a device first"), "err"); return; }
-  const src = libMain(e.sources);
+  const pick = entryPick(e, quality);
   const lad = e.ladder || {};
   const ladKeys = Object.keys(lad).map(Number).sort((a, b) => qualityScore(b, cachedPrefOrder) - qualityScore(a, cachedPrefOrder));
   const pickedH = quality && quality !== "best" && quality !== "auto" ? qualityRank(quality) : 0;
-  const chosenUrl = (pickedH && lad[pickedH]) ? lad[pickedH] : (ladKeys.length ? lad[ladKeys[0]] : (src ? src.url : ""));
+  const chosenUrl = (pickedH && lad[pickedH]) ? lad[pickedH] : (ladKeys.length ? lad[ladKeys[0]] : pick.url);
   if (!chosenUrl) { notify(t("noSourceFound"), "err"); return; }
   let castOpts = {};
   try { castOpts = await browser.storage.local.get(["castMeta", "castOthers", "castAwake", "deviceProfile", "forceHls", "deliveryStrategy"]); } catch {}
   if (btn) btn.disabled = true;
   const what = (e.title || "").trim() || e.page;
-  const hls = (e.sources || []).filter(x => x.type === "hls");
+  const hls = pick.sources.filter(x => x.type === "hls");
   // POST: the captured request headers (incl. Cookie) go in the body, never the URL/query.
   const body =
     `url=${encodeURIComponent(e.page)}&device=${encodeURIComponent(dev.host)}` +
     `&name=${encodeURIComponent(dev.name || dev.host)}&title=${encodeURIComponent(what)}` +
     `&quality=${encodeURIComponent(quality || "best")}&kind=${encodeURIComponent(dev.kind || "dlna")}` +
-    `&media=${encodeURIComponent(chosenUrl)}&headers=${encodeURIComponent(JSON.stringify((src && src.headers) || {}))}` +
+    `&media=${encodeURIComponent(chosenUrl)}&headers=${encodeURIComponent(JSON.stringify(pick.headers))}` +
     (Object.keys(lad).length ? `&ladder=${encodeURIComponent(JSON.stringify(lad))}` : ``) +
     (hls.length ? `&medias=${encodeURIComponent(JSON.stringify(hls.map(x => x.url)))}` : ``) +
     (castOpts.castMeta ? `&meta=1` : ``) +
@@ -5067,6 +5355,847 @@ async function castLibraryEntry(e, btn, quality = "best") {
     if (btn) btn.disabled = false;
   }
 }
+
+const scState = {
+  tabId: null,
+  pageUrl: "",
+  title: "",
+  dev: null,
+  probe: { found: false, frameId: 0, vw: 0, vh: 0, rw: 0, rh: 0, drm: false, hasAudio: true, permitted: true },
+  activeSid: "",
+  activePullUrl: "",
+  activeMode: "",
+  capW: 0,
+  capH: 0,
+  boxW: 0,
+  boxH: 0,
+  surgical: false,
+  wantExt: true,
+  stream: null,
+  recorder: null,
+  uploadChain: Promise.resolve(),
+  uploadedBytes: 0,
+  uploadedChunks: 0,
+  castFired: false,
+  castAt: 0,
+  stopping: false,
+  savedSec: 0,
+  savedSids: [],
+  baseSec: 0,
+  activeSec: 0,
+  lastTickMs: 0,
+  lastDriftAt: 0,
+  pollTimer: null,
+  vidTimer: null,
+};
+
+function scFmt(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+  const pad = n => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+}
+
+function scSiteKey() {
+  if (!scState.pageUrl) return "";
+  try { return new URL(scState.pageUrl).origin; } catch { return ""; }
+}
+
+async function scSaveSiteConfig() {
+  const host = scSiteKey();
+  if (!host) return;
+  const method = ($("scStratSelect") && $("scStratSelect").value) || "display";
+  const surgical = !!($("scSurgicalCheck") && $("scSurgicalCheck").checked);
+  const hideCursor = !!($("scHideCursorCheck") && $("scHideCursorCheck").checked);
+  try {
+    const st = await browser.storage.local.get("captureSiteConfig");
+    const map = (st && st.captureSiteConfig) || {};
+    map[host] = { method, surgical, hideCursor, updatedAt: Date.now() };
+    await browser.storage.local.set({ captureSiteConfig: map });
+  } catch {}
+}
+
+async function scLoadSiteConfig() {
+  const host = scSiteKey();
+  if (!host) return null;
+  try {
+    const st = await browser.storage.local.get("captureSiteConfig");
+    return (st && st.captureSiteConfig && st.captureSiteConfig[host]) || null;
+  } catch {
+    return null;
+  }
+}
+
+function scKey() {
+  if (!scState.pageUrl) return "";
+  try { const u = new URL(scState.pageUrl); u.hash = ""; return u.toString(); } catch { return scState.pageUrl.split("#")[0]; }
+}
+
+function scRenderProgress(curSec = scState.savedSec, actualSec = null, paused = null) {
+  const pEl = $("scProgressVal"), aEl = $("scActualVal"), rBtn = $("scResetBtn");
+  const hasSaved = curSec > 2;
+  const exp = scState.activeSid ? (scState.baseSec + scState.activeSec) : (hasSaved ? curSec : 0);
+  if (pEl) pEl.textContent = scState.activeSid ? scFmt(exp) : (hasSaved ? scFmt(curSec) : "0:00");
+  if (aEl) {
+    if (actualSec !== null && Number.isFinite(actualSec)) {
+      const stateTag = paused === true ? " (paused)" : "";
+      aEl.textContent = `${scFmt(actualSec)}${stateTag}`;
+    } else {
+      aEl.textContent = "—";
+    }
+  }
+  if (rBtn) rBtn.hidden = !!scState.activeSid || (!hasSaved && !(actualSec !== null && actualSec > 2));
+  if (!scState.activeSid && hasSaved && actualSec !== null && Math.abs(actualSec - curSec) > 5) {
+    const sb = $("scStatusBox");
+    if (sb) sb.textContent = `Saved ${scFmt(curSec)} (video is at ${scFmt(actualSec)}). Click Play in Extension to resume from ${scFmt(curSec)}.`;
+  }
+}
+
+async function scLoadProgress() {
+  const key = scKey();
+  if (!key) { scState.savedSec = 0; scState.savedSids = []; scRenderProgress(0); return 0; }
+  try {
+    const st = await browser.storage.local.get("captureProgress");
+    const map = (st && st.captureProgress) || {};
+    const entry = map[key];
+    scState.savedSec = (entry && Number(entry.time) > 2) ? Number(entry.time) : 0;
+    scState.savedSids = (entry && Array.isArray(entry.sids)) ? entry.sids.filter(Boolean) : [];
+    if (scState.savedSec > 2 && scState.savedSids.length === 0) {
+      scState.savedSec = 0;
+      delete map[key];
+      await browser.storage.local.set({ captureProgress: map }).catch(() => {});
+    } else if (scState.savedSids.length > 0) {
+      const keep = [];
+      let verified = false;
+      const headers = authToken ? { [TOKEN_HEADER]: authToken } : {};
+      for (const s of scState.savedSids) {
+        try {
+          const r = await fetch(`${CONTROL}/screen/chunks?sid=${encodeURIComponent(s)}&since=1`, { cache: "no-store", headers });
+          if (r.ok) {
+            keep.push(s);
+            verified = true;
+          } else if (r.status === 404) {
+            verified = true;
+          }
+        } catch {}
+      }
+      if (verified && keep.length === 0) {
+        scState.savedSids = [];
+        scState.savedSec = 0;
+        delete map[key];
+        await browser.storage.local.set({ captureProgress: map }).catch(() => {});
+      } else if (keep.length > 0) {
+        scState.savedSids = keep;
+      }
+    }
+  } catch {
+    scState.savedSec = 0;
+    scState.savedSids = [];
+  }
+  scRenderProgress(scState.savedSec);
+  return scState.savedSec;
+}
+
+async function scSaveProgress(curSec, durSec = 0) {
+  const key = scKey();
+  if (!key || !(curSec > 2)) return;
+  scState.savedSec = curSec;
+  if (scState.activeSid && !scState.savedSids.includes(scState.activeSid)) scState.savedSids.push(scState.activeSid);
+  scRenderProgress(curSec);
+  try {
+    const st = await browser.storage.local.get("captureProgress");
+    const map = (st && st.captureProgress) || {};
+    map[key] = { time: Math.floor(curSec), duration: Math.floor(durSec || 0), sids: scState.savedSids.slice(), updatedAt: Date.now() };
+    await browser.storage.local.set({ captureProgress: map });
+  } catch {}
+}
+
+async function scResetProgress() {
+  const key = scKey();
+  scState.savedSec = 0;
+  scState.savedSids = [];
+  scRenderProgress(0);
+  if (key) {
+    try {
+      const st = await browser.storage.local.get("captureProgress");
+      const map = (st && st.captureProgress) || {};
+      delete map[key];
+      await browser.storage.local.set({ captureProgress: map });
+    } catch {}
+  }
+  if (scState.tabId != null) {
+    await browser.runtime.sendMessage({
+      action: "controlCaptureVideo",
+      tabId: scState.tabId,
+      frameId: scState.probe.frameId || 0,
+      op: "seek",
+      time: 0,
+    }).catch(() => {});
+  }
+  scState.baseSec = 0;
+  scState.activeSec = 0;
+  scState.lastTickMs = Date.now();
+  const sb = $("scStatusBox");
+  if (sb) sb.textContent = "Reset to 0:00.";
+}
+
+function scSetUiActive(isActive) {
+  const playBtn = $("scPlayBtn"), castBtn = $("scCastBtn"), resetBtn = $("scResetBtn"), stopBtn = $("scStopBtn");
+  const sel = $("scStratSelect"), surg = $("scSurgicalCheck"), cur = $("scHideCursorCheck");
+  if (playBtn) { playBtn.hidden = isActive && scState.wantExt; playBtn.disabled = isActive && scState.wantExt; }
+  if (castBtn) { castBtn.hidden = isActive || !(scState.dev && scState.dev.host); castBtn.disabled = isActive; }
+  if (resetBtn) { resetBtn.hidden = isActive || !(scState.savedSec > 2); resetBtn.disabled = isActive; }
+  if (stopBtn) stopBtn.hidden = !isActive;
+  if (sel) sel.disabled = isActive;
+  if (surg) surg.disabled = isActive;
+  if (cur) cur.disabled = isActive;
+}
+
+function scPickMime(hasAudio) {
+  const cands = hasAudio
+    ? ["video/webm;codecs=vp8,opus", "video/webm;codecs=h264,opus", "video/webm;codecs=vp9,opus", "video/webm"]
+    : ["video/webm;codecs=vp8", "video/webm;codecs=h264", "video/webm;codecs=vp9", "video/webm"];
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return "video/webm";
+  for (const m of cands) { try { if (MediaRecorder.isTypeSupported(m)) return m; } catch {} }
+  return "video/webm";
+}
+
+async function scStop(opts = {}) {
+  const { stopHelper = true, keepStatus = false } = opts;
+  if (scState.stopping) return;
+  scState.stopping = true;
+  if (scState.pollTimer) { clearInterval(scState.pollTimer); scState.pollTimer = null; }
+  try {
+    if (scState.recorder && scState.recorder.state !== "inactive") { try { scState.recorder.stop(); } catch {} }
+    scState.recorder = null;
+    if (scState.stream) {
+      for (const tr of scState.stream.getTracks()) { try { tr.stop(); } catch {} }
+      scState.stream = null;
+    }
+    await browser.runtime.sendMessage({
+      action: "stopScreenCast",
+      sid: scState.activeSid,
+      targetTabId: scState.tabId,
+      stopHelper,
+    }).catch(() => {});
+  } finally {
+    scState.activeSid = "";
+    scState.activePullUrl = "";
+    scState.activeMode = "";
+    scState.castAt = 0;
+    scState.castFired = false;
+    scState.stopping = false;
+    scSetUiActive(false);
+    if (!keepStatus) {
+      const b = $("scBadge"), s = $("scStatusBox");
+      if (b) b.textContent = "Stopped";
+      if (s) s.textContent = "Capture stopped.";
+    }
+  }
+}
+
+async function scEnsurePlaying() {
+  if (scState.tabId == null || !scState.probe.found) return true;
+  await scLoadProgress();
+  const s = $("scStatusBox");
+  if (s) s.textContent = scState.savedSec > 2 ? `Seeking to ${scFmt(scState.savedSec)}…` : "Starting video at 0:00…";
+  const res = await browser.runtime.sendMessage({
+    action: "controlCaptureVideo",
+    tabId: scState.tabId,
+    frameId: scState.probe.frameId || 0,
+    op: "play",
+    startAt: scState.savedSec > 2 ? scState.savedSec : 0,
+    muteTab: scState.wantExt || !(scState.dev && scState.dev.host),
+  }).catch(() => null);
+  if (!(res && res.playing)) {
+    const b = $("scBadge");
+    if (b) b.textContent = "Paused";
+    if (s) s.textContent = `Video not playing (${(res && res.error) || "paused"}). Click Play on video tab and retry.`;
+    return false;
+  }
+  return true;
+}
+
+async function scLaunchOutput() {
+  if (scState.castFired || scState.stopping || !scState.activePullUrl) return;
+  scState.castFired = true;
+  const sids = scState.savedSids.slice();
+  if (!sids.includes(scState.activeSid)) sids.push(scState.activeSid);
+  if (scState.wantExt || !(scState.dev && scState.dev.host)) {
+    const b = $("scBadge"), s = $("scStatusBox");
+    if (b) b.textContent = "Live";
+    if (s) s.textContent = "Capturing in background & playing below.";
+    playScreenRecordingInExtension({
+      sid: scState.activeSid,
+      sids,
+      pullUrl: scState.activePullUrl + "&from=0",
+      pageUrl: scState.pageUrl,
+      title: scState.title,
+      width: scState.capW,
+      height: scState.capH,
+      videoBoxW: scState.boxW,
+      videoBoxH: scState.boxH,
+      surgical: scState.surgical,
+    });
+  }
+  if (scState.dev && scState.dev.host && !scState.wantExt) {
+    try {
+      const r = await call("/cast", {
+        method: "POST",
+        form: {
+          url: `screen://tab/${scState.tabId || 0}`,
+          device: scState.dev.host,
+          name: scState.dev.name || scState.dev.host,
+          title: scState.title,
+          kind: scState.dev.kind || "dlna",
+          strategy: "screen-cast",
+          media: scState.activePullUrl,
+        },
+      });
+      if (r && r.ok) {
+        scState.castAt = Date.now();
+        await browser.runtime.sendMessage({ action: "markScreenCastActive", sid: scState.activeSid, targetTabId: scState.tabId }).catch(() => {});
+        const b = $("scBadge"), s = $("scStatusBox");
+        if (b) b.textContent = "Live";
+        if (s) s.textContent = `Casting to ${scState.dev.name || scState.dev.host}.`;
+      } else {
+        const s = $("scStatusBox");
+        if (s) s.textContent = `Cast failed: ${(r && (r.error || r.reason)) || "error"}`;
+        await scStop({ stopHelper: false, keepStatus: true });
+        return;
+      }
+    } catch {
+      await scStop({ stopHelper: false, keepStatus: true });
+      return;
+    }
+  }
+  if (scState.pollTimer) clearInterval(scState.pollTimer);
+  scState.pollTimer = setInterval(async () => {
+    if (scState.stopping || !scState.activeSid) return;
+    try {
+      if (scState.activeMode === "direct") {
+        const rs = await browser.runtime.sendMessage({ action: "getScreenRelayStatus" });
+        if (rs && rs.sid === scState.activeSid) {
+          scState.uploadedBytes = rs.bytesSent || 0;
+          scState.uploadedChunks = rs.chunksSent || 0;
+          const bv = $("scBytesVal");
+          if (bv) bv.textContent = `${(scState.uploadedBytes / (1024 * 1024)).toFixed(1)} MB (${scState.uploadedChunks})`;
+          if (rs.stopped) { await scStop({ stopHelper: false }); return; }
+        }
+      }
+      if (scState.tabId != null) {
+        const vst = await browser.runtime.sendMessage({
+          action: "controlCaptureVideo",
+          tabId: scState.tabId,
+          frameId: scState.probe.frameId || 0,
+          op: "status",
+        }).catch(() => null);
+        if (vst && vst.ok) {
+          const nowMs = Date.now();
+          if (vst.playing && scState.lastTickMs > 0) scState.activeSec += Math.max(0, (nowMs - scState.lastTickMs) / 1000);
+          scState.lastTickMs = nowMs;
+          if (vst.playing && vst.currentTime > 2 && scState.uploadedChunks > 0) await scSaveProgress(vst.currentTime, vst.duration || 0);
+          const exp = scState.baseSec + scState.activeSec;
+          const drift = vst.currentTime - exp;
+          if (vst.playing && Math.abs(drift) > 8 && Date.now() - scState.lastDriftAt > 12000) {
+            scState.lastDriftAt = Date.now();
+            await browser.runtime.sendMessage({
+              action: "controlCaptureVideo",
+              tabId: scState.tabId,
+              frameId: scState.probe.frameId || 0,
+              op: "seek",
+              time: exp,
+            }).catch(() => null);
+          }
+          scRenderProgress(scState.savedSec, vst.currentTime, vst.paused);
+          if (vst.ended) {
+            const b = $("scBadge"), s = $("scStatusBox");
+            if (b) b.textContent = "Completed";
+            if (s) s.textContent = "Video ended — capture stopped.";
+            await scStop({ stopHelper: true, keepStatus: true });
+            return;
+          }
+          const b = $("scBadge"), s = $("scStatusBox");
+          if (!vst.playing) {
+            if (scState.recorder && scState.recorder.state === "recording") { try { scState.recorder.pause(); } catch {} }
+            if (b) b.textContent = vst.paused ? "Paused" : "Buffering…";
+            if (s) s.textContent = vst.paused ? "Video paused — capture paused." : "Video buffering — capture paused.";
+          } else if (scState.recorder && scState.recorder.state === "paused") {
+            try { scState.recorder.resume(); } catch {}
+            if (b) b.textContent = "Live";
+            if (s) s.textContent = "Capturing in background & playing below.";
+          }
+        }
+      }
+    } catch {}
+  }, 1500);
+}
+
+async function scStartOnStream(stream, surgicalOn) {
+  scState.stream = stream;
+  scState.activeMode = "display";
+  const vTrack = stream.getVideoTracks()[0], aTracks = stream.getAudioTracks();
+  const vs = (vTrack && vTrack.getSettings && vTrack.getSettings()) || {};
+  const capW = vs.width || 0, capH = vs.height || 0, capFps = Math.round(vs.frameRate || 30) || 30;
+  const boxW = surgicalOn ? (capW || scState.probe.vw || 0) : (scState.probe.rw || capW || 0);
+  const boxH = surgicalOn ? (capH || scState.probe.vh || 0) : (scState.probe.rh || capH || 0);
+  const effH = surgicalOn ? Math.max(capH, scState.probe.vh || 0) : (boxH || capH || 720);
+  const mime = scPickMime(aTracks.length > 0);
+  const startRes = await call("/screen/start", {
+    method: "POST",
+    json: { title: scState.title, width: capW, height: capH, fps: capFps, mimeType: mime },
+  }).catch(() => null);
+  if (!(startRes && startRes.ok && startRes.sid && startRes.pull_url)) {
+    for (const tr of stream.getTracks()) try { tr.stop(); } catch {}
+    if (surgicalOn && scState.tabId != null) {
+      await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: false }).catch(() => {});
+    }
+    const s = $("scStatusBox");
+    if (s) s.textContent = "Helper offline or refused session.";
+    return false;
+  }
+  scState.activeSid = startRes.sid;
+  scState.activePullUrl = startRes.pull_url;
+  if (!scState.savedSids.includes(scState.activeSid)) scState.savedSids.push(scState.activeSid);
+  scState.baseSec = scState.savedSec > 2 ? scState.savedSec : 0;
+  scState.activeSec = 0;
+  scState.lastTickMs = Date.now();
+  scState.capW = capW; scState.capH = capH; scState.boxW = boxW; scState.boxH = boxH; scState.surgical = !!surgicalOn;
+  await browser.runtime.sendMessage({
+    action: "registerScreenSession",
+    sid: scState.activeSid,
+    sids: scState.savedSids.slice(),
+    pullUrl: scState.activePullUrl,
+    pageUrl: scState.pageUrl,
+    title: scState.title,
+    width: capW, height: capH, videoBoxW: boxW, videoBoxH: boxH, surgical: !!surgicalOn,
+    targetTabId: scState.tabId,
+  }).catch(() => {});
+  scSetUiActive(true);
+  if (vTrack) vTrack.addEventListener("ended", () => { if (!scState.stopping && scState.activeSid) scStop({ stopHelper: true }); });
+  const bps = effH >= 2160 ? 16e6 : (effH >= 1440 ? 12e6 : (effH >= 1080 ? 8e6 : (effH >= 720 ? 5e6 : 3.5e6)));
+  try { scState.recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: bps }); } catch { scState.recorder = new MediaRecorder(stream); }
+  const sidForRun = scState.activeSid;
+  scState.recorder.ondataavailable = (ev) => {
+    if (!ev.data || ev.data.size === 0 || scState.stopping || scState.activeSid !== sidForRun) return;
+    scState.uploadChain = scState.uploadChain.then(async () => {
+      if (scState.stopping || scState.activeSid !== sidForRun) return;
+      const buf = await ev.data.arrayBuffer();
+      const headers = { "Content-Type": "application/octet-stream" };
+      if (authToken) headers[TOKEN_HEADER] = authToken;
+      const r = await fetch(`${CONTROL}/screen/chunk?sid=${encodeURIComponent(sidForRun)}&seq=${scState.uploadedChunks}`, {
+        method: "POST", cache: "no-store", headers, body: buf,
+      });
+      if (r.status === 404 || r.status === 409) { scStop({ stopHelper: false }); return; }
+      scState.uploadedChunks += 1;
+      scState.uploadedBytes += buf.byteLength;
+      const bv = $("scBytesVal");
+      if (bv) bv.textContent = `${(scState.uploadedBytes / (1024 * 1024)).toFixed(1)} MB (${scState.uploadedChunks})`;
+      if (scState.uploadedChunks === 1) await scLaunchOutput();
+    }).catch(() => {});
+  };
+  scState.recorder.start(400);
+  return true;
+}
+
+async function scRunMethod(wantExt) {
+  if (scState.activeSid) return;
+  scState.wantExt = !!wantExt;
+  scState.stopping = false;
+  scState.uploadedBytes = 0; scState.uploadedChunks = 0; scState.castFired = false; scState.castAt = 0;
+  const strat = ($("scStratSelect") && $("scStratSelect").value) || "display";
+  const useSurg = !!($("scSurgicalCheck") && $("scSurgicalCheck").checked && scState.probe.found);
+  const hideCur = !($("scHideCursorCheck") && !$("scHideCursorCheck").checked);
+
+  if (strat === "display") {
+    const idealW = scState.probe.vw > 0 ? Math.max(1280, Math.min(3840, scState.probe.vw)) : 1920;
+    const idealH = scState.probe.vh > 0 ? Math.max(720, Math.min(2160, scState.probe.vh)) : 1080;
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: { ideal: idealW }, height: { ideal: idealH }, frameRate: { ideal: 30, max: 60 } },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false },
+        systemAudio: "include",
+      });
+    } catch {
+      try { stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true, systemAudio: "include" }); }
+      catch { const s = $("scStatusBox"); if (s) s.textContent = "Screen share cancelled."; return; }
+    }
+    if (scState.tabId != null && scState.probe.found && !(await scEnsurePlaying())) {
+      for (const tr of stream.getTracks()) try { tr.stop(); } catch {}
+      return;
+    }
+    if (useSurg && scState.tabId != null) {
+      await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: true, hideCursor: hideCur }).catch(() => {});
+    }
+    await scStartOnStream(stream, useSurg);
+    return;
+  }
+
+  if (strat === "tab") {
+    if (scState.tabId == null) return;
+    if (!(await scEnsurePlaying())) return;
+    if (useSurg) {
+      await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: true, hideCursor: hideCur }).catch(() => {});
+    }
+    const res = await browser.runtime.sendMessage({ action: "getTabCaptureStreamId", tabId: scState.tabId }).catch(e => ({ ok: false, error: String(e) }));
+    if (!(res && res.ok && res.streamId)) {
+      if (useSurg) await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: false }).catch(() => {});
+      const s = $("scStatusBox");
+      if (s) s.textContent = "Tab Capture needs toolbar-icon click on tab, OR switch Method to Screen / Tab Picker.";
+      return;
+    }
+    const idealW = scState.probe.vw > 0 ? Math.max(1280, Math.min(3840, scState.probe.vw)) : 1920;
+    const idealH = scState.probe.vh > 0 ? Math.max(720, Math.min(2160, scState.probe.vh)) : 1080;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: res.streamId } },
+        video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: res.streamId, maxWidth: idealW, maxHeight: idealH, maxFrameRate: 30 } },
+      });
+      await scStartOnStream(stream, useSurg);
+    } catch (e) {
+      if (useSurg) await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: false }).catch(() => {});
+      const s = $("scStatusBox");
+      if (s) s.textContent = `Tab Capture failed: ${(e && e.message) || e}`;
+    }
+    return;
+  }
+
+  // direct
+  if (scState.tabId == null || !scState.probe.found || scState.probe.drm) {
+    const s = $("scStatusBox");
+    if (s) s.textContent = scState.probe.drm ? "Direct <video> blocked by DRM. Use Screen / Tab Picker or Tab Container." : "Direct <video> unavailable.";
+    return;
+  }
+  if (!(await scEnsurePlaying())) return;
+  const w = scState.probe.vw || 1280, h = scState.probe.vh || 720, mime = scPickMime(scState.probe.hasAudio !== false);
+  const startRes = await call("/screen/start", { method: "POST", json: { title: scState.title, width: w, height: h, fps: 30, mimeType: mime } }).catch(() => null);
+  if (!(startRes && startRes.ok && startRes.sid && startRes.pull_url)) return;
+  scState.activeSid = startRes.sid; scState.activePullUrl = startRes.pull_url; scState.activeMode = "direct";
+  if (!scState.savedSids.includes(scState.activeSid)) scState.savedSids.push(scState.activeSid);
+  scState.baseSec = scState.savedSec > 2 ? scState.savedSec : 0; scState.activeSec = 0; scState.lastTickMs = Date.now();
+  scState.capW = w; scState.capH = h; scState.boxW = w; scState.boxH = h; scState.surgical = false;
+  await browser.runtime.sendMessage({ action: "registerScreenSession", sid: scState.activeSid, sids: scState.savedSids.slice(), pullUrl: scState.activePullUrl, pageUrl: scState.pageUrl, title: scState.title, width: w, height: h, targetTabId: scState.tabId }).catch(() => {});
+  const capRes = await browser.runtime.sendMessage({ action: "startDirectCapture", tabId: scState.tabId, frameId: scState.probe.frameId || 0, sid: scState.activeSid, mimeType: mime, fps: 30 }).catch(() => null);
+  if (!(capRes && capRes.ok)) {
+    await call("/screen/stop", { method: "POST", json: { sid: scState.activeSid, reason: "direct-failed" } }).catch(() => {});
+    scState.activeSid = ""; scState.activePullUrl = ""; scState.activeMode = "";
+    const s = $("scStatusBox"); if (s) s.textContent = "Direct <video> blocked. Switch Method to Screen / Tab Picker.";
+    return;
+  }
+  scSetUiActive(true);
+  const t0 = Date.now();
+  while (Date.now() - t0 < 3500 && !scState.stopping && scState.activeSid) {
+    const rs = await browser.runtime.sendMessage({ action: "getScreenRelayStatus" }).catch(() => null);
+    if (rs && rs.sid === scState.activeSid && rs.chunksSent > 0) { await scLaunchOutput(); return; }
+    await new Promise(r => setTimeout(r, 150));
+  }
+  if (!scState.stopping && scState.activeSid && !scState.castFired) await scLaunchOutput();
+}
+
+$("scStratSelect")?.addEventListener("change", scSaveSiteConfig);
+$("scSurgicalCheck")?.addEventListener("change", scSaveSiteConfig);
+$("scHideCursorCheck")?.addEventListener("change", scSaveSiteConfig);
+$("scPlayBtn")?.addEventListener("click", () => scRunMethod(true));
+$("scCastBtn")?.addEventListener("click", () => scRunMethod(false));
+$("scResetBtn")?.addEventListener("click", scResetProgress);
+$("scStopBtn")?.addEventListener("click", () => scStop({ stopHelper: true }));
+$("scCloseBtn")?.addEventListener("click", () => {
+  const card = $("screenCaptureCard");
+  if (card) card.hidden = true;
+  if (!scState.activeSid && scState.vidTimer) { clearInterval(scState.vidTimer); scState.vidTimer = null; }
+});
+
+// Launch unblockable Tab / Screen Cast capture inline inside Side Panel (or popup window if not in panel).
+async function startScreenCast() {
+  const dev = await libraryDevice().catch(() => null);
+  const tab = await activeTab().catch(() => null);
+  let probe = null;
+  if (tab && tab.id != null) {
+    probe = await browser.runtime.sendMessage({ action: "probeCaptureTab", tabId: tab.id }).catch(() => null);
+  }
+  if (IN_PANEL) {
+    const card = $("screenCaptureCard");
+    if (card) {
+      if (!card.hidden && !scState.activeSid) {
+        card.hidden = true;
+        if (scState.vidTimer) { clearInterval(scState.vidTimer); scState.vidTimer = null; }
+        return;
+      }
+      scState.tabId = tab && tab.id != null ? tab.id : null;
+      scState.pageUrl = (tab && tab.url) || "";
+      scState.title = (tab && tab.title) || "Tab / Screen Cast";
+      scState.dev = dev;
+      scState.probe = probe || { found: false, frameId: 0, vw: 0, vh: 0, rw: 0, rh: 0, drm: false, hasAudio: true, permitted: true };
+      const pv = $("scProbeVal"), dOpt = $("scStratDirectOpt"), tOpt = $("scStratTabOpt"), sel = $("scStratSelect");
+      if (pv) pv.textContent = scState.probe.found && scState.probe.vw > 0
+        ? `${scState.probe.vw}×${scState.probe.vh}${scState.probe.drm ? " [DRM]" : ""}`
+        : "No <video>";
+      if (dOpt) dOpt.disabled = !scState.probe.found || !!scState.probe.drm;
+      if (tOpt) tOpt.disabled = scState.tabId == null;
+      const siteCfg = await scLoadSiteConfig();
+      const defMethod = (scState.probe.found && !scState.probe.drm) ? "direct" : "display";
+      if (sel) {
+        const want = siteCfg && siteCfg.method ? siteCfg.method : defMethod;
+        const opt = sel.querySelector(`option[value="${want}"]`);
+        sel.value = (opt && !opt.disabled) ? want : defMethod;
+      }
+      if ($("scSurgicalCheck") && siteCfg && typeof siteCfg.surgical === "boolean") {
+        $("scSurgicalCheck").checked = siteCfg.surgical;
+      }
+      if ($("scHideCursorCheck") && siteCfg && typeof siteCfg.hideCursor === "boolean") {
+        $("scHideCursorCheck").checked = siteCfg.hideCursor;
+      }
+      scSetUiActive(!!scState.activeSid);
+      await scLoadProgress();
+      if (!scState.vidTimer && scState.tabId != null) {
+        scState.vidTimer = setInterval(async () => {
+          if (scState.activeSid || card.hidden) return;
+          const vst = await browser.runtime.sendMessage({ action: "controlCaptureVideo", tabId: scState.tabId, frameId: scState.probe.frameId || 0, op: "status" }).catch(() => null);
+          if (vst && vst.ok) scRenderProgress(scState.savedSec, vst.currentTime, vst.paused);
+        }, 1000);
+      }
+      card.hidden = false;
+      return;
+    }
+  }
+  let castOpts = {};
+  try {
+    castOpts = await browser.storage.local.get(["castAwake", "deviceProfile", "forceHls"]);
+  } catch {}
+  await browser.runtime.sendMessage({
+    action: "openScreenCaptureWindow",
+    params: {
+      tabId: tab && tab.id != null ? tab.id : "",
+      sourceWindowId: tab && tab.windowId != null ? tab.windowId : "",
+      device: (dev && dev.host) ? dev.host : "",
+      name: (dev && (dev.name || dev.host)) || "Extension Player",
+      kind: (dev && dev.kind) || "extension",
+      pageUrl: (tab && tab.url) || "",
+      title: (tab && tab.title) || "Tab / Screen Cast",
+      vw: (probe && probe.vw) || 0,
+      vh: (probe && probe.vh) || 0,
+      drm: (probe && probe.drm) ? "1" : "0",
+      hasVideo: (probe && probe.found) ? "1" : "0",
+      profile: (castOpts.deviceProfile && castOpts.deviceProfile !== "auto") ? castOpts.deviceProfile : "",
+      forceHls: castOpts.forceHls ? "1" : "0",
+      awake: castOpts.castAwake === false ? "0" : "1",
+    },
+  });
+}
+
+function playScreenRecordingInExtension(info) {
+  if (!info || !info.pullUrl) return;
+  const box = $("extPlayerBox");
+  const vid = $("extPlayer");
+  const cBar = $("extCombinedBar");
+  const tEl = $("extPlayerTitle");
+  const bEl = $("extPlayerBadge");
+  const nEl = $("extPlayerNote");
+  if (!box || !vid) return;
+
+  extCombinedState = null;
+  activeSinglePreviewToken = null;
+  if (cBar) cBar.hidden = true;
+  cleanupExtPreview(vid);
+
+  const updateScreenBadge = (actualW, actualH) => {
+    const capW = actualW || info.width || 0;
+    const capH = actualH || info.height || 0;
+    const boxW = info.videoBoxW || 0;
+    const boxH = info.videoBoxH || 0;
+    let qTxt = "";
+    if (!info.surgical && boxW > 0 && boxH > 0 && capH > 0 && boxH < capH) {
+      qTxt = `Video ${boxW}×${boxH} (${boxH}p) in ${capW}×${capH} screen · `;
+    } else if (capW > 0 && capH > 0) {
+      qTxt = `${capW}×${capH} (${capH}p) · `;
+    }
+    if (bEl) {
+      bEl.textContent = `${qTxt}🔴 Screen Live`;
+      bEl.hidden = false;
+    }
+  };
+  if (tEl) tEl.textContent = info.title || "Screen Recording";
+  updateScreenBadge(info.width, info.height);
+  if (nEl) nEl.textContent = "";
+  box.hidden = false;
+
+  vid.onloadedmetadata = () => {
+    if (vid.videoWidth && vid.videoHeight) updateScreenBadge(vid.videoWidth, vid.videoHeight);
+  };
+  vid.onresize = () => {
+    if (vid.videoWidth && vid.videoHeight) updateScreenBadge(vid.videoWidth, vid.videoHeight);
+  };
+  vid.onerror = () => {
+    if (nEl) nEl.textContent = "Screen recording stream ended or failed to load.";
+  };
+
+  let chunksBaseUrl = "";
+  try {
+    const u = new URL(info.pullUrl);
+    u.pathname = "/screen/chunks";
+    u.searchParams.delete("from");
+    chunksBaseUrl = u.toString();
+  } catch {}
+
+  if (!chunksBaseUrl || typeof MediaSource === "undefined") {
+    vid.src = info.pullUrl;
+    vid.play().catch(() => {});
+    return;
+  }
+
+  let aborted = false;
+  let pollId = null;
+  let activeCtrl = null;
+  const ms = new MediaSource();
+  const objUrl = URL.createObjectURL(ms);
+  const cleanupMse = () => {
+    aborted = true;
+    if (pollId) { clearTimeout(pollId); pollId = null; }
+    if (activeCtrl) { try { activeCtrl.abort(); } catch {} activeCtrl = null; }
+    try { if (ms.readyState === "open") ms.endOfStream(); } catch {}
+    try { URL.revokeObjectURL(objUrl); } catch {}
+  };
+  activeExtPreviewHandle = { destroy: cleanupMse };
+
+  const waitUpdateEnd = (sb) => new Promise((resolve) => {
+    if (!sb.updating) { resolve(); return; }
+    const onEnd = () => { sb.removeEventListener("updateend", onEnd); resolve(); };
+    sb.addEventListener("updateend", onEnd);
+  });
+
+  ms.addEventListener("sourceopen", async () => {
+    let sb = null;
+    const sidsList = (Array.isArray(info.sids) && info.sids.length)
+      ? info.sids.filter(Boolean)
+      : (info.sid ? [info.sid] : [""]);
+    let sidIdx = 0;
+    let since = 0;
+    let startedPlay = false;
+
+    const urlForSid = (sidVal, seqVal) => {
+      try {
+        const u = new URL(chunksBaseUrl);
+        if (sidVal) u.searchParams.set("sid", sidVal);
+        u.searchParams.set("since", String(seqVal));
+        return u.toString();
+      } catch {
+        return `${chunksBaseUrl}&since=${seqVal}`;
+      }
+    };
+
+    const advanceSid = async () => {
+      if (sidIdx + 1 >= sidsList.length) return false;
+      sidIdx += 1;
+      since = 0;
+      if (sb) {
+        await waitUpdateEnd(sb);
+        if (sb.buffered.length > 0) {
+          try { sb.timestampOffset = sb.buffered.end(sb.buffered.length - 1); } catch {}
+        }
+      }
+      return true;
+    };
+
+    const step = async () => {
+      if (aborted || ms.readyState !== "open") return;
+      try {
+        const curSid = sidsList[sidIdx];
+        activeCtrl = new AbortController();
+        const resp = await fetch(urlForSid(curSid, since), {
+          cache: "no-store",
+          signal: activeCtrl.signal,
+        });
+        activeCtrl = null;
+        if (resp.status === 404 && (await advanceSid())) {
+          if (!aborted) pollId = setTimeout(step, 20);
+          return;
+        }
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const mime = resp.headers.get("X-Slc-Mime") || "video/webm;codecs=vp8,opus";
+        const nextSeq = parseInt(resp.headers.get("X-Slc-Next-Seq") || String(since), 10);
+        const closed = resp.headers.get("X-Slc-Closed") === "1";
+        const buf = await resp.arrayBuffer();
+        if (aborted || ms.readyState !== "open") return;
+
+        if (!sb && buf.byteLength > 0) {
+          const useMime = MediaSource.isTypeSupported(mime)
+            ? mime
+            : (MediaSource.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus" : "video/webm");
+          if (!MediaSource.isTypeSupported(useMime)) {
+            cleanupMse();
+            vid.src = info.pullUrl;
+            vid.play().catch(() => {});
+            return;
+          }
+          sb = ms.addSourceBuffer(useMime);
+        }
+
+        if (sb && buf.byteLength > 0) {
+          await waitUpdateEnd(sb);
+          if (aborted || ms.readyState !== "open") return;
+          try {
+            sb.appendBuffer(buf);
+            await waitUpdateEnd(sb);
+          } catch (err) {
+            if (err && err.name === "QuotaExceededError" && sb.buffered.length > 0) {
+              const evictTo = Math.max(0, (vid.currentTime || 0) - 30);
+              if (evictTo > sb.buffered.start(0)) {
+                sb.remove(sb.buffered.start(0), evictTo);
+                await waitUpdateEnd(sb);
+                sb.appendBuffer(buf);
+                await waitUpdateEnd(sb);
+              }
+            }
+          }
+          since = Number.isFinite(nextSeq) ? nextSeq : since;
+          if (sb.buffered.length > 0 && ms.readyState === "open") {
+            const bufEnd = sb.buffered.end(sb.buffered.length - 1);
+            if (Number.isFinite(bufEnd) && bufEnd > 0) {
+              try {
+                if (!Number.isFinite(ms.duration) || bufEnd > ms.duration) {
+                  ms.duration = bufEnd;
+                }
+              } catch {}
+            }
+            if (!startedPlay) {
+              startedPlay = true;
+              vid.play().catch(() => {});
+            }
+          }
+        }
+
+        if (closed && buf.byteLength === 0) {
+          if (await advanceSid()) {
+            if (!aborted) pollId = setTimeout(step, 20);
+            return;
+          }
+          if (sb) await waitUpdateEnd(sb);
+          if (ms.readyState === "open") {
+            try { ms.endOfStream(); } catch {}
+          }
+          return;
+        }
+        if (!aborted) {
+          pollId = setTimeout(step, buf.byteLength > 0 ? 60 : 350);
+        }
+      } catch (e) {
+        if (!aborted) {
+          pollId = setTimeout(step, 800);
+        }
+      }
+    };
+    step();
+  }, { once: true });
+
+  vid.src = objUrl;
+}
+
+browser.runtime.onMessage.addListener((msg) => {
+  if (msg && msg.action === "playScreenInExtension" && msg.pullUrl) {
+    playScreenRecordingInExtension(msg);
+  }
+});
 
 // ---- seek bar for the playing video ----
 let seekDragging = false;
@@ -5187,4 +6316,10 @@ initTuningDrawer();
   const st = await browser.storage.local.get(["token"]);
   authToken = st.token || "";
   init();
+  try {
+    const rs = await browser.runtime.sendMessage({ action: "getScreenRelayStatus" });
+    if (rs && rs.sid && rs.pullUrl && !rs.stopped && rs.previewActive) {
+      playScreenRecordingInExtension(rs);
+    }
+  } catch {}
 })();

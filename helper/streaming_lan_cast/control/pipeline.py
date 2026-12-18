@@ -23,7 +23,7 @@ from ..core.enums import TransportProtocol
 from ..core.profile import DeviceProfileRegistry
 from ..core.session import DeviceCaps
 from ..core.session_record import read_session, save_last_cast
-from ..core.source import Source
+from ..core.source import Source, Timeline
 from ..core.tuning import (
     extract_site_domain,
     get_tuning_combo,
@@ -162,6 +162,16 @@ class PipelineStage(ABC):
         pass
 
 
+def _is_screen_cast(ctx: CastContext) -> bool:
+    """True when the request targets live browser tab/screen capture ingest."""
+    strat = (ctx.req.get("strategy", [""])[0]).strip().lower()
+    return bool(
+        strat == "screen-cast"
+        or (ctx.url or "").startswith("screen://")
+        or "/screen/pull" in (ctx.media or "")
+    )
+
+
 class NormalizeRequestStage(PipelineStage):
     """Extracts, normalizes, and validates user inputs, headers, and playlists."""
 
@@ -256,7 +266,7 @@ class NormalizeRequestStage(PipelineStage):
         }
         _srv_attr("save_last_cast", save_last_cast)(ctx.cast_snap)
 
-        if not (ctx.url.startswith("http://") or ctx.url.startswith("https://") or ctx.media):
+        if not (ctx.url.startswith("http://") or ctx.url.startswith("https://") or ctx.url.startswith("screen://") or ctx.media):
             err = "invalid URL: " + ctx.url[:60]
             raise PipelineError("invalid-url", err)
 
@@ -297,6 +307,8 @@ class CandidateSelectionStage(PipelineStage):
     """Populates CandidatePool, probes HTTP status, handles deobfuscation, and resolves ladder/media."""
 
     def process(self, ctx: CastContext) -> None:
+        if _is_screen_cast(ctx):
+            return
         q = ctx.req
         pool = CandidatePool(site_plugin=ctx.site_plugin, headers=ctx.hmap, page_url=ctx.url)
         ladder_json = q.get("ladder", ["{}"])[0] or "{}"
@@ -324,6 +336,19 @@ class SourceResolutionStage(PipelineStage):
     """Validates candidate Source or falls back to ResolverRegistry / streamlink probing."""
 
     def process(self, ctx: CastContext) -> None:
+        if _is_screen_cast(ctx):
+            target_url = ctx.media or ctx.url
+            ctx.source_obj = Source(
+                protocol="screen",
+                url=target_url,
+                resolver="screen",
+                title=ctx.title or "Tab / Screen Cast",
+                timeline=Timeline(kind="live"),
+                castable=True,
+            )
+            ctx.chosen_url = target_url
+            ctx.media = target_url
+            return
         src = ctx.source_obj
         media = ctx.media
         url = ctx.url
@@ -361,10 +386,21 @@ class SourceResolutionStage(PipelineStage):
                     "obfuscated": "this server hides the video inside images - try another server",
                     "drm": "this stream is DRM-protected",
                     "not-media": "No castable video stream found on this page. Try playing the video first.",
+                    "upcoming": "This YouTube premiere/stream is scheduled and has not started yet.",
                 }
                 err = emsg.get(reason, f"stream not castable ({reason})")
                 raise PipelineError(reason, err)
             media = src.url
+            if getattr(getattr(src, "timeline", None), "kind", "") == "unknown":
+                if ctx.from_page:
+                    src.timeline = Timeline(kind="vod", duration=src.timeline.duration)
+                elif src.protocol in ("hls", "dash") and (src.playing_url or src.url):
+                    try:
+                        probed = probe_fn([src.playing_url or src.url], ctx.hmap, probe_media=True, guess=False)
+                        if getattr(probed, "timeline", None) and probed.timeline.kind != "unknown":
+                            src.timeline = probed.timeline
+                    except Exception:
+                        pass
 
         if not media and url:
             probe_res = probe_stream_fn(url, headers=ctx.headers)
@@ -435,6 +471,8 @@ class TuningResolutionStage(PipelineStage):
                 tkey = tuning_key(extract_site_domain(ctx.url), ctx.device)
                 log(f"control: saved combo pinned for <{tkey}>: strategy={strategy}, quality={ctx.quality}, params={saved_params}")
 
+        if _is_screen_cast(ctx):
+            strategy = "screen-cast"
         ctx.strategy = strategy
         ctx.force_hls = force_hls
         ctx.params = saved_params
@@ -507,7 +545,7 @@ class WorkerSpawnStage(PipelineStage):
                     resume_at = float(q["start"][0])
                 except ValueError:
                     pass
-            elif not (q.get("dvrstart", [""])[0] or q.get("fromstart", [""])[0]):
+            elif not (src is not None and src.is_live) and not (q.get("dvrstart", [""])[0] or q.get("fromstart", [""])[0]):
                 try:
                     from .resume import point as _resume_point
                     resume_at = _resume_point(ctx.url)
@@ -524,6 +562,11 @@ class WorkerSpawnStage(PipelineStage):
         )
         cands = ctx.candidate_pool.candidates if ctx.candidate_pool else []
 
+        # "Let other devices control the cast"; remembered so a re-cast keeps it
+        others = q.get("others", [""])[0] == "1"
+        if ctx.last_src is not None:
+            ctx.last_src["others"] = others
+
         extra = build_fn(
             url=ctx.url,
             device=ctx.device,
@@ -534,6 +577,7 @@ class WorkerSpawnStage(PipelineStage):
             cast_info=ctx.cast_info,
             title=ctx.title or ctx.url,
             headers=ctx.headers,
+            others=others,
             awake=True,
             meta=True,
             profile=prof_name,
@@ -658,7 +702,7 @@ class WorkerSpawnStage(PipelineStage):
         save_last_fn(ctx.cast_snap)
         log(f"control: cast {_redact_url(ctx.url)} -> {ctx.name or ctx.device or 'default'}")
 
-        if not ctx.title and ctx.url and ctx.state_mgr:
+        if not ctx.title and ctx.url and ctx.url.startswith("http") and ctx.state_mgr:
             def _title_worker(target_url, cur_epoch):
                 t = title_fn(target_url)
                 if t:

@@ -35,6 +35,7 @@
   "background": {
     "scripts": [
       "browser-polyfill.js",
+      "picker.js",
       "background.js"
     ]
   },

@@ -95,7 +95,7 @@ def cast_session(args, ip: str, caps: DeviceCaps, tv: str = "") -> Optional[Medi
                 protocol="pipe",
                 url=target,
                 auth=Auth(headers=dict(hmap)),
-                timeline=Timeline(kind="vod" if (handed is not None and handed.is_vod) else "live"),
+                timeline=Timeline(kind="vod" if ((handed is not None and handed.is_vod) or clock.start_offset > 0) else "unknown"),
                 resolver="pipe",
             )
             sources = [src_pipe]
@@ -109,16 +109,27 @@ def cast_session(args, ip: str, caps: DeviceCaps, tv: str = "") -> Optional[Medi
 
         session = None
         for idx, src in enumerate(candidates):
-            if not src.castable and src.reason == "drm":
-                log("orchestrator: stream is DRM-protected; stopping")
-                write_cast_notice("This stream is DRM-protected and can't be cast", code=451, fatal=True)
-                from .session_record import write_session
-                write_session(
-                    result="failed",
-                    evidence="DRM-protected stream (SAMPLE-AES)",
-                    metrics={"error": "DRM-protected"},
-                )
-                return None
+            if not src.castable:
+                if src.reason == "drm":
+                    log("orchestrator: stream is DRM-protected; stopping")
+                    write_cast_notice("This stream is DRM-protected and can't be cast", code=451, fatal=True)
+                    from .session_record import write_session
+                    write_session(
+                        result="failed",
+                        evidence="DRM-protected stream (SAMPLE-AES)",
+                        metrics={"error": "DRM-protected"},
+                    )
+                    return None
+                if src.reason == "upcoming":
+                    log("orchestrator: YouTube premiere/stream is scheduled/upcoming; stopping")
+                    write_cast_notice("This YouTube premiere/stream hasn't started yet.", fatal=True)
+                    from .session_record import write_session
+                    write_session(
+                        result="failed",
+                        evidence="Upcoming / scheduled stream",
+                        metrics={"error": "upcoming"},
+                    )
+                    return None
             if idx > 0:
                 log(f"orchestrator: trying alternate source [{src.resolver}] {src.url}")
 
@@ -131,27 +142,29 @@ def cast_session(args, ip: str, caps: DeviceCaps, tv: str = "") -> Optional[Medi
                 cast_r = next((r for r in src.renditions if r.url == (media_url or src.url)), None)
                 if cast_r is None and len(src.renditions) == 1:
                     cast_r = src.renditions[0]
-                source_url = media_url or src.url
-                log(f"media: casting the control layer's choice ({(getattr(args, 'handoff', None) or {}).get('rendition') or 'as is'})")
-                if src.timeline.kind == "unknown":
-                    src.timeline = probe([source_url], hmap, guess=False).timeline
-            else:
-                want_pick = bool(media_url) and vq not in ("", "best")
-                if want_pick:
-                    if src.is_master:
-                        choice = choose(src, caps, vq)
-                        cast_r = choice.rendition
-                        if cast_r:
-                            source_url = cast_r.url
-                            args.handoff = {"rendition": cast_r.label, "forced": choice.forced}
-                        log(f"media: sniffed HLS -> rendition {choice.describe()} of {len(src.renditions)} offered",
-                            logging.WARNING if choice.forced else logging.INFO)
-                    else:
-                        log(f"media: quality {vq} not applied: no rendition list found; casting the sniffed playlist as is",
-                            logging.WARNING)
+                if src.protocol == "hls" and (src.is_live or src.separate_audio):
+                    source_url = src.playing_url or src.url
                 else:
-                    if len(src.renditions) == 1:
-                        cast_r = src.renditions[0]
+                    source_url = media_url or src.url
+                log(f"media: casting the control layer's choice ({(getattr(args, 'handoff', None) or {}).get('rendition') or 'as is'})")
+                if len(src.renditions) == 1:
+                    cast_r = src.renditions[0]
+
+            if src.timeline.kind == "unknown":
+                if src.protocol == "file":
+                    src.timeline = Timeline(kind="vod", duration=src.timeline.duration,
+                                            window_s=src.timeline.window_s, low_latency=False)
+                elif src.protocol in ("hls", "dash") and source_url:
+                    probed_tl = probe([source_url], hmap, probe_media=True, guess=False).timeline
+                    if probed_tl.kind != "unknown":
+                        if probed_tl.duration <= 0 and src.timeline.duration > 0:
+                            probed_tl = Timeline(
+                                kind=probed_tl.kind,
+                                duration=src.timeline.duration,
+                                window_s=probed_tl.window_s,
+                                low_latency=probed_tl.low_latency,
+                            )
+                        src.timeline = probed_tl
 
             # 3. Codec mismatch warning for video playback
             _vcodecs = {cast_r.vcodec} if (cast_r and cast_r.vcodec) else src.vcodecs
@@ -209,7 +222,7 @@ def cast_session(args, ip: str, caps: DeviceCaps, tv: str = "") -> Optional[Medi
                     protocol="pipe",
                     url=target,
                     auth=Auth(headers=dict(hmap)),
-                    timeline=Timeline(kind="vod" if (handed is not None and handed.is_vod) else "live"),
+                    timeline=Timeline(kind="vod" if ((handed is not None and handed.is_vod) or clock.start_offset > 0) else "unknown"),
                     resolver="pipe",
                 )
                 title = getattr(args, "title", "") or page_url or target

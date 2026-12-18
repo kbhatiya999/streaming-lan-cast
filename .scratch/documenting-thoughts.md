@@ -1301,3 +1301,64 @@ The owner was refused ("VPN is off"). `vpn_only` meant both "renderers never fet
 - #54 confirmed: the 01:27 cast loaded with vod=1, receiver BUFFERED, duration 1065.567.
 - The TV accepted QUEUE_INSERT, but supportedMediaCommands stayed 12303 (no QUEUE_NEXT 64 / PREV 128), so the hosted receiver offers no Next.
 - docs/receiver now sets those bits, but the TV runs the hosted receiver. Needs our own registered Cast app id (SLC_CAST_APP_ID), built from the hosted 1.58, not the local 1.47.
+
+## 56. Own Cast receiver for Next/Prev (2026-12-11, Claude)
+- Worktree `receiver-next` (from upstream/main, receiver 1.58): only change is options.supportedCommands + RX_VERSION '1.58-next'. Uncommitted, not pushed.
+- Don't carry over the QUEUE_INSERT interceptor from 14b6869: in 1.58 it would replace the local-address guard on queue requests.
+- The helper now takes the app id from config.ini [device] cast_app_id (SLC_CAST_APP_ID overrides). Daemon restart needed after changing it.
+
+## 57. Cast app registered (2026-12-11, Claude)
+- GitHub Pages on the fork serves receiver-next /docs. App ID 21697E39 ("Streaming LAN Cast Next"), unpublished.
+- Waiting: Hallway's Cast serial added as a test device (15 min, then power cycle).
+- Only then set config.ini cast_app_id = 21697E39 and restart the daemon: before that Hallway can't launch the app, and other Cast TVs never can unless added too.
+- 01:44: published as unlisted (no test device needed). The console only kept a Chrome sender URL on the app's own domain (receiver/sender.html).
+- config.ini not switched yet (a cast was running). Switch cast_app_id to 21697E39 together with a daemon restart.
+- 01:48: switched to 21697E39, Hallway refused the launch (RequestFailed) a few minutes after publishing; switched back to C4B6F8FF. Retry after a TV power cycle.
+- 01:51: after a TV power cycle (7 min after publishing) 21697E39 still refused; C4B6F8FF launched fine. config.ini stays on C4B6F8FF. Retry after 02:00, power-cycling again.
+- 02:02: 21697E39 opened on Hallway (~18 min after publishing). config.ini switched, daemon restarted. Next on the remote not yet tried.
+
+## 58. Next on the TV, seek from Google Home (2026-12-11, Claude)
+- Test on 21697E39: supportedMediaCommands 12495 (next/prev offered), Home app Next worked, no Next button on the TV.
+- Home app seek: the receiver's guard refused it (`SEEK@X:app-12!`). The helper never passed `others=1` to the worker, so the extension setting did nothing. Fixed in pipeline.py/server.py; the queue cast path in popup.js didn't send it either. Needs daemon restart + extension reload + the setting ticked.
+- receiver-next (uncommitted, 1.58-next2): assigns QUEUE_PREV/QUEUE_NEXT to the primary control slots. Untested on the TV.
+- 1.58-next2 on Hallway: no on-screen buttons; Google Home seek and next work. The remote's ChannelUp (33) reaches the page. receiver-next 1.58-next3 (uncommitted) maps Channel up/down to a queue jump.
+- 1.58-next3: ChannelUp reached the page (33!) but the page's own QueueUpdate did nothing, silently. next4 sends {type:'qjump'} to the helper, which does the jump (drivers/cast.py).
+- Channel Up confirmed on Hallway. Long-video remote seek was too slow: next5 (uncommitted) uses bigger length-scaled steps for recordings.
+
+## 59. Video restarted after far remote seeks (2026-12-11, Claude)
+- Log: six SEEKs in one hold, then `playhead jumped back 62.7s -> 0.3s`; pacer held the seek reads 8 s ("390.3s is 327.0s ahead of playback (63.3s)").
+- Fix: file_vod treats an open-ended read past the window as a seek (clock.seek); cast.py reports only new positions to the clock; receiver next6 seeks once on key release.
+- The reset to 0 itself is inferred, not reproduced.
+
+## 60. Popup preview failed on picture-wrapped HLS segments (2026-12-11, Claude)
+- ffmpeg preview remux fails ("Invalid data"), the popup then plays the rewritten playlist, and /stream relayed the segments with their PNG header (ts@70).
+- Fix: /stream strips it on whole-file requests (control/server.py). Needs a daemon restart; not yet tried in the popup.
+
+## 61. HLS queue items did not play on the Quest (4XVR) (2026-12-11, Claude)
+- /media/N/stream.mp4 relayed the site's playlist (renderer would fetch the CDN itself, pictures still in front); combined.ts fed ffmpeg the same URL and would fill white slate.
+- Fix: HLS items are served as one MPEG-TS built from this server's unwrapped segments; hseg strips the picture; an abandoned TS run now stops. Verified with local wrapped segments + real ffmpeg (start and seek decode clean). Not yet tried on the Quest.
+
+## 62. Quality in playlists (2026-12-11, Claude)
+- servers/queue_quality.py reads each HLS item size from its first segment; shown as [1080p] in DLNA titles and as the popup badge. Probe of the live queue labelled 8/8. Needs daemon restart + extension reload.
+
+## 63. Fast seeking on the Quest (2026-12-11, Claude)
+- Before: each seek ran ffmpeg, which fetched hseg 0,1 before the target; ~13 s for one headset seek.
+- servers/hls_direct_ts.py passes the TS segments through (offset -> time -> segment). Measured on queue item 8: first bytes 0.3-1.0 s, PTS matches. Combined queue entry still uses ffmpeg. Not yet tried on the headset.
+
+## 64. Quest looped after seek (2026-12-11, Claude)
+- First hls_direct restarted a segment from its beginning on every reconnect. Now a fixed byte layout: packets spread evenly over a duration-sized slot. ffmpeg -ss over HTTP: 0.8-8.5 s, 45 s playback no backward jumps, reconnects byte-identical. Not yet tried on the headset.
+
+## 65. Playlist played a trailer after reopen (2026-12-11, Claude)
+- Expired link -> fallback took any answering candidate or the logged-out page scrape (vrporn gives free_4k.mp4) and saved it. Also: error page parsed as segments; page refresh always raised TypeError.
+- Fix: replacements must match the saved length (servers/same_video.py); popup refreshes expired links when the page is reopened. Needs daemon restart + extension reload.
+
+## 66. One video picker for card, list, queue, cast and preview
+- extension/picker.js is the only chooser: player quality list, then non-preview requests, then the page's <video>; a preview only when nothing else, flagged as trailer.
+- The list saves what the card picked and does not overwrite a full video with a trailer.
+- Add-to-queue never got a length before (read `pm.duration`, the field is `d`).
+
+## 67. Playlist auto-save, backup, link renewal
+- background.js saves the queue into the playlist it came from, else a new "Auto-saved …"; emptying the queue keeps the saved copy.
+- Reopening a queued video's page renews its link (same file name and length). "Open all pages" opens them in background tabs.
+- Backup button = all playlists in one JSON without cookies; Import restores. Saved playlists now keep quality/res/ladder (helper restart needed).
+- Checked with stubbed browser APIs only, not in the real extension.

@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .codecs import codec_label
 
-PROTOCOLS = ("hls", "dash", "file", "pipe")
+PROTOCOLS = ("hls", "dash", "file", "pipe", "screen")
 
 
 @dataclass
@@ -75,6 +75,34 @@ class Auth:
     encryption: str = ""             # "" | "aes-128" | "drm"
 
 
+_UNSERIALIZABLE = object()
+
+
+def _json_safe(val: Any) -> Any:
+    """Recursively keep only JSON-serializable primitives/containers, dropping callables/objects."""
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, dict):
+        out: Dict[str, Any] = {}
+        for k, v in val.items():
+            if callable(v):
+                continue
+            sv = _json_safe(v)
+            if sv is not _UNSERIALIZABLE:
+                out[str(k)] = sv
+        return out
+    if isinstance(val, (list, tuple)):
+        out_l: List[Any] = []
+        for x in val:
+            if callable(x):
+                continue
+            sx = _json_safe(x)
+            if sx is not _UNSERIALIZABLE:
+                out_l.append(sx)
+        return out_l
+    return _UNSERIALIZABLE
+
+
 @dataclass
 class Source:
     """One presentation of the media, as found by a resolver or the probe."""
@@ -129,7 +157,7 @@ class Source:
 
     def to_dict(self) -> Dict[str, Any]:
         """JSON-safe form (hooks dropped), for the daemon -> worker handoff and the log."""
-        return {
+        d: Dict[str, Any] = {
             "protocol": self.protocol, "url": self.url, "resolver": self.resolver, "title": self.title,
             "renditions": [r.__dict__.copy() for r in self.renditions],
             "timeline": self.timeline.__dict__.copy(), "auth": self.auth.__dict__.copy(),
@@ -137,9 +165,15 @@ class Source:
             "pipe_cmd": list(self.pipe_cmd), "castable": self.castable, "reason": self.reason,
             "playing_url": self.playing_url,
         }
+        if self.extras:
+            safe_ex = _json_safe(self.extras)
+            if isinstance(safe_ex, dict) and safe_ex:
+                d["extras"] = safe_ex
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "Source":
+        raw_ex = d.get("extras")
         return cls(
             protocol=d.get("protocol", "hls"), url=d.get("url", ""), resolver=d.get("resolver", "generic"),
             title=d.get("title", ""),
@@ -149,6 +183,7 @@ class Source:
             dvr_urls=list(d.get("dvr_urls", [])), pipe_cmd=list(d.get("pipe_cmd", [])),
             castable=d.get("castable", True), reason=d.get("reason", ""),
             playing_url=d.get("playing_url", ""),
+            extras=dict(raw_ex) if isinstance(raw_ex, dict) else {},
         )
 
     def describe(self) -> str:

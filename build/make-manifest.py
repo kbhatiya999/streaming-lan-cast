@@ -19,7 +19,7 @@ target, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
 manifest = json.load(open(src, encoding="utf-8"))
 
 if target == "firefox":
-    manifest["background"] = {"scripts": ["browser-polyfill.js", "background.js"]}
+    manifest["background"] = {"scripts": ["browser-polyfill.js", "picker.js", "background.js"]}
 elif target == "chrome":
     manifest["background"] = {"service_worker": "background.js"}
     manifest.pop("browser_specific_settings", None)
@@ -27,8 +27,9 @@ elif target == "chrome":
     manifest.pop("sidebar_action", None)
     manifest["side_panel"] = {"default_path": "popup.html"}
     perms = manifest.setdefault("permissions", [])
-    if "sidePanel" not in perms:
-        perms.append("sidePanel")
+    for p in ("sidePanel", "tabCapture"):
+        if p not in perms:
+            perms.append(p)
     manifest["minimum_chrome_version"] = "116"   # sidePanel.open() from a click
 else:
     sys.exit(f"unknown target: {target!r} (expected 'firefox' or 'chrome')")

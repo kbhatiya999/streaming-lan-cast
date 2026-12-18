@@ -1,0 +1,136 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Tab / Screen Capture — Streaming LAN Cast</title>
+  <style>
+    :root {
+      --bg:#111318; --card:#1a1d24; --border:#262b36; --fg:#e5e7eb;
+      --muted:#9ca3af; --accent:#3b82f6; --accent-fg:#fff; --danger:#ef4444;
+      --ok:#22c55e; --warn:#f59e0b; --ghost:#232733;
+    }
+    * { box-sizing:border-box; }
+    body {
+      margin:0; padding:10px 12px; background:var(--bg); color:var(--fg);
+      font:12px/1.35 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+    }
+    .hdr { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+    .title { font-size:14px; font-weight:700; display:flex; align-items:center; gap:6px; }
+    .pill {
+      font-size:10.5px; font-weight:700; padding:2px 8px; border-radius:999px;
+      border:1px solid var(--border); background:var(--ghost); color:var(--muted);
+    }
+    .pill.live { background:rgba(34,197,94,0.16); color:#4ade80; border-color:rgba(34,197,94,0.4); }
+    .pill.warn { background:rgba(245,158,11,0.15); color:#fbbf24; border-color:rgba(245,158,11,0.4); }
+    .pill.err { background:rgba(239,68,68,0.16); color:#f87171; border-color:rgba(239,68,68,0.4); }
+    .card {
+      background:var(--card); border:1px solid var(--border); border-radius:8px;
+      padding:8px 10px; margin-bottom:8px;
+    }
+    .kv { display:flex; justify-content:space-between; gap:8px; font-size:11.5px; margin:2px 0; }
+    .kv .k { color:var(--muted); white-space:nowrap; }
+    .kv .v { font-weight:600; text-align:right; word-break:break-word; max-width:300px; }
+    .note { font-size:11px; color:var(--muted); margin-top:4px; line-height:1.3; }
+    .note.warn { color:#fbbf24; }
+    .note.ok { color:#4ade80; }
+    .field { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11.5px; }
+    .field label { color:var(--muted); font-weight:600; }
+    select {
+      flex:1; max-width:310px; background:var(--bg); color:var(--fg);
+      border:1px solid var(--border); border-radius:6px; padding:5px 8px; font-size:11.5px;
+    }
+    .checks-row { display:flex; gap:12px; margin-top:6px; flex-wrap:wrap; }
+    .opt-row {
+      display:flex; align-items:center; gap:5px; cursor:pointer;
+      user-select:none; font-size:11.5px; color:var(--fg);
+    }
+    .opt-row input { accent-color:var(--accent); margin:0; }
+    .btns { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+    button {
+      border:none; border-radius:7px; padding:8px 10px; font-size:12px; font-weight:600;
+      cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px;
+      transition:opacity .15s ease;
+    }
+    button:disabled { opacity:0.45; cursor:not-allowed; }
+    .btn-primary { background:var(--accent); color:var(--accent-fg); }
+    .btn-secondary { background:var(--ghost); color:var(--fg); border:1px solid var(--border); }
+    .btn-danger { background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.45); }
+    .status-box {
+      padding:6px 9px; border-radius:7px; background:var(--bg); border:1px solid var(--border);
+      font-size:11.5px; min-height:28px; display:flex; align-items:center;
+    }
+    details.help-box {
+      margin-top:8px; background:var(--card); border:1px solid var(--border); border-radius:8px;
+      padding:6px 10px; font-size:11px; color:var(--muted);
+    }
+    details.help-box summary {
+      cursor:pointer; font-weight:600; color:var(--fg); user-select:none;
+    }
+    details.help-box ul { margin:6px 0 2px; padding-left:16px; line-height:1.45; }
+    details.help-box code {
+      background:var(--bg); padding:1px 4px; border-radius:4px; color:var(--fg); font-size:11px;
+    }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="title"><span>🎬</span><span>Video Capture</span></div>
+    <span id="stateBadge" class="pill">Ready</span>
+  </div>
+
+  <div class="card">
+    <div class="kv"><span class="k">Target</span><span id="devVal" class="v">—</span></div>
+    <div class="kv"><span class="k">Page</span><span id="titleVal" class="v">—</span></div>
+    <div class="kv"><span class="k">Video</span><span id="probeVal" class="v">Checking…</span></div>
+    <div class="kv"><span class="k">Capture</span><span id="streamVal" class="v">—</span></div>
+    <div class="kv"><span class="k">Captured</span><span id="bytesVal" class="v">0 MB</span></div>
+    <div class="kv"><span class="k">Expected Time</span><span id="progressVal" class="v">0:00 (Start)</span></div>
+    <div class="kv"><span class="k">Video Actual</span><span id="actualTimeVal" class="v">—</span></div>
+    <div id="probeNote" class="note"></div>
+  </div>
+
+  <div class="card">
+    <div class="field">
+      <label for="stratSelect">Method</label>
+      <select id="stratSelect">
+        <option id="stratDirectOpt" value="direct">⚡ Direct &lt;video&gt; (Non-DRM)</option>
+        <option id="stratTabOpt" value="tab">🎬 Tab Container (Bitmovin / DRM + Audio)</option>
+        <option id="stratDisplayOpt" value="display">🖥 Screen / Tab Picker</option>
+      </select>
+    </div>
+    <div class="checks-row">
+      <label class="opt-row">
+        <input type="checkbox" id="surgicalCheck" />
+        <span>Video-Only Container</span>
+      </label>
+      <label class="opt-row">
+        <input type="checkbox" id="hideCursorCheck" checked />
+        <span>Hide Cursor</span>
+      </label>
+    </div>
+  </div>
+
+  <div id="statusBox" class="status-box">Ready. Click Play in Extension to start background capture.</div>
+
+  <div class="btns">
+    <button id="extPlayBtn" type="button" class="btn-primary">▶ Play in Extension (Background)</button>
+    <button id="startBtn" type="button" class="btn-secondary" hidden>📡 Cast to Device</button>
+    <button id="clearProgressBtn" type="button" class="btn-secondary" hidden>↺ Reset to 0:00</button>
+    <button id="stopBtn" type="button" class="btn-danger" hidden>■ Stop Capture</button>
+  </div>
+
+  <details class="help-box">
+    <summary>Quick Guide &amp; One-Time Autoplay Setup</summary>
+    <ul>
+      <li><strong>Start:</strong> Click <strong>▶ Play in Extension (Background)</strong>. Capture isolates only the <code>&lt;video&gt;</code>, hides the cursor, and records in the background.</li>
+      <li><strong>Pause &amp; Seek:</strong> Use the player's own scrubber in the side panel to seek anywhere already captured; background recording keeps running.</li>
+      <li><strong>If video starts muted after refresh:</strong> Chrome blocks unmuted autoplay until you click once on the video tab.</li>
+      <li><strong>One-Time Setup (Autoplay with Audio):</strong> Open <code>chrome://settings/content/sound</code> → <em>Allowed to play sound</em> → Add <code id="siteOriginTxt">this site</code>.</li>
+    </ul>
+  </details>
+
+  <script src="browser-polyfill.js"></script>
+  <script src="constants.js"></script>
+  <script src="capture.js"></script>
+</body>
+</html>

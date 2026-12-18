@@ -1,0 +1,9 @@
+# Project tasks. The same ones are buttons in Tilt (see Tiltfile).
+
+[tasks.token]
+description = "Copy the helper's pairing token to the clipboard (not printed)"
+run = 'tr -d "\n" < "$HOME/.streaming-lan-cast/token" | pbcopy && echo "Token copied to the clipboard."'
+
+[tasks.setup]
+description = "Set up this project's dev tools: register chrome-devtools-mcp with Claude Code"
+run = "claude mcp get chrome-devtools >/dev/null 2>&1 || claude mcp add chrome-devtools -- npx -y chrome-devtools-mcp@latest"

@@ -40,10 +40,22 @@ class TestCastPipeline(unittest.TestCase):
                 stage.process(ctx)
             self.assertEqual(cm.exception.reason, "unresponsive")
 
+    def test_other_devices_setting_reaches_the_cast_process(self):
+        for asked, expected in ((["1"], True), ([""], False)):
+            last_src = {}
+            spawned = self._run_pipeline({"others": asked}, last_src=last_src)
+            self.assertEqual("--others" in spawned, expected)
+            self.assertEqual(last_src["others"], expected)
+
     def test_pipeline_execution_flow(self):
+        self._run_pipeline({})
+
+    def _run_pipeline(self, extra_request, **ctx_kw):
         ctx = CastContext(
-            request={"url": ["https://example.com/video.m3u8"], "media": ["https://example.com/video.m3u8"], "quality": ["best"]},
+            request={"url": ["https://example.com/video.m3u8"], "media": ["https://example.com/video.m3u8"], "quality": ["best"],
+                     **extra_request},
             state_mgr=mock.MagicMock(),
+            **ctx_kw,
         )
         with mock.patch("helper.streaming_lan_cast.control.pipeline.spawn_proxy") as mock_spawn, \
              mock.patch("helper.streaming_lan_cast.control.pipeline.create_player", return_value=mock.MagicMock()), \
@@ -60,6 +72,7 @@ class TestCastPipeline(unittest.TestCase):
             pipeline.execute(ctx)
             self.assertTrue(mock_spawn.called)
             self.assertEqual(ctx.media, "https://example.com/video.m3u8")
+            return mock_spawn.call_args.args[0]
 
 
 if __name__ == "__main__":

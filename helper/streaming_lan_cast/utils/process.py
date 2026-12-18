@@ -1,6 +1,7 @@
 """Process management, PID file tracking, and CLI binary discovery."""
 
 import atexit
+import glob
 import logging
 import os
 import shutil
@@ -150,8 +151,57 @@ def _keep_awake(why):
     return PLATFORM.prevent_system_sleep(why)
 
 
+def _runtime_bin_dirs() -> List[str]:
+    """Candidate tool directories (JS runtimes for yt-dlp, homebrew, mise, nvm) missing under launchd."""
+    home = os.path.expanduser("~")
+    cands = [
+        os.path.join(home, ".local", "share", "mise", "installs", "node", "latest", "bin"),
+        *sorted(glob.glob(os.path.join(home, ".local", "share", "mise", "installs", "node", "*", "bin")), reverse=True),
+        *sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin")), reverse=True),
+        os.path.join(home, ".deno", "bin"),
+        os.path.join(home, ".bun", "bin"),
+        os.path.join(home, ".local", "share", "mise", "shims"),
+        os.path.join(home, ".local", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    seen = set()
+    out = []
+    for d in cands:
+        if d and d not in seen and os.path.isdir(d):
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def ensure_runtime_path() -> str:
+    """Ensure node/deno/homebrew tool dirs are in os.environ['PATH'] (needed when launchd spawns daemon)."""
+    cur = os.environ.get("PATH") or ""
+    parts = [p for p in cur.split(os.pathsep) if p]
+    present = set(parts)
+    added = [d for d in _runtime_bin_dirs() if d not in present]
+    if added:
+        new_path = os.pathsep.join(added + parts)
+        os.environ["PATH"] = new_path
+        return new_path
+    return cur
+
+
+def _ytdlp_env(base_env: Optional[dict] = None) -> dict:
+    """Build subprocess environment with JS runtime directories in PATH for yt-dlp EJS challenges."""
+    env = dict(os.environ if base_env is None else base_env)
+    cur = env.get("PATH") or ""
+    parts = [p for p in cur.split(os.pathsep) if p]
+    present = set(parts)
+    added = [d for d in _runtime_bin_dirs() if d not in present]
+    if added:
+        env["PATH"] = os.pathsep.join(added + parts)
+    return env
+
+
 def _ytdlp_cmd():
-    """Find yt-dlp executable prefix."""
+    """Find yt-dlp executable prefix (also ensuring JS runtimes on PATH)."""
+    ensure_runtime_path()
     override = os.environ.get("SLC_YTDLP")
     if override and os.path.exists(override):
         return [override]

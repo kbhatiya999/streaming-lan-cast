@@ -13,6 +13,7 @@ from ..core.pacer import NullPacer, PacerBase
 from ..utils import log
 from ..utils.network import normalize_media_url
 from .fetch import FetchClient
+from .same_video import same_video
 
 
 def make_file_vod_handler(
@@ -133,6 +134,8 @@ def make_file_vod_handler(
                 if deob != u and deob not in urls_to_try:
                     urls_to_try.append(deob)
         for u in urls_to_try:
+            if not same_video(u, entry["url"], entry["duration"], entry["headers"]):
+                continue
             try:
                 r = entry["client"].fetch(u, range_header="bytes=0-0")
                 if r is None:
@@ -295,9 +298,21 @@ def make_file_vod_handler(
                 self.end_headers()
 
                 if not head:
+                    if a and not b:
+                        self._follow_seek(entry, start)
                     self._stream_slices(entry, start, end)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
+
+        def _follow_seek(self, entry, start):
+            # An open-ended read from past the window is the renderer seeking. Its position report
+            # comes seconds later, and until then the pacer would hold back the very read the seek
+            # is waiting on.
+            clock = getattr(pacer, "clock", None)
+            rate = _rate(entry)
+            if clock is not None and rate > 0 and pacer.would_wait(start / rate):
+                log(f"file_vod [track {entry['idx']}]: seek to {start / rate:.0f}s; moving the pacer there")
+                clock.seek(start / rate)
 
         def _stream_slices(self, entry, start, end):
             pos = start
@@ -334,7 +349,8 @@ def make_file_vod_handler(
                         if deob_cur != entry["url"] and deob_cur not in all_alts:
                             all_alts.insert(0, deob_cur)
                     for alt_u in all_alts:
-                        if alt_u and alt_u != entry["url"]:
+                        if alt_u and alt_u != entry["url"] and same_video(
+                                alt_u, entry["url"], entry["duration"], entry["headers"]):
                             try:
                                 alt_up = entry["client"].fetch(
                                     alt_u,

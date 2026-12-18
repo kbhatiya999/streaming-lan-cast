@@ -8,7 +8,7 @@ import time
 import urllib.parse
 from uuid import UUID
 
-from ..config import PLAYLIST_FILE, PROXY_CTL_FILE, _PROXY_STATS, _SEG_SERVED
+from ..config import PLAYLIST_FILE, PROXY_CTL_FILE, _CAST_RECEIVER_APP, _PROXY_STATS, _SEG_SERVED
 from ..core.session import MediaSession
 from ..core.session_record import OutcomeClassifier, write_session
 from ..utils import (
@@ -38,11 +38,10 @@ def _cast_connect(host, port, uuid, model, name, timeout=15):
     return cc
 
 
-# The Cast receiver app id: our branded receiver by default, overridable via SLC_CAST_APP_ID (e.g.
+# The Cast receiver app id comes from config (config.ini cast_app_id or SLC_CAST_APP_ID, e.g.
 # CC1AD845 for Google's Default Media Receiver). Quitting it returns the device to its home screen,
 # BUT calling quit on a device that's already idle spuriously RELAUNCHES it (showing the receiver
 # splash), so every quit below is guarded by checking this is still the running app.
-_CAST_RECEIVER_APP = os.environ.get("SLC_CAST_APP_ID", "C4B6F8FF")
 
 
 def cast_quit(host, port, uuid, model, name):
@@ -277,11 +276,15 @@ class CastDriver:
                 super().__init__("urn:x-cast:slc")
                 self.last = {}
                 self.last_at = 0.0
+                self.jump = 0       # +1 / -1: the TV remote asked for the next / previous track
 
             def receive_message(self, _message, data):
                 if isinstance(data, dict) and data.get("type") == "status":
                     self.last = data
                     self.last_at = time.time()
+                    return True
+                if isinstance(data, dict) and data.get("type") == "qjump":
+                    self.jump = 1 if data.get("dir") == 1 else -1
                     return True
                 if isinstance(data, dict) and data.get("type") == "tjump":
                     log(f"cast: playhead jumped back {data.get('from')}s -> {data.get('to')}s")
@@ -439,13 +442,8 @@ class CastDriver:
 
         extra = session.extra or {}
         yt_ff = extra.get("yt_ff")
-        yt_dl = extra.get("yt_dl")
         yt_dir = extra.get("yt_dir")
-        yt_fname = extra.get("yt_fname", "full.mp4")
         yt_vod_reloaded = (yt_ff is None) or (yt_ff.poll() is not None)
-        yt_switch_at = 0.0
-        yt_pos_at_switch = 0.0
-        yt_file_failed = False
         tc_dur = extra.get("tc_dur")
 
         stream_type = "BUFFERED" if session.is_vod else "LIVE"
@@ -458,6 +456,7 @@ class CastDriver:
 
         classifier = OutcomeClassifier(is_blind=False, load_time=last_load_at)
         last_session_update = 0.0
+        clock_heard = None
         last_tv_cid = str(getattr(getattr(self.mc, "status", None), "content_id", None) or "")
         finished_since = 0.0
         try:
@@ -660,7 +659,10 @@ class CastDriver:
                         cur_t = float(getattr(getattr(self.mc, "status", None), "current_time", 0.0) or 0.0)
                     except (TypeError, ValueError):
                         cur_t = 0.0
-                if cur_t > 0.0 and hasattr(session, "clock") and session.clock is not None:
+                # only a new report moves the clock: an old one repeated would undo a seek
+                heard = (getattr(self.slc, "last_at", None), cur_t)
+                if cur_t > 0.0 and heard != clock_heard and getattr(session, "clock", None) is not None:
+                    clock_heard = heard
                     session.clock.report(cur_t)
                 cur_stalls = int((self.slc.last.get("stalls") if self.slc and self.slc.last else 0) or 0)
                 if cur_stalls > last_stalls:
@@ -722,12 +724,9 @@ class CastDriver:
                     if t > 0:
                         seen_t = (t, cur_src)
     
-                # Full-seek hand-off: local file landed or remux finished
+                # Full-seek hand-off: remux finished
                 if not yt_vod_reloaded and tc_dur is None and yt_dir:
-                    file_ready = (not yt_file_failed and yt_dl is not None and yt_dl.poll() == 0
-                                  and os.path.exists(os.path.join(yt_dir, yt_fname)))
-                    hls_done = yt_ff is not None and yt_ff.poll() == 0
-                    if file_ready or hls_done:
+                    if yt_ff is not None and yt_ff.poll() == 0:
                         yt_vod_reloaded = True
                         pos = 0.0
                         try:
@@ -736,44 +735,13 @@ class CastDriver:
                             pos = float(self.mc.status.current_time or 0)
                         except Exception:
                             pass
-                        ip = lan_ip(self.tv)
-                        port = getattr(args, "port", 8088) if args else 8088
-                        nurl = f"http://{ip}:{port}/{yt_fname}?vod=1" if file_ready else hls_url
-                        nct = (("video/webm" if yt_fname.endswith(".webm") else "video/mp4")
-                               if file_ready else "application/x-mpegurl")
                         try:
-                            _play(nurl, nct, title=title, stream_type="BUFFERED",
+                            _play(cur_url, "application/x-mpegurl", title=title, stream_type="BUFFERED",
                                   current_time=max(0.0, pos - 1))
                             last_load_at = time.monotonic()
-                            log(f"cast: {'full file landed' if file_ready else 'remux finished'} -> "
-                                f"reloading seekable at t={int(pos)}s")
-                            if file_ready:
-                                yt_switch_at = time.monotonic()
-                                yt_pos_at_switch = pos
+                            log(f"cast: remux finished -> reloading seekable at t={int(pos)}s")
                         except Exception as e:
                             log(f"cast: seekable reload failed: {type(e).__name__}: {str(e)[:60]}")
-    
-                if yt_switch_at and not yt_file_failed:
-                    e = self.slc.last.get("err") if self.slc and self.slc.last else None
-                    dt = time.monotonic() - yt_switch_at
-                    bad = (e and e.startswith("shaka/") and dt > 4) or (st == "idle" and dt > 12)
-                    if bad:
-                        yt_file_failed = True
-                        yt_dl = None
-                        yt_vod_reloaded = False
-                        yt_switch_at = 0.0
-                        try:
-                            _play(cur_url, cur_mime, title=title,
-                                  stream_type="BUFFERED", current_time=max(0.0, yt_pos_at_switch - 1))
-                            last_load_at = time.monotonic()
-                            log(f"cast: downloaded file failed ({e or st}); back to stream remux")
-                        except Exception as ex:
-                            log(f"cast: fallback reload failed: {ex}")
-                    elif dt > 25:
-                        yt_switch_at = 0.0
-                        if yt_ff is not None and yt_ff.poll() is None:
-                            yt_ff.terminate()
-                        log("cast: seekable file confirmed")
     
                 err = self.slc.last.get("err") if self.slc and self.slc.last else None
                 if err and err != last_err:
@@ -882,6 +850,20 @@ class CastDriver:
                         except Exception as e:
                             log(f"cast: track switch failed: {e}")
                         continue
+
+                jump = getattr(self.slc, "jump", 0)
+                if isinstance(jump, int) and jump:
+                    self.slc.jump = 0
+                    self._reload_playlist_items(session, args)
+                    t_idx = self.current_track + jump
+                    if 0 <= t_idx < len(self.playlist_items):
+                        log(f"cast: TV remote asked for track #{t_idx + 1}")
+                        try:
+                            _load_track(t_idx)
+                        except Exception as e:
+                            log(f"cast: track switch failed: {e}")
+                        continue
+                    log(f"cast: TV remote asked for track #{t_idx + 1}; the queue has {len(self.playlist_items)}")
 
                 # Auto-advance playlist when Chromecast finishes the current track
                 idle_reason = None

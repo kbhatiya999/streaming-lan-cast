@@ -160,7 +160,7 @@
     "message": "Can't cast this tab."
   },
   "errDrm": {
-    "message": "This stream is DRM-protected, so it can't be cast."
+    "message": "This stream is DRM-protected. Try 'Cast Tab / Screen' below instead."
   },
   "errStreamUnavailable": {
     "message": "Couldn't open this stream. It may be offline, region-locked, or unsupported."
@@ -533,5 +533,8 @@
   },
   "reloadingExt": {
     "message": "Reloading extension..."
+  },
+  "screenCastLabel": {
+    "message": "Switch to Screen / Tab Cast (Unblocked)"
   }
 }

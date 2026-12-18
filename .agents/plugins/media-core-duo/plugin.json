@@ -1,0 +1,11 @@
+{
+  "name": "media-core-duo",
+  "displayName": "Media Core Critic & Implementer",
+  "version": "1.0.0",
+  "description": "Complementary first-principles media architecture critic and implementer duo for streaming-lan-cast: separates unbounded live streams from bounded VOD/ended-live source types and rejects band-aid workarounds.",
+  "suggestedPrompts": [
+    "Audit our Play-in-Extension and casting pipeline with media-core-critic: why does a YouTube VOD still render a pipe buffer (0:17 / 0:22) plus an external seekbar below the video?",
+    "Use media-core-implementer (consulting media-core-critic) to redesign Play-in-Extension so VODs use native MSE/DASH/Range timelines without an external fake seekbar.",
+    "Ask media-core-critic whether any current core abstractions in core/source.py, strategies/, or control/server.py should be unmade and replaced rather than patched."
+  ]
+}

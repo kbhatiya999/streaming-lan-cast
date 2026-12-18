@@ -468,14 +468,30 @@ class TestControlServerPlaylistsAndStream(unittest.TestCase):
             self.assertEqual(hdrs.get("Content-Range"), "bytes 0-4/11")
             self.assertEqual(body, b"hello")
 
-    def test_stream_resolves_tab_page_and_remuxes_hls_preview(self):
-        # 1. Tab page URL (e.g. YouTube/Kick/Twitch) resolved via ResolverRegistry, preferring progressive MP4 on preview=1
+    def test_stream_strips_the_picture_in_front_of_a_segment(self):
+        png = (b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + bytes(17)
+               + bytes(4) + b"IEND" + bytes(4))
+        ts = (b"\x47" + bytes(187)) * 8
+
+        def mock_fetch(url, *args, **kwargs):
+            n = len(png) + len(ts)
+            return FetchResponse(206, {"Content-Type": "image/png", "Content-Range": f"bytes 0-{n - 1}/{n}"},
+                                 png + ts)
+
+        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch):
+            code, hdrs, body = self._req("/stream?url=" + urllib.parse.quote("https://cdn.example/seg0.image"))
+        self.assertEqual(code, 200)
+        self.assertEqual(body, ts)
+        self.assertEqual(hdrs.get("Content-Type"), "video/mp2t")
+        self.assertEqual(hdrs.get("Content-Length"), str(len(ts)))
+
+    def test_preview_plan_resolves_progressive_and_hls_vod_without_empty_moov(self):
+        # 1. Tab page URL resolved via ResolverRegistry -> progressive MP4 plan serves /preview/{sid}/media
         resolved_src = Source(
             protocol="hls",
             url="https://cdn.example/master.m3u8",
             auth=Auth(headers={"Referer": "https://www.youtube.com/"}),
             renditions=[
-                Rendition(url="https://cdn.example/dash_1080.mp4", height=1080, id="137", audio="separate", audio_url="https://cdn.example/audio.m4a"),
                 Rendition(url="https://cdn.example/prog_720.mp4", height=720, id="22", audio="muxed"),
             ],
             castable=True,
@@ -486,63 +502,190 @@ class TestControlServerPlaylistsAndStream(unittest.TestCase):
                 return FetchResponse(200, {"Content-Type": "video/mp4", "Content-Length": "9"}, b"MP4BYTES!")
             return FetchResponse(200, {"Content-Type": "text/html"}, b"<html>page</html>")
 
-        with patch("helper.streaming_lan_cast.resolvers.registry.ResolverRegistry.resolve", return_value=[resolved_src]) as m_res, \
+        with patch("helper.streaming_lan_cast.sites.youtube.inspect_youtube", return_value=None), \
+             patch("helper.streaming_lan_cast.resolvers.registry.ResolverRegistry.resolve", return_value=[resolved_src]) as m_res, \
              patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch_resolved):
             code, hdrs, body = self._req(
-                "/stream?preview=1&url=" + urllib.parse.quote("https://www.youtube.com/watch?v=abc123")
+                "/preview/plan",
+                method="POST",
+                json_body={"url": "https://www.youtube.com/watch?v=abc123", "page_url": "https://www.youtube.com/watch?v=abc123"},
             )
             self.assertTrue(m_res.called)
             self.assertEqual(code, 200)
-            self.assertEqual(hdrs.get("Content-Type"), "video/mp4")
-            self.assertEqual(body, b"MP4BYTES!")
+            plan = json.loads(body.decode("utf-8"))
+            self.assertEqual(plan["mode"], "progressive")
+            self.assertEqual(plan["timeline_kind"], "vod")
+            self.assertTrue(plan["media_url"].startswith(f"/preview/{plan['sid']}/media"))
 
-        # 2. HLS-only stream with preview=1 remuxes via ffmpeg to video/mp4
-        fake_proc = MagicMock()
-        fake_proc.poll.return_value = None
-        fake_proc.stdout = io.BytesIO(b"ftypmp42moofmdat" * 10)
-        fake_proc.stderr = io.BytesIO(b"")
+            m_code, m_hdrs, m_body = self._req(plan["media_url"])
+            self.assertEqual(m_code, 200)
+            self.assertEqual(m_hdrs.get("Content-Type"), "video/mp4")
+            self.assertEqual(m_body, b"MP4BYTES!")
 
-        def mock_fetch_m3u8(url, *args, **kwargs):
-            return FetchResponse(200, {"Content-Type": "application/vnd.apple.mpegurl"}, b"#EXTM3U\n#EXTINF:4,\nseg0.ts\n")
+            # Closing preview session releases it
+            c_code, _, _ = self._req(f"/preview/{plan['sid']}/close", method="POST", json_body={})
+            self.assertEqual(c_code, 200)
+            g_code, _, _ = self._req(plan["media_url"])
+            self.assertEqual(g_code, 404)
 
-        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch_m3u8), \
-             patch("helper.streaming_lan_cast.control.server._ffmpeg_bin", return_value="/usr/bin/ffmpeg"), \
-             patch("subprocess.Popen", return_value=fake_proc) as m_popen:
-            code, hdrs, body = self._req(
-                "/stream?preview=1&url=" + urllib.parse.quote("https://cdn.example/stream/master.m3u8")
+        # 2. HLS fMP4 VOD playlist plans as mse_hls_fmp4 with init_url + per-segment list (no ffmpeg empty_moov)
+        fmp4_m3u8 = (
+            b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n"
+            b"#EXT-X-MAP:URI=\"init.mp4\"\n"
+            b"#EXTINF:6.0,\nseg0.m4s\n#EXTINF:6.0,\nseg1.m4s\n#EXT-X-ENDLIST\n"
+        )
+        # Minimal valid init box containing moov -> trak -> tkhd/mdhd/hdlr/stsd (avc1)
+        avcc = b"\x00\x00\x00\x0c" + b"avcC" + bytes([1, 0x4D, 0x40, 0x1F])
+        avc1 = (8 + 78 + len(avcc)).to_bytes(4, "big") + b"avc1" + bytes(78) + avcc
+        stsd = (16 + len(avc1)).to_bytes(4, "big") + b"stsd" + bytes(4) + (1).to_bytes(4, "big") + avc1
+        stbl = (8 + len(stsd)).to_bytes(4, "big") + b"stbl" + stsd
+        minf = (8 + len(stbl)).to_bytes(4, "big") + b"minf" + stbl
+        hdlr = (8 + 16).to_bytes(4, "big") + b"hdlr" + bytes(8) + b"vide" + bytes(4)
+        mdhd = (8 + 24).to_bytes(4, "big") + b"mdhd" + bytes(12) + (90000).to_bytes(4, "big") + bytes(8)
+        mdia = (8 + len(mdhd) + len(hdlr) + len(minf)).to_bytes(4, "big") + b"mdia" + mdhd + hdlr + minf
+        tkhd = (8 + 24).to_bytes(4, "big") + b"tkhd" + bytes(12) + (1).to_bytes(4, "big") + bytes(8)
+        trak = (8 + len(tkhd) + len(mdia)).to_bytes(4, "big") + b"trak" + tkhd + mdia
+        init_fmp4 = (20).to_bytes(4, "big") + b"ftypmp42" + bytes(8) + (8 + len(trak)).to_bytes(4, "big") + b"moov" + trak
+
+        def mock_fetch_fmp4_hls(url, *args, **kwargs):
+            if url.endswith("master.m3u8"):
+                return FetchResponse(200, {"Content-Type": "application/vnd.apple.mpegurl"}, fmp4_m3u8)
+            if url.endswith("init.mp4"):
+                return FetchResponse(200, {"Content-Type": "video/mp4"}, init_fmp4)
+            return FetchResponse(200, {"Content-Type": "video/mp4"}, b"\x00\x00\x00\x10moof\x00\x00\x00\x08mdat")
+
+        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch_fmp4_hls):
+            code, _, body = self._req(
+                "/preview/plan",
+                method="POST",
+                json_body={"url": "https://cdn.example/stream/master.m3u8"},
             )
             self.assertEqual(code, 200)
-            self.assertEqual(hdrs.get("Content-Type"), "video/mp4")
-            self.assertTrue(body.startswith(b"ftypmp42"))
-            self.assertTrue(m_popen.called)
+            plan = json.loads(body.decode("utf-8"))
+            self.assertEqual(plan["mode"], "mse_hls_fmp4")
+            self.assertEqual(plan["timeline_kind"], "vod")
+            self.assertEqual(plan["duration"], 12.0)
+            self.assertEqual(len(plan["tracks"]), 1)
+            self.assertEqual(plan["tracks"][0]["id"], "av")
+            self.assertTrue(plan["tracks"][0]["init_urls"]["0"].startswith(f"/preview/{plan['sid']}/init/av/0"))
+            self.assertIn("{index}", plan["tracks"][0]["seg_url_template"])
+            self.assertEqual(len(plan["tracks"][0]["segments"]), 2)
+            self.assertIn("avc1.4d401f", plan["tracks"][0]["mime"])
 
-        # 3. Without ffmpeg, HLS playlist rewrites relative URIs through /stream
-        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch_m3u8), \
-             patch("helper.streaming_lan_cast.control.server._ffmpeg_bin", return_value=""):
-            code, hdrs, body = self._req(
+            # /stream?preview=1 must refuse to stream bounded MSE VOD through an unseekable pipe
+            s_code, s_hdrs, _ = self._req(
                 "/stream?preview=1&url=" + urllib.parse.quote("https://cdn.example/stream/master.m3u8")
             )
-            self.assertEqual(code, 200)
-            text = body.decode("utf-8")
-            self.assertIn("/stream?", text)
-            self.assertIn("seg0.ts", urllib.parse.unquote(text))
+            self.assertEqual(s_code, 409)
+            self.assertEqual(s_hdrs.get("X-Slc-Reason"), "mse_required")
 
     def test_extension_tab_playback_guards_in_popup_js(self):
-        popup_js_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "extension",
-            "popup.js",
-        )
-        with open(popup_js_path, "r", encoding="utf-8") as f:
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root_dir, "extension", "popup.js"), "r", encoding="utf-8") as f:
             src = f.read()
+        with open(os.path.join(root_dir, "extension", "mse-player.js"), "r", encoding="utf-8") as mf:
+            mse_src = mf.read()
         self.assertIn("function pickPlayableExtensionUrl", src)
         self.assertIn("function resetDetectedState", src)
-        self.assertIn('q.set("preview", "1")', src)
-        self.assertIn("async function buildExtensionPreviewSrc", src)
-        self.assertIn('q.set("page_url", pageUrl)', src)
-        self.assertIn("buildExtensionPreviewSrc(mediaUrl, resolvedTabUrl", src)
+        self.assertIn("planPreviewStream", src)
+        self.assertIn("attachMsePreview", src)
+        self.assertIn("closePreviewOnServer", src)
+        self.assertNotIn("enableVodBar", src)
+        self.assertNotIn("VOD Timeline", src)
         self.assertIn("/^https?:\\/\\//i.test(rawCurr)", src)
         self.assertIn("async function playQueueInExtension", src)
+        self.assertIn("X-Slc-Reason", mse_src)
+        self.assertIn("v.mediaKeys", src)
+        self.assertIn("tb.url.startsWith(selfUrl)", src)
+        self.assertIn("grantTabBtn", src)
+        self.assertIn("MediaSourceCtor.isTypeSupported", mse_src)
+
+        bg_js_path = os.path.join(root_dir, "extension", "background.js")
+        with open(bg_js_path, "r", encoding="utf-8") as bf:
+            bg_src = bf.read()
+        self.assertIn("const isManifest = /\\.(?:m3u8|mpd)(?:\\?|$)/i.test(nm);", bg_src)
+        self.assertIn("push(null, nm, false, isManifest, false);", bg_src)
+
+    def test_stream_drm_manifest_returns_451_and_non_drm_dash_plans_mse(self):
+        drm_mpd = (
+            b'<?xml version="1.0"?>'
+            b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011">'
+            b'<Period><AdaptationSet contentType="video" height="720">'
+            b'<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>'
+            b'</AdaptationSet></Period></MPD>'
+        )
+        drm_hls = b"#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\"\n#EXTINF:4,\nseg0.ts\n"
+        clear_mpd = (
+            b'<?xml version="1.0"?>'
+            b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT12S">'
+            b'<Period><AdaptationSet contentType="video" mimeType="video/mp4" codecs="avc1.640028" height="720">'
+            b'<Representation id="v1" bandwidth="1000000" height="720" width="1280">'
+            b'<SegmentTemplate timescale="1" duration="6" initialization="v_init.mp4" media="v_$Number$.m4s" startNumber="1"/>'
+            b'</Representation></AdaptationSet></Period></MPD>'
+        )
+        dynamic_mpd = (
+            b'<?xml version="1.0"?>'
+            b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic">'
+            b'<Period><AdaptationSet contentType="video"><Representation id="v1" bandwidth="1000000">'
+            b'<SegmentTemplate media="seg_$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>'
+        )
+
+        # 1. DRM DASH (.mpd with ContentProtection) -> 451 with CORS + X-Slc-Reason: drm on POST /preview/plan & /stream?preview=1
+        def mock_fetch_drm_mpd(url, *args, **kwargs):
+            return FetchResponse(200, {"Content-Type": "application/dash+xml"}, drm_mpd)
+
+        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch_drm_mpd):
+            code, hdrs, body = self._req("/preview/plan", method="POST", json_body={"url": "https://cdn.example/master.mpd"})
+            low = {k.lower(): v for k, v in hdrs.items()}
+            self.assertEqual(code, 451)
+            self.assertEqual(low.get("x-slc-reason"), "drm")
+            self.assertEqual(low.get("access-control-allow-origin"), "*")
+            self.assertIn("DRM-protected", body.decode("utf-8"))
+
+            code_s, hdrs_s, body_s = self._req(
+                "/stream?preview=1&url=" + urllib.parse.quote("https://cdn.example/master.mpd"),
+                method="HEAD",
+            )
+            low_s = {k.lower(): v for k, v in hdrs_s.items()}
+            self.assertEqual(code_s, 451)
+            self.assertEqual(low_s.get("x-slc-reason"), "drm")
+            self.assertEqual(body_s, b"")
+
+        # 2. DRM HLS (SAMPLE-AES) -> 451
+        def mock_fetch_drm_hls(url, *args, **kwargs):
+            return FetchResponse(200, {"Content-Type": "application/vnd.apple.mpegurl"}, drm_hls)
+
+        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch_drm_hls):
+            code, hdrs, _ = self._req("/preview/plan", method="POST", json_body={"url": "https://cdn.example/drm.m3u8"})
+            self.assertEqual(code, 451)
+            self.assertEqual({k.lower(): v for k, v in hdrs.items()}.get("x-slc-reason"), "drm")
+
+        # 3. Unencrypted static DASH (.mpd) -> plans as mse_dash (VOD) with real init & segments
+        def mock_fetch_clear_mpd(url, *args, **kwargs):
+            if url.endswith("clear.mpd"):
+                return FetchResponse(200, {"Content-Type": "application/dash+xml"}, clear_mpd)
+            if url.endswith("v_init.mp4"):
+                return FetchResponse(200, {"Content-Type": "video/mp4"}, b"\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00mp42\x00\x00\x00\x08moov")
+            return FetchResponse(200, {"Content-Type": "video/mp4"}, b"\x00\x00\x00\x08moof")
+
+        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch", side_effect=mock_fetch_clear_mpd):
+            code, _, body = self._req("/preview/plan", method="POST", json_body={"url": "https://cdn.example/clear.mpd"})
+            self.assertEqual(code, 200)
+            plan = json.loads(body.decode("utf-8"))
+            self.assertEqual(plan["mode"], "mse_dash")
+            self.assertEqual(plan["timeline_kind"], "vod")
+            self.assertEqual(plan["duration"], 12.0)
+            self.assertEqual(len(plan["tracks"][0]["segments"]), 2)
+
+        # 4. Dynamic DASH (<MPD type="dynamic">) -> plans as live
+        with patch("helper.streaming_lan_cast.servers.fetch.FetchClient.fetch",
+                   return_value=FetchResponse(200, {"Content-Type": "application/dash+xml"}, dynamic_mpd)):
+            code_d, _, body_d = self._req("/preview/plan", method="POST", json_body={"url": "https://cdn.example/live.mpd"})
+            self.assertEqual(code_d, 200)
+            plan_d = json.loads(body_d.decode("utf-8"))
+            self.assertEqual(plan_d["mode"], "live")
+            self.assertEqual(plan_d["timeline_kind"], "live")
+            self.assertEqual(plan_d["duration"], 0.0)
 
     def test_stream_dummy_and_fallback_dummy_return_white_mp4(self):
         dummy_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom\x00\x00\x00\x08free"

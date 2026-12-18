@@ -77,7 +77,8 @@ NO_WINDOW = 0x08000000 if IS_WIN else 0
 FROZEN = getattr(sys, "frozen", False)
 
 # Google Cast Receiver App ID (branded receiver by default)
-_CAST_RECEIVER_APP = os.environ.get("SLC_CAST_APP_ID", "C4B6F8FF")
+# From config.ini [device] cast_app_id; SLC_CAST_APP_ID overrides it (the loader applies both).
+_CAST_RECEIVER_APP = get_settings().device.cast_app_id or "C4B6F8FF"
 
 _CAST_SNAP_FIELDS = ("url", "device", "name", "title", "quality", "strategy")
 # Shared state tracking dicts

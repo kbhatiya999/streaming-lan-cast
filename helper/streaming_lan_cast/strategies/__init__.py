@@ -18,6 +18,7 @@ from .hls_ts import HlsTs
 from .live_pipe import LivePipe
 from .proxied_hls import ProxiedHls
 from .remux_hls import RemuxHls
+from .screen_cast import ScreenCast
 from .seekable_file import SeekableFile
 from .transcode_h264 import TranscodeH264
 
@@ -32,6 +33,7 @@ REGISTRY: List[Strategy] = [
     FileProxy(),
     DirectUrl(),         # pinned only
     LivePipe(),
+    ScreenCast(),        # pinned or protocol=="screen" only
 ]
 _BY_ID = {s.id: s for s in REGISTRY}
 
@@ -73,7 +75,7 @@ def extract_site(url: str) -> str:
 
 
 def is_tag_allowed(site: str, tag: str, site_allow: Optional[Dict[str, List[str]]] = None) -> bool:
-    """Whether tag is allowed on site according to site_allow config."""
+    """Whether tag is allowed on site according to site_allow config, falling back to SitePlugin defaults."""
     if tag in ("player", "outside-vpn"):
         return True
     if site_allow is None:
@@ -84,14 +86,20 @@ def is_tag_allowed(site: str, tag: str, site_allow: Optional[Dict[str, List[str]
     site = site.strip().lower()
     if site.startswith("www."):
         site = site[4:]
+    matched_explicit = False
     for s_key, tags in site_allow.items():
         s_norm = s_key.strip().lower()
         if s_norm.startswith("www."):
             s_norm = s_norm[4:]
         if site == s_norm or site.endswith("." + s_norm):
+            matched_explicit = True
             if tag in tags:
                 return True
-    return False
+    if matched_explicit:
+        return False
+    from ..sites.registry import SiteRegistry
+    plugin = SiteRegistry.resolve(site)
+    return tag in (getattr(plugin, "default_site_allow", None) or ())
 
 
 def select(src, caps, pin: str = "", site: str = "") -> List[Tuple[Strategy, bool, str]]:

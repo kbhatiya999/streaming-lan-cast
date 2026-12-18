@@ -216,6 +216,15 @@ def media_signature(buf):
     return "", -1
 
 
+def strip_picture(data):
+    """data without the real picture some hosts put in front of a media segment."""
+    if data.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8")):
+        at = media_signature(data[:65536])[1]
+        if at > 0:
+            return data[at:]
+    return data
+
+
 def infer_all_qualities_from_url(url: str) -> List[int]:
     """Extract all available quality heights from a multi-variant URL (e.g. /multi=426x240:240,1280x720:720,1400x1080:1080/)."""
     if not url:
@@ -431,14 +440,12 @@ def _hls_model(urls, hdr_map, probe_media=True, guess=True):
         mt = master_text if (master_text and not variants) else (fetch_playlist(probe, hdr_map, timeout=3) if probe else None)
         if mt is None:
             # the probe couldn't read the media playlist (a signed chunklist can refuse a second fetch);
-            # fall back to VOD rather than the initial live guess, since casting a VOD as live drops the
-            # seek bar entirely, the worse outcome
+            # leave liveness False here and let probe_hls() keep timeline.kind == "unknown".
             model["live"] = False
     else:
         # Don't fetch the media just to classify it: its signed URL can be single-use (some hosts' per-quality
         # variant playlist 410s on the 2nd fetch), and the proxy fetches it exactly once when it serves - so a
-        # classify probe here would burn the token and leave the proxy with a 410. This path is only for a
-        # quality picked from a video page's ladder, so it is VOD.
+        # classify probe here would burn the token and leave the proxy with a 410.
         mt = master_text if (master_text and not variants) else None
         model["live"] = False
     if mt:
@@ -487,17 +494,15 @@ def _hls_model(urls, hdr_map, probe_media=True, guess=True):
         f" vcodec={model['video_codec'] or '?'}{(' enc=' + model['encryption']) if model['encryption'] else ''}"
         f" src={model['source'].split('?')[0].rsplit('/', 1)[-1][:44]}"
         f" -> {'cast' if model['castable'] else 'reject:' + model['reason']}")
-    model["vod"] = not model["live"]
+    model["vod"] = bool(mt and not model["live"])
     model["ll"] = bool(model["low_latency"])
     return model, master_url, variants, master_text, mt
 
 
 
 def hls_is_vod(url, hdr_map):
-    """True if the HLS at url is a finite VOD (it carries #EXT-X-ENDLIST or #EXT-X-PLAYLIST-TYPE:VOD),
-    so it can be cast as a seekable BUFFERED stream instead of LIVE. Follows one master -> variant hop
-    to reach the media playlist. Returns False on any error or when it can't tell, so a live stream is
-    never wrongly marked seekable."""
+    """True if the HLS at url is a finite VOD (#EXT-X-ENDLIST / #EXT-X-PLAYLIST-TYPE:VOD), False
+    if a valid playlist was read without ENDLIST (live/event), or None when unreadable/unknown."""
     def _peek(u):
         text = fetch_playlist(u, hdr_map, timeout=6)   # keeps original case: signed URLs are case-sensitive
         if text is None:
@@ -510,25 +515,45 @@ def hls_is_vod(url, hdr_map):
 
     try:
         text = _peek(url)
+        if "#extm3u" not in text[:128].lower():
+            return None
         if _has_endlist(text):
             return True
         if "#ext-x-stream-inf" in text.lower():        # master playlist: the ENDLIST is in the variant
             for ln in text.splitlines():
                 ln = ln.strip()
                 if ln and not ln.startswith("#"):
-                    return _has_endlist(_peek(urllib.parse.urljoin(url, ln)))   # ln keeps its original case
+                    vt = _peek(urllib.parse.urljoin(url, ln))   # ln keeps its original case
+                    if "#extm3u" not in vt[:128].lower():
+                        return None
+                    return _has_endlist(vt)
+            return None
         return False
     except Exception:
-        return False
+        return None
+
+
+def parse_iso8601_duration(val: str) -> float:
+    """Parse an ISO-8601 duration string like 'PT1H8M27.5S' into seconds, or 0.0."""
+    if not val:
+        return 0.0
+    m = re.match(
+        r"^P(?:(\d+(?:\.\d+)?)D)?T?(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$",
+        str(val).strip(),
+        re.I,
+    )
+    if not m or not any(m.groups()):
+        return 0.0
+    days = float(m.group(1) or 0)
+    hrs = float(m.group(2) or 0)
+    mins = float(m.group(3) or 0)
+    secs = float(m.group(4) or 0)
+    return days * 86400.0 + hrs * 3600.0 + mins * 60.0 + secs
 
 
 def classify_url(url, hdr_map):
-    """Probe the cast source once. Returns (kind, is_vod, container, low_latency): kind 'file' for a direct
-    media file (served with byte-range seeking), 'hls' for a playlist (reverse-proxied), or 'dash' for a
-    DASH manifest (served rewritten at /live.mpd; the receiver fetches the media from the origin);
-    container is the extension to expose ('mp4'/'webm'/'mpd'); low_latency marks an LL-HLS media playlist.
-    A direct file is always seekable; an HLS with #EXT-X-ENDLIST or a static DASH is too. Falls back to
-    ('hls', False, 'mp4', False) on any error, i.e. the current live behavior."""
+    """Probe the cast source once. Returns (kind, is_vod, container, low_latency) where is_vod is
+    True (bounded VOD), False (live), or None (unreadable/unknown)."""
     try:
         ct, head = fetch_head(url, hdr_map, 8192)
     except Exception:
@@ -536,10 +561,10 @@ def classify_url(url, hdr_map):
         if u.endswith((".mp4", ".webm", ".m4v", ".mov", ".mkv")):
             return ("file", True, "webm" if u.endswith(".webm") else "mp4", False)
         if u.endswith(".mpd"):
-            return ("dash", False, "mpd", False)
+            return ("dash", None, "mpd", False)
         if u.endswith(".m3u8"):
-            return ("hls", False, "mp4", False)
-        return ("page", False, "", False)
+            return ("hls", None, "mp4", False)
+        return ("page", None, "", False)
     u = url.split("?")[0].lower()
     if "mpegurl" in ct or u.endswith(".m3u8") or head[:7] == b"#EXTM3U":
         # a low-latency media playlist (blocking reload / partial segments) has a short live window, so
@@ -550,13 +575,15 @@ def classify_url(url, hdr_map):
     # (hosts serve it as text/xml or octet-stream too). type="dynamic" marks a live presentation; a
     # static one (the default) is a seekable VOD.
     if "dash+xml" in ct or u.endswith(".mpd") or (head.lstrip()[:1] == b"<" and b"<MPD" in head):
-        return ("dash", b'type="dynamic"' not in head, "mpd", False)
+        if b"<MPD" in head:
+            return ("dash", b'type="dynamic"' not in head, "mpd", False)
+        return ("dash", None, "mpd", False)
     head_low = head.lstrip()[:15].lower()
     if "text/html" in ct or head_low.startswith((b"<!doctype", b"<html")):
-        return ("page", False, "", False)
+        return ("page", None, "", False)
     if ct.startswith(("video/", "audio/")) or u.endswith((".mp4", ".webm", ".m4v", ".mov", ".mkv")):
         return ("file", True, "webm" if ("webm" in ct or u.endswith(".webm")) else "mp4", False)
-    return ("page", False, "", False)
+    return ("page", None, "", False)
 
 
 
@@ -699,9 +726,34 @@ def probe(urls, headers=None, probe_media=True, guess=True):
             from ..servers.manifest import mpd_video_heights
             text = fetch_playlist(first, headers, timeout=6) or ""
             heights = mpd_video_heights(text) if "<MPD" in text else []
-            src = Source(protocol="dash", url=first,
-                         renditions=[Rendition(url=first, height=h, id=f"{h}p") for h in heights],
-                         timeline=Timeline(kind="vod" if is_vod else "live"), auth=_auth_for(first, headers))
+            text_low = text.lower()
+            has_drm = "<contentprotection" in text_low or "cenc:default_kid" in text_low
+            dash_dur = 0.0
+            if "<MPD" in text:
+                dash_kind = "live" if 'type="dynamic"' in text else "vod"
+                m_dur = re.search(r'mediaPresentationDuration="([^"]+)"', text)
+                if m_dur and dash_kind == "vod":
+                    dash_dur = parse_iso8601_duration(m_dur.group(1))
+            elif is_vod is True:
+                dash_kind = "vod"
+            elif is_vod is False:
+                dash_kind = "live"
+            elif 'type="static"' in text_low or "mediapresentationduration=" in text_low:
+                dash_kind = "vod"
+                m_dur = re.search(r'mediaPresentationDuration="([^"]+)"', text)
+                if m_dur:
+                    dash_dur = parse_iso8601_duration(m_dur.group(1))
+            else:
+                dash_kind = "unknown"
+            src = Source(
+                protocol="dash",
+                url=first,
+                renditions=[Rendition(url=first, height=h, id=f"{h}p") for h in heights],
+                timeline=Timeline(kind=dash_kind, duration=dash_dur),
+                auth=_auth_for(first, headers, "drm" if has_drm else ""),
+                castable=not has_drm,
+                reason="drm" if has_drm else "",
+            )
         else:
             file_renditions = []
             seen_heights = set()

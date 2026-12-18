@@ -264,6 +264,16 @@
     font-size:9px; font-weight:700; padding:1px 5px; border-radius:4px;
     background:rgba(34,197,94,0.15); color:#22c55e; border:1px solid rgba(34,197,94,0.3);
   }
+  .btn-screen-cast {
+    width:100%; margin-top:6px; padding:7px 10px; border-radius:6px;
+    background:rgba(59,130,246,0.12); color:#93c5fd; border:1px solid rgba(59,130,246,0.35);
+    font-size:11.5px; font-weight:600; cursor:pointer; display:flex; align-items:center;
+    justify-content:center; gap:6px; transition:all .15s ease;
+  }
+  .btn-screen-cast:hover:not(:disabled) {
+    background:rgba(59,130,246,0.22); border-color:rgba(59,130,246,0.55); color:#bfdbfe;
+  }
+  .btn-screen-cast:disabled { opacity:0.45; cursor:not-allowed; }
   .badge-share.off {
     background:rgba(239,68,68,0.15); color:#ef4444; border:1px solid rgba(239,68,68,0.3);
   }
@@ -454,6 +464,44 @@
         <button id="castBtn" data-i18n="castButton">Cast this tab</button>
         <button type="button" id="castAddQueueBtn" class="add-queue-btn" title="Add to Playlist / Queue" aria-label="Add to Queue">+</button>
       </div>
+      <button id="screenCastBtn" type="button" class="btn-screen-cast">
+        <span>🖥</span> <span data-i18n="screenCastLabel">Switch to Screen / Tab Cast (Unblocked)</span>
+      </button>
+      <div id="screenCaptureCard" hidden style="margin-top:8px; padding:8px; border-radius:8px; background:var(--bg); border:1px solid var(--border); font-size:11.5px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <span style="font-weight:700; color:var(--fg);">🎬 Video Capture</span>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <span id="scBadge" class="badge-res" style="font-size:10px;">Ready</span>
+            <button type="button" id="scCloseBtn" class="ghost" style="padding:2px 6px; font-size:11px; line-height:1; cursor:pointer;" title="Close">✕</button>
+          </div>
+        </div>
+        <div style="display:flex; justify-content:space-between; gap:6px; font-size:11px; margin-bottom:2px;">
+          <span class="muted">Saved: <strong id="scProgressVal" style="color:var(--fg);">0:00</strong></span>
+          <span class="muted">Video: <strong id="scActualVal" style="color:var(--fg);">—</strong></span>
+        </div>
+        <div style="display:flex; justify-content:space-between; gap:6px; font-size:11px; margin-bottom:6px;">
+          <span class="muted">Captured: <strong id="scBytesVal" style="color:var(--fg);">0 MB</strong></span>
+          <span id="scProbeVal" class="muted" style="text-align:right;">—</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; margin-bottom:6px;">
+          <select id="scStratSelect" style="flex:1; min-width:0; font-size:11px; padding:4px 6px;">
+            <option id="scStratDirectOpt" value="direct">⚡ Direct &lt;video&gt; (Non-DRM)</option>
+            <option id="scStratTabOpt" value="tab">🎬 Tab Container (Bitmovin / DRM)</option>
+            <option id="scStratDisplayOpt" value="display">🖥 Screen / Tab Picker</option>
+          </select>
+        </div>
+        <div style="display:flex; gap:10px; font-size:11px; margin-bottom:6px; flex-wrap:wrap;">
+          <label style="display:flex; align-items:center; gap:4px; cursor:pointer;"><input type="checkbox" id="scSurgicalCheck"> Video-Only</label>
+          <label style="display:flex; align-items:center; gap:4px; cursor:pointer;"><input type="checkbox" id="scHideCursorCheck" checked> Hide Cursor</label>
+        </div>
+        <div id="scStatusBox" class="muted" style="font-size:11px; margin-bottom:6px; line-height:1.3;">Ready to capture.</div>
+        <div style="display:flex; flex-direction:column; gap:5px;">
+          <button id="scPlayBtn" type="button" class="btn-play-preview">▶ Play in Extension</button>
+          <button id="scCastBtn" type="button" class="ghost" hidden>📡 Cast to Device</button>
+          <button id="scResetBtn" type="button" class="ghost" hidden>↺ Reset to 0:00</button>
+          <button id="scStopBtn" type="button" style="background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.45); border-radius:6px; padding:6px 10px; font-size:12px; font-weight:600; cursor:pointer;" hidden>■ Stop Capture</button>
+        </div>
+      </div>
       <!-- the page exposes a recording of what it is playing, or a window behind its live edge, so the
            cast can start inside it: these stand in for the plain cast button, and the last one is
            the live edge itself -->
@@ -474,6 +522,7 @@
       <button id="detectedPlayBtn" type="button" class="btn-play-preview" hidden>
         <span>▶</span> <span data-i18n="playInExtension">Play in Extension</span>
       </button>
+      <button id="grantTabBtn" type="button" class="ghost" style="margin-top:6px;" hidden data-i18n="enableDetect">Enable source detection</button>
     </div>
     <!-- a stream address the user supplies; the cast button casts it instead of the page -->
     <button id="manualToggle" class="linkbtn" data-i18n="manualToggle">Cast a stream address</button>
@@ -518,6 +567,7 @@
           <div class="saved-pl-hdr-btns">
             <button type="button" id="newPlaylistBtn" class="saved-pl-mini-btn" title="Start a new empty playlist">+ <span data-i18n="playlistNewBtn">New</span></button>
             <button type="button" id="saveQueuePlaylistBtn" class="saved-pl-mini-btn accent" title="Save current queue as a named playlist">💾 <span data-i18n="playlistSaveBtn">Save</span></button>
+            <button type="button" id="backupPlaylistsBtn" class="saved-pl-mini-btn" title="Download all saved playlists as one backup file (restore it with Import)">⬇ Backup</button>
             <button type="button" id="toggleImportPlaylistBtn" class="saved-pl-mini-btn" title="Import JSON or M3U/M3U8 playlist">📥 <span data-i18n="playlistImportBtn">Import</span></button>
           </div>
         </div>
@@ -576,8 +626,10 @@
       <div id="queueList" class="queue-list" hidden></div>
       <div style="display:flex; gap:6px; margin-top:6px;">
         <button type="button" id="addToQueueBtn" class="ghost" style="flex:1; font-size:11px; padding:5px 6px;" data-i18n="queueAdd">+ Add tab to Queue</button>
+        <button type="button" id="addAllTabsBtn" class="ghost" style="flex:1; font-size:11px; padding:5px 6px;" title="Add every web page open in this window">+ Add all tabs</button>
         <button type="button" id="castQueueBtn" class="btn" style="flex:1; font-size:11px; padding:5px 6px;" data-i18n="queueCast" hidden>Cast Queue</button>
       </div>
+      <button type="button" id="renewLinksBtn" class="ghost" style="width:100%; margin-top:6px; font-size:11px; padding:5px 6px;" title="Opens each video's page in a background tab so expired links are replaced" hidden>🔄 Open all pages to renew links</button>
       <button type="button" id="playQueueBtn" class="btn-play-preview" style="margin-top:6px;" hidden>
         <span>▶</span> <span id="playQueueBtnLabel">Play Appended Video in Extension</span>
       </button>
@@ -779,5 +831,7 @@
 </body>
 <script src="browser-polyfill.js"></script>
 <script src="constants.js"></script>
+<script src="picker.js"></script>
+<script src="mse-player.js"></script>
 <script src="popup.js"></script>
 </html>

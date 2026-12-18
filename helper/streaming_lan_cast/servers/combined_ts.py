@@ -155,7 +155,16 @@ class _ByteStreamRun:
 
     def _wait_ahead_room(self) -> bool:
         with self.cv:
-            while not self.done and self.readers and (self.end - min(self.readers.values())) > RUN_AHEAD_BYTES:
+            while not self.done:
+                if self.readers:
+                    if self.end - min(self.readers.values()) <= RUN_AHEAD_BYTES:
+                        break
+                elif len(self.buf) < RUN_AHEAD_BYTES:
+                    break
+                elif time.monotonic() - self.idle_since > IDLE_RUN_TTL_S:
+                    # the renderer left: stop here instead of fetching the rest of the video
+                    self.done = True
+                    break
                 self.cv.wait(0.25)
             return not self.done
 

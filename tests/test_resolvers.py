@@ -34,9 +34,11 @@ class TestResolverRegistry(unittest.TestCase):
 
 
 class TestTwitchAndKickResolvers(unittest.TestCase):
+    @patch("helper.streaming_lan_cast.media.probe.fetch_playlist")
     @patch("helper.streaming_lan_cast.core.engine._resolve_hls_url")
-    def test_twitch_resolver(self, mock_resolve_hls):
+    def test_twitch_resolver(self, mock_resolve_hls, mock_fetch_pl):
         mock_resolve_hls.return_value = "https://usher.ttv.lol/live/streamer.m3u8"
+        mock_fetch_pl.return_value = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg0.ts\n"
 
         resolver = TwitchResolver()
         sources = resolver.resolve("https://twitch.tv/streamer", hmap={"User-Agent": "TestUA"})
@@ -46,12 +48,25 @@ class TestTwitchAndKickResolvers(unittest.TestCase):
         self.assertEqual(src.protocol, "hls")
         self.assertEqual(src.url, "https://usher.ttv.lol/live/streamer.m3u8")
         self.assertTrue(src.is_live)
-        self.assertTrue(src.timeline.low_latency)
         self.assertEqual(src.resolver, "twitch")
 
+        # Twitch VOD URL resolves as bounded VOD with duration, not hardcoded live
+        mock_fetch_pl.return_value = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\ns0.ts\n#EXTINF:6,\ns1.ts\n#EXT-X-ENDLIST\n"
+        vod_sources = resolver.resolve("https://www.twitch.tv/videos/123456", hmap={"User-Agent": "TestUA"})
+        self.assertEqual(len(vod_sources), 1)
+        self.assertTrue(vod_sources[0].is_vod)
+        self.assertEqual(vod_sources[0].timeline.duration, 12.0)
+
+        # Unreadable Twitch VOD playlist resolves as unknown (never bogus live)
+        mock_fetch_pl.return_value = None
+        unk_sources = resolver.resolve("https://www.twitch.tv/videos/123456", hmap={"User-Agent": "TestUA"})
+        self.assertEqual(unk_sources[0].timeline.kind, "unknown")
+
+    @patch("helper.streaming_lan_cast.media.probe.fetch_playlist")
     @patch("helper.streaming_lan_cast.core.engine._resolve_hls_url")
-    def test_kick_resolver_with_dvr_and_fallbacks(self, mock_resolve_hls):
+    def test_kick_resolver_with_dvr_and_fallbacks(self, mock_resolve_hls, mock_fetch_pl):
         mock_resolve_hls.return_value = "https://fa72378.kick.com/master.m3u8"
+        mock_fetch_pl.return_value = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg0.ts\n"
 
         extra = {
             "dvr_media": json.dumps(["https://kick.com/dvr.m3u8"]),
@@ -65,9 +80,16 @@ class TestTwitchAndKickResolvers(unittest.TestCase):
         src = sources[0]
         self.assertEqual(src.protocol, "hls")
         self.assertEqual(src.url, "https://fa72378.kick.com/master.m3u8")
+        self.assertTrue(src.is_live)
         self.assertEqual(src.dvr_urls, ["https://kick.com/dvr.m3u8"])
         self.assertEqual(len(src.alternates), 1)
         self.assertEqual(src.alternates[0].url, "https://kick.com/backup.m3u8")
+
+        # Kick VOD URL classifies as bounded VOD
+        mock_fetch_pl.return_value = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\ns0.ts\n#EXTINF:4,\ns1.ts\n#EXT-X-ENDLIST\n"
+        vod_sources = resolver.resolve("https://kick.com/streamer/videos/vod-1", extra={})
+        self.assertTrue(vod_sources[0].is_vod)
+        self.assertEqual(vod_sources[0].timeline.duration, 8.0)
 
 
 class TestYouTubeResolver(unittest.TestCase):

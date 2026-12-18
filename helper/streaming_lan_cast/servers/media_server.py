@@ -6,6 +6,7 @@ its internal playlist, enabling native in-headset < (Previous) and > (Next) cont
 """
 
 import email.utils
+import hashlib
 import html
 import http.server
 import json
@@ -22,10 +23,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..config import DLNA_VOD_CF, PLAYLIST_FILE, QUEUE_CACHE_FILE
 from ..core.playlist import parse_hls_manifest_segments
+from ..media.probe import strip_picture
+from . import hls_direct_ts
 from ..servers.fetch import FetchClient, NullPacer
 from .combined_ts import CombinedByteStream
 from .hls_file import pick_variant
 from .mp4_hls_slicer import Mp4HlsSlicer, slice_grid
+from .queue_quality import quality_of
+from .same_video import same_video
 from .segment_cache import SegmentCache
 from ..utils.network import extract_page_media_sources, lan_ip, normalize_media_url
 from ..utils import log
@@ -47,6 +52,22 @@ def _format_didl_duration(seconds: float) -> str:
     m = (sec % 3600) // 60
     s = sec % 60
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def _is_hls_url(url: str) -> bool:
+    return ".m3u8" in (url or "").split("?", 1)[0].lower()
+
+
+def _didl_mime(it: Dict[str, Any]) -> str:
+    # an HLS item is handed to the renderer as one MPEG-TS stream
+    return "video/mp2t" if _is_hls_url(it.get("media") or it.get("url") or "") else "video/mp4"
+
+
+def _didl_title(it: Dict[str, Any], idx: int) -> str:
+    # quality first: headsets cut long titles off at the end
+    q = quality_of(it)
+    title = it.get("title") or f"Video {idx + 1}"
+    return f"[{q}] {title}" if q else title
 
 
 def get_queue_items() -> List[Dict[str, Any]]:
@@ -273,6 +294,8 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
             self._serve_combined_m3u8(head_only=False)
         elif clean_path.startswith("/playlist/") and clean_path.endswith("/combined.m3u8"):
             self._serve_saved_playlist_combined_m3u8(clean_path, head_only=False)
+        elif re.match(r"^/(?:media|playlist/[^/]+)/\d+/index-[0-9a-f]+\.m3u8$", clean_path):
+            self._serve_item_m3u8(clean_path)
         elif re.match(r"^/playlist/[^/]+/\d+/(?:seg/\d+\.ts|hseg/\d+\.ts|hkey)$", clean_path):
             self._serve_saved_playlist_segment(clean_path, head_only=False)
         elif re.match(r"^/media/\d+/(?:seg/\d+\.ts|hseg/\d+\.ts|hkey)$", clean_path):
@@ -360,20 +383,21 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
     def _make_item_refresh_fn(self, it: Dict[str, Any]):
         page_url = normalize_media_url(it.get("url") or "")
         hdrs = dict(it.get("headers") or {})
+        saved = normalize_media_url(it.get("media") or "")
+        saved_dur = float(it.get("duration") or 0.0)
         if not page_url.startswith(("http://", "https://")):
             return None
 
         def _refresh(expired_url: str) -> Optional[Tuple[str, Dict[str, str]]]:
             try:
-                cands, fresh_hdrs = extract_page_media_sources(page_url, current_headers=hdrs)
+                cands = extract_page_media_sources(page_url, default_headers=hdrs)
                 if not cands:
                     return None
                 merged_hdrs = dict(hdrs)
-                if fresh_hdrs:
-                    merged_hdrs.update(fresh_hdrs)
                 from ..media.candidates import filter_preview_candidates, is_preview_candidate
                 cands = filter_preview_candidates(cands)
-                fresh = next((u for u in cands if not is_preview_candidate(u)), "")
+                fresh = next((u for u in cands if not is_preview_candidate(u)
+                              and same_video(u, saved, saved_dur, merged_hdrs, self._get_slicer())), "")
                 if fresh and fresh != expired_url:
                     it["media"] = fresh
                     it["headers"] = merged_hdrs
@@ -390,10 +414,13 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         if cached is not None:
             return cached
         client = FetchClient(pacer=NullPacer(max_bytes=0), default_headers=hdrs)
+        asked = it_url
         try:
             resp = client.fetch(it_url, headers=hdrs, timeout=10)
             text = resp.read().decode("utf-8", "replace")
             resp.close()
+            if resp.status_code not in (200, 206) or "#EXTM3U" not in text[:512]:
+                return "", []            # an expired link answers with an error page, not a playlist
             if "#EXT-X-STREAM-INF" in text and "#EXTINF" not in text:
                 var_url = pick_variant(text, it_url)
                 if var_url:
@@ -404,11 +431,75 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
             init_url, segs = parse_hls_manifest_segments(text, it_url)
             res = (init_url, segs)
             if segs:
-                hls_cache[it_url] = res
+                hls_cache[asked] = res
             return res
         except Exception as e:
             log(f"media_server: failed to resolve HLS sub-manifest {it_url[:60]}: {e}", logging.DEBUG)
             return "", []
+
+    def _ts_source_info(self, items: List[Dict[str, Any]], prefix_for_idx):
+        """What ffmpeg reads for each item. An HLS item is read from this server, whose segments are
+        fetched with the site's headers and unwrapped; ffmpeg can't open the site's own playlist then."""
+        base = f"http://{self.server.host_ip}:{self.server.port}"
+        local = {}
+        for i, it in enumerate(items):
+            media = self._item_source_info(it)[0]
+            if _is_hls_url(media):
+                tag = hashlib.sha1(media.split("?", 1)[0].encode("utf-8")).hexdigest()[:8]
+                local[id(it)] = f"{base}{prefix_for_idx(i)}/index-{tag}.m3u8"
+
+        def _info(it):
+            media, page, hdrs = self._item_source_info(it)
+            if id(it) in local:
+                return local[id(it)], page, {}
+            return media, page, hdrs
+
+        return _info
+
+    def _serve_item_m3u8(self, clean_path: str):
+        """One queued HLS item as a playlist of this server's own segments."""
+        prefix = clean_path.rsplit("/", 1)[0]
+        m = re.match(r"^/(?:media|playlist/([^/]+))/(\d+)$", prefix)
+        if m.group(1):
+            from ..core.playlists import get_playlist
+            items = (get_playlist(urllib.parse.unquote(m.group(1))) or {}).get("items") or []
+        else:
+            items = get_queue_items()
+        idx = int(m.group(2))
+        if idx >= len(items):
+            self.send_error(404, "Item not found")
+            return
+        self._write_combined_m3u8(
+            [items[idx]],
+            media_prefix_for_idx=lambda _: prefix,
+            file_url_for_idx=lambda _: f"{prefix}/stream.mp4",
+        )
+
+    def _serve_item_direct(self, item: Dict[str, Any], url: str, head_only: bool) -> bool:
+        """The fast path: pass the site's TS segments through. False if this item can't be served so."""
+        hdrs = self._item_source_info(item)[2]
+        init_url, segs = self._resolve_hls_subsegments(url, hdrs)
+        if init_url or not hls_direct_ts.plain_ts(segs):
+            return False
+        # the same link can start answering with a short preview once a session ends
+        want = float(item.get("duration") or 0.0)
+        if want > 0 and abs(sum(float(s.duration or 0.0) for s in segs) - want) > max(5.0, want * 0.02):
+            log("media_server: the saved link now holds a different video; not playing it", logging.WARNING)
+            self.send_error(502, "Saved link now holds a different video")
+            return True
+        client = FetchClient(pacer=NullPacer(max_bytes=0), default_headers=hdrs)
+        if hls_direct_ts.serve(self, segs, client, self._get_hls_caches()[1], head_only):
+            return True
+        self._get_hls_caches()[0].pop(url, None)      # the segment links may have expired
+        return False
+
+    def _serve_item_ts(self, items: List[Dict[str, Any]], idx: int, prefix: str, head_only: bool):
+        # one stream object for single items: starting another item ends the previous one's ffmpeg
+        stream = getattr(self.server, "item_ts", None)
+        if stream is None:
+            stream = self.server.item_ts = CombinedByteStream(self._get_slicer())
+        item = items[idx]
+        stream.handle_http(self, [item], self._ts_source_info([item], lambda _: prefix), head_only=head_only)
 
     def _get_combined_ts(self) -> CombinedByteStream:
         cts = getattr(self.server, "combined_ts", None)
@@ -425,7 +516,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         self._get_combined_ts().handle_http(
             self,
             items,
-            self._item_source_info,
+            self._ts_source_info(items, lambda i: f"/media/{i}"),
             refresh_factory=self._make_item_refresh_fn,
             head_only=head_only,
         )
@@ -445,7 +536,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         self._get_combined_ts().handle_http(
             self,
             items,
-            self._item_source_info,
+            self._ts_source_info(items, lambda i: f"/playlist/{urllib.parse.quote(pid, safe='')}/{i}"),
             refresh_factory=self._make_item_refresh_fn,
             head_only=head_only,
         )
@@ -690,14 +781,14 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                     pl_items = (pl or {}).get("items") or []
                     if 0 <= idx < len(pl_items):
                         it = pl_items[idx]
-                        title = html.escape(it.get("title") or f"Video {idx + 1}")
+                        title = html.escape(_didl_title(it, idx))
                         dur = _format_didl_duration(float(it.get("duration") or 0.0))
                         ep_id = urllib.parse.quote(pid, safe="")
                         didl_items.append(
                             f'<item id="{html.escape(obj_id)}" parentID="pl_{html.escape(pid)}" restricted="1">'
                             f"<dc:title>{idx + 1}. {title}</dc:title>"
                             f"<upnp:class>object.item.videoItem</upnp:class>"
-                            f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/playlist/{ep_id}/{idx}/stream.mp4</res>'
+                            f'<res protocolInfo="http-get:*:{_didl_mime(it)}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/playlist/{ep_id}/{idx}/stream.mp4</res>'
                             f"</item>"
                         )
             elif obj_id == "item_combined":
@@ -715,13 +806,13 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                     idx = int(obj_id.split("_", 1)[1]) if "_" in obj_id else int(obj_id)
                     if 0 <= idx < len(items):
                         it = items[idx]
-                        title = html.escape(it.get("title") or f"Video {idx + 1}")
+                        title = html.escape(_didl_title(it, idx))
                         dur = _format_didl_duration(float(it.get("duration") or 0.0))
                         didl_items.append(
                             f'<item id="item_{idx}" parentID="queue" restricted="1">'
                             f"<dc:title>{idx + 1}. {title}</dc:title>"
                             f"<upnp:class>object.item.videoItem</upnp:class>"
-                            f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/media/{idx}/stream.mp4</res>'
+                            f'<res protocolInfo="http-get:*:{_didl_mime(it)}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/media/{idx}/stream.mp4</res>'
                             f"</item>"
                         )
                 except Exception:
@@ -753,13 +844,13 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                         f"</item>"
                     )
                 for idx, it in enumerate(items):
-                    title = html.escape(it.get("title") or f"Video {idx + 1}")
+                    title = html.escape(_didl_title(it, idx))
                     dur = _format_didl_duration(float(it.get("duration") or 0.0))
                     didl_items.append(
                         f'<item id="item_{idx}" parentID="0" restricted="1">'
                         f"<dc:title>{idx + 1}. {title}</dc:title>"
                         f"<upnp:class>object.item.videoItem</upnp:class>"
-                        f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/media/{idx}/stream.mp4</res>'
+                        f'<res protocolInfo="http-get:*:{_didl_mime(it)}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/media/{idx}/stream.mp4</res>'
                         f"</item>"
                     )
             elif obj_id == "playlists":
@@ -787,13 +878,13 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                             f"</item>"
                         )
                     for idx, it in enumerate(pl_items):
-                        title = html.escape(it.get("title") or f"Video {idx + 1}")
+                        title = html.escape(_didl_title(it, idx))
                         dur = _format_didl_duration(float(it.get("duration") or 0.0))
                         didl_items.append(
                             f'<item id="plitem_{html.escape(pid)}_{idx}" parentID="{html.escape(obj_id)}" restricted="1">'
                             f"<dc:title>{idx + 1}. {title}</dc:title>"
                             f"<upnp:class>object.item.videoItem</upnp:class>"
-                            f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/playlist/{ep_id}/{idx}/stream.mp4</res>'
+                            f'<res protocolInfo="http-get:*:{_didl_mime(it)}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/playlist/{ep_id}/{idx}/stream.mp4</res>'
                             f"</item>"
                         )
             elif obj_id == "queue":
@@ -808,13 +899,13 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                         f"</item>"
                     )
                 for idx, it in enumerate(items):
-                    title = html.escape(it.get("title") or f"Video {idx + 1}")
+                    title = html.escape(_didl_title(it, idx))
                     dur = _format_didl_duration(float(it.get("duration") or 0.0))
                     didl_items.append(
                         f'<item id="item_{idx}" parentID="queue" restricted="1">'
                         f"<dc:title>{idx + 1}. {title}</dc:title>"
                         f"<upnp:class>object.item.videoItem</upnp:class>"
-                        f'<res protocolInfo="http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/media/{idx}/stream.mp4</res>'
+                        f'<res protocolInfo="http-get:*:{_didl_mime(it)}:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000" duration="{dur}">http://{host_ip}:{port}/media/{idx}/stream.mp4</res>'
                         f"</item>"
                     )
 
@@ -942,7 +1033,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
             def _fetch_bytes(u: str) -> bytes:
                 r = client.fetch(u, headers=hdrs, timeout=15)
                 try:
-                    return r.read()
+                    return strip_picture(r.read())
                 finally:
                     r.close()
 
@@ -973,7 +1064,8 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         if idx < 0 or idx >= len(items):
             self.send_error(404, "Playlist item not found")
             return
-        self._serve_media_item(items, idx, head_only=head_only, persist_queue=False)
+        prefix = f"/playlist/{m.group(1)}/{idx}"
+        self._serve_media_item(items, idx, head_only=head_only, persist_queue=False, prefix=prefix)
 
     def _serve_media(self, path: str, head_only: bool = False):
         """Stream a queued video over HTTP with DLNA streaming headers & Range support."""
@@ -987,13 +1079,17 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         if idx < 0 or idx >= len(items):
             self.send_error(404, "Queue item not found")
             return
-        self._serve_media_item(items, idx, head_only=head_only, persist_queue=True)
+        self._serve_media_item(items, idx, head_only=head_only, persist_queue=True, prefix=f"/media/{idx}")
 
-    def _serve_media_item(self, items: List[Dict[str, Any]], idx: int, head_only: bool = False, persist_queue: bool = True):
+    def _serve_media_item(self, items: List[Dict[str, Any]], idx: int, head_only: bool = False, persist_queue: bool = True,
+                          prefix: str = ""):
         item = items[idx]
         media_url = normalize_media_url(item.get("media") or item.get("url") or "")
         if not media_url:
             self.send_error(404, "No media URL for item")
+            return
+
+        if prefix and _is_hls_url(media_url) and self._serve_item_direct(item, media_url, head_only):
             return
 
         headers = dict(item.get("headers") or {})
@@ -1050,7 +1146,13 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
         resp = None
         chosen_url = None
         last_err = "No candidates"
+        saved_dur = float(item.get("duration") or 0.0)
+        candidates.sort(key=lambda u: (u != media_url, u.split("?", 1)[0].rsplit("/", 1)[-1]
+                                       != media_url.split("?", 1)[0].rsplit("/", 1)[-1]))
         for cand in candidates:
+            if not same_video(cand, media_url, saved_dur, headers, self._get_slicer()):
+                last_err = "the saved link no longer works and no alternative is the same video"
+                continue
             try:
                 r = client.fetch(cand, timeout=12.0, range_header=upstream_range)
                 status = r.status_code
@@ -1072,7 +1174,7 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                 log(f"media_server: initial candidates failed ({last_err}), scraping parent page {page_url} for ladder fallbacks", logging.INFO)
                 discovered = extract_page_media_sources(page_url, default_headers=headers)
                 for cand in discovered:
-                    if cand in candidates:
+                    if cand in candidates or not same_video(cand, media_url, saved_dur, headers, self._get_slicer()):
                         continue
                     try:
                         r = client.fetch(cand, timeout=12.0, range_header=upstream_range)
@@ -1109,6 +1211,18 @@ class MediaServerHandler(http.server.BaseHTTPRequestHandler):
                     save_queue_items(items)
             except Exception:
                 pass
+
+        # A renderer given the site's playlist would fetch the segments itself, without the headers
+        # and with any picture still in front of them. Serve it one MPEG-TS stream instead.
+        if prefix and _is_hls_url(chosen_url):
+            if self._serve_item_direct(item, chosen_url, head_only):
+                resp.close()
+                return
+            init_url, segs = self._resolve_hls_subsegments(chosen_url, self._item_source_info(item)[2])
+            if segs and not init_url:
+                resp.close()
+                self._serve_item_ts(items, idx, prefix, head_only)
+                return
 
         try:
 

@@ -42,7 +42,7 @@ class GenericResolver(BaseResolver):
                 if hls_src.castable or hls_src.reason == "drm":
                     hls_src.resolver = "generic"
                     return [hls_src]
-            from ..utils import _ytdlp_cmd
+            from ..utils import _ytdlp_cmd, _ytdlp_env
             ytdlp = _ytdlp_cmd()
             if ytdlp:
                 import subprocess
@@ -61,6 +61,7 @@ class GenericResolver(BaseResolver):
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
                         text=True,
+                        env=_ytdlp_env(),
                         timeout=15,
                     )
                     if res.returncode == 0 and res.stdout.strip():

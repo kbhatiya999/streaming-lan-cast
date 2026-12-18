@@ -168,36 +168,72 @@ def _ytdlp_formats(page_url: str, hmap: Dict[str, str]) -> List[Rendition]:
 
 
 def _youtube_meta(url: str) -> Optional[Dict[str, Any]]:
-    """{title, author, qualities, matrix} for a YouTube VOD via yt-dlp.
-    Returns None for live streams or on failure so caller can fall back."""
-    cmd = _ytdlp_cmd()
-    if not cmd:
-        return None
-    try:
-        out = subprocess.run(
-            cmd + ["-J", "--no-warnings", "--no-playlist", "--", url],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=45,
-            creationflags=NO_WINDOW,
-        )
-        info = json.loads(out.stdout or "")
-    except Exception:
-        return None
-
-    if not isinstance(info, dict) or info.get("is_live"):
-        return None
-
-    # the same Renditions the cast chooses from (resolvers/youtube._yt_rendition)
+    """{title, author, qualities, matrix, yt_state} for a YouTube video via shared inspect_youtube().
+    Returns None for active live streams (so caller hands off to streamlink) or on failure."""
+    from ..sites.youtube import inspect_youtube
     from ..resolvers.youtube import _yt_rendition
+
+    insp = inspect_youtube(url)
+    if not insp:
+        return None
+
+    yt_state = insp["yt_state"]
+    if yt_state == "upcoming":
+        return {
+            "title": insp["title"],
+            "author": insp["author"],
+            "qualities": [],
+            "matrix": [],
+            "yt_state": "upcoming",
+            "upcoming": True,
+        }
+    if yt_state == "live":
+        return None
+
+    if yt_state == "ended_live" and not insp["has_direct"]:
+        fmts = (insp.get("info") or {}).get("formats") or []
+        seen_q = set()
+        hls_quals: List[str] = []
+        for f in fmts:
+            proto = (f.get("protocol") or "").lower()
+            if "m3u8" not in proto and "m3u8" not in (f.get("manifest_url") or "").lower():
+                continue
+            if f.get("vcodec") in (None, "none"):
+                continue
+            h = int(f.get("height") or 0)
+            if h <= 0:
+                continue
+            fps = float(f.get("fps") or 0)
+            ql = f"{h}p{int(round(fps))}" if fps > 30 else f"{h}p"
+            if ql not in seen_q:
+                seen_q.add(ql)
+                hls_quals.append(ql)
+        if not hls_quals and insp.get("hls_master"):
+            pl_txt = _fetch_playlist(insp["hls_master"], {"User-Agent": "Mozilla/5.0"}, timeout=4)
+            if pl_txt and "#EXT-X-STREAM-INF" in pl_txt:
+                from ..servers.manifest.variants import parse_master_variants
+                for v in parse_master_variants(insp["hls_master"], pl_txt):
+                    ql = v.get("quality") or ""
+                    if ql and ql not in seen_q:
+                        seen_q.add(ql)
+                        hls_quals.append(ql)
+        hls_quals.sort(key=_quality_rank, reverse=True)
+        return {
+            "title": insp["title"],
+            "author": insp["author"],
+            "qualities": hls_quals,
+            "matrix": [],
+            "yt_state": "ended_live",
+        }
+
+    # Only list MP4-contained DASH formats (AV1/H.264) that DashMpd and RemuxHls actually serve;
+    # exclude incompatible VP9/WebM formats. Fall back to muxed_mp4 only if no video-only MP4 exists.
+    vid_candidates = insp["mp4_videos"] or insp["muxed_mp4"]
     tree: Dict[int, Dict[int, List[Dict[str, Any]]]] = {}
-    for f in info.get("formats") or []:
-        if f.get("vcodec") in (None, "none") or f.get("acodec") not in (None, "none"):
-            continue
-        if not (f.get("url") and f.get("protocol") == "https" and f.get("height")):
-            continue
+    for f in vid_candidates:
         r = _yt_rendition(f)
+        if not r.height:
+            continue
         tree.setdefault(r.height, {}).setdefault(int(round(r.fps)), []).append({
             "codec": codec_label(r.vcodec),
             "vcodec": r.vcodec,
@@ -206,7 +242,7 @@ def _youtube_meta(url: str) -> Optional[Dict[str, Any]]:
             "tbr": round(r.bandwidth / 1_000_000, 1),
         })
 
-    cr = {"AV1": 2, "H.264": 1, "VP9": 0}
+    cr = {"AV1": 2, "H.264": 1, "HEVC": 1, "VP9": 0}
     matrix = []
     for h in sorted(tree, reverse=True):
         fpss = [
@@ -222,10 +258,11 @@ def _youtube_meta(url: str) -> Optional[Dict[str, Any]]:
         matrix.append({"res": h, "fps": fpss})
 
     return {
-        "title": (info.get("title") or "").strip(),
-        "author": (info.get("uploader") or "").strip(),
+        "title": insp["title"],
+        "author": insp["author"],
         "qualities": [f"{r['res']}p" for r in matrix],
         "matrix": matrix,
+        "yt_state": yt_state,
     }
 
 
@@ -240,11 +277,12 @@ def stream_meta(url: str) -> Dict[str, Any]:
     if "youtube.com" in url or "youtu.be" in url:
         ym = _youtube_meta(url)
         if ym is not None:
-            with _meta_lock:
-                _meta_cache[url] = (now, ym)
-                _meta_cache.move_to_end(url)
-                while len(_meta_cache) > _META_CACHE_MAX:
-                    _meta_cache.popitem(last=False)
+            if not ym.get("upcoming"):
+                with _meta_lock:
+                    _meta_cache[url] = (now, ym)
+                    _meta_cache.move_to_end(url)
+                    while len(_meta_cache) > _META_CACHE_MAX:
+                        _meta_cache.popitem(last=False)
             return ym
 
     meta: Dict[str, Any] = {"title": "", "author": "", "qualities": []}
@@ -294,13 +332,18 @@ def fetch_stream_title(url: str) -> str:
 def _annotate_matrix(matrix: List[Dict[str, Any]], caps) -> List[Dict[str, Any]]:
     """The YouTube matrix with each option marked playable (or why not) for this device. The cached matrix
     is device-independent, so this builds a copy."""
+    can_dash = getattr(caps, "can_dash", True) if caps is not None else True
     out = []
     for row in matrix:
         fpss = []
         for fp in row["fps"]:
             opts = []
             for o in fp["opts"]:
-                ok, why = playable(Rendition(height=row["res"], vcodec=o.get("vcodec", "")), caps)
+                vc = o.get("vcodec", "")
+                ok, why = playable(Rendition(height=row["res"], vcodec=vc), caps)
+                if ok and not can_dash and vc == "av1":
+                    ok = False
+                    why = "AV1 can't remux into MPEG-TS (use H.264 on this device)"
                 opts.append(dict(o, playable=ok, why=why))
             fpss.append(dict(fp, opts=opts))
         out.append(dict(row, fps=fpss))
@@ -458,12 +501,23 @@ def resolve_qualities(
         )
         if caps is not None and rungs:
             log("qualities: " + ", ".join(e["quality"] + ("" if e["playable"] else f" (no: {e['why']})") for e in rungs))
-        return {"ok": True, "qualities": quals, "matrix": [], "renditions": rungs, "ladder": resolved_ladder}
+        out_q = {"ok": True, "qualities": quals, "matrix": [], "renditions": rungs, "ladder": resolved_ladder}
+        if not getattr(src, "castable", True) and getattr(src, "reason", "") == "drm":
+            out_q["drm"] = True
+        return out_q
 
     m = stream_meta(qurl) if qurl else {"qualities": []}
     matrix = m.get("matrix", [])
-    return {"ok": True, "qualities": m.get("qualities", []),
-            "matrix": _annotate_matrix(matrix, caps) if caps is not None else matrix}
+    out = {
+        "ok": True,
+        "qualities": m.get("qualities", []),
+        "matrix": _annotate_matrix(matrix, caps) if caps is not None else matrix,
+    }
+    if m.get("yt_state"):
+        out["yt_state"] = m["yt_state"]
+    if m.get("upcoming"):
+        out["upcoming"] = True
+    return out
 
 
 def resolve_recording(

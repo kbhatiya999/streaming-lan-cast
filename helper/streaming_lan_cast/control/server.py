@@ -72,11 +72,12 @@ from ..core.session_record import (
 )
 from ..resolvers.registry import ResolverRegistry
 from ..core.source import Rendition, Source
-from ..media.probe import probe as probe_source
+from ..media.probe import media_signature, probe as probe_source
 from ..media.renditions import choose
 from ..servers import (
     ThreadingHTTPServer,
 )
+from ..servers.screen_server import ScreenIngestHub
 from ..utils import (
     _ffmpeg_bin,
     _pid_is_proxy,
@@ -86,6 +87,7 @@ from ..utils import (
     _safe_unlink,
     _ytdlp_cmd,
     clear_cast_state,
+    ensure_runtime_path,
     kill_previous_proxy,
     load_cast_state,
     load_or_create_token,
@@ -177,7 +179,10 @@ def _lower_quality(snap: Dict[str, Any]) -> Tuple[str, str, str]:
 
 
 # Control endpoints that resolve pages or fetch from the internet (directly or by starting a cast worker).
-_NET_PATHS = frozenset({"/cast", "/append", "/tune", "/options", "/qualities", "/recording", "/describe", "/retry", "/cast/retry"})
+_NET_PATHS = frozenset({
+    "/cast", "/append", "/tune", "/options", "/qualities", "/recording",
+    "/describe", "/retry", "/cast/retry", "/stream", "/preview", "/preview/plan",
+})
 
 
 def _refresh_ytdlp() -> None:
@@ -228,7 +233,7 @@ def _refresh_ytdlp_loop(shutdown_event: Optional[threading.Event] = None) -> Non
 
 # The Source the last cast was chosen from, so a quality change or a re-cast chooses again from the
 # same renditions instead of the worker rediscovering the master from one variant's URL.
-last_src = {"url": "", "src": None, "primary_src": None, "source_idx": 0, "caps": None, "from_page": False, "params": {}}
+last_src = {"url": "", "src": None, "primary_src": None, "source_idx": 0, "caps": None, "from_page": False, "params": {}, "quality": "best"}
 _options_cache: Dict[str, Tuple[Any, float]] = {}
 
 
@@ -246,6 +251,7 @@ def _refuse_locked(handler, device):
 def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
     """Start localhost HTTP control server daemon for the browser extension."""
     _SHUTDOWN_EVENT.clear()
+    ensure_runtime_path()
     AppLifecycle.bootstrap(process_type="daemon", require_token=True)
     note_update_outcome()
 
@@ -269,6 +275,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
     log(f"auth token loaded: {TOKEN[:4]}... (len {len(TOKEN)})")
 
     state_mgr = CastStateManager()
+    screen_hub = ScreenIngestHub()
 
     # Recover an in-flight cast across server restart
     _saved = load_cast_state()
@@ -350,14 +357,14 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         elif quality not in ("", "best") and not from_page:
             log(f"control: no rendition list for this stream; casting the sniffed playlist as is "
                 f"(quality {quality} can't be applied)", logging.WARNING)
-        if src.is_live:
-            # a live stream is cast as the master (the receiver adapts and pairs separate audio), or as
-            # the chunklist the page's player was riding, which carries the params the host requires
+        if src.protocol == "hls" and (src.is_live or src.separate_audio):
+            # a live stream or separate-audio HLS master must stay on the master/playing_url
+            # so audio groups and query params aren't lost
             target = src.playing_url or src.url
+        if from_page and getattr(getattr(src, "timeline", None), "kind", "") == "unknown":
+            src.timeline = Timeline(kind="vod", duration=src.timeline.duration)
         d = src.to_dict()
         d["auth"]["headers"] = {}
-        if from_page and src.timeline.kind == "unknown":
-            d["timeline"]["kind"] = "vod"      # a page-ladder stream is a video page's recording
         payload = {"source": d, "target": target, "quality": quality, "params": dict(params or {}),
                    "rendition": choice.rendition.label if choice and choice.rendition else "",
                    "forced": bool(choice and choice.forced),
@@ -369,7 +376,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         except OSError as e:
             log(f"control: couldn't hand the source to the worker ({e}); it will probe on its own")
             return target, quality, False
-        last_src.update(url=url, src=src, primary_src=last_src.get("primary_src") or src, caps=caps, from_page=from_page, params=dict(params or {}))
+        last_src.update(url=url, src=src, primary_src=last_src.get("primary_src") or src, caps=caps, from_page=from_page, params=dict(params or {}), quality=quality)
         return target, quality, True
 
     def relaunch_current(
@@ -387,7 +394,28 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         source_file = ""
         effective_params = dict(params if params is not None else (last_src.get("params") or {}))
         if last_src["src"] is not None and last_src["url"] == u:
-            media, qy, ok = _handoff(u, last_src["src"], last_src["caps"], qy, last_src["from_page"],
+            cur_src = last_src["src"]
+            rends = getattr(cur_src, "renditions", None) or []
+            res_name = getattr(cur_src, "resolver", "") or ""
+            needs_reresolve = False
+            if res_name.startswith("youtube-live") and qy != last_src.get("quality", "best"):
+                needs_reresolve = True
+            elif qy and qy not in ("", "best"):
+                if qy.startswith("itag:"):
+                    needs_reresolve = not any(r.id == qy for r in rends)
+                elif not getattr(cur_src, "is_master", False) and res_name.startswith("youtube"):
+                    needs_reresolve = not any(r.quality == qy or r.id == qy for r in rends)
+            if needs_reresolve:
+                try:
+                    hmap_rr = _headers_list_to_map(headers) if isinstance(headers, list) else (dict(headers) if isinstance(headers, dict) else {})
+                    resolved = ResolverRegistry.resolve(u, hmap=hmap_rr, caps=last_src["caps"], quality=qy or "best")
+                    if resolved:
+                        cur_src = resolved[0]
+                        last_src["src"] = cur_src
+                        last_src["primary_src"] = cur_src
+                except Exception as e_rr:
+                    log(f"control: quality re-resolve failed for {qy}: {e_rr}", logging.DEBUG)
+            media, qy, ok = _handoff(u, cur_src, last_src["caps"], qy, last_src["from_page"],
                                      effective_params,
                                      pinned_by=pinned_by)
             if ok:
@@ -404,6 +432,7 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             cast_info=cast,
             title=title,
             headers=headers,
+            others=bool(last_src.get("others")),
             awake=True,
             meta=True,
             profile=profile,
@@ -505,6 +534,8 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 q = urllib.parse.parse_qs(u.query)
                 if u.path in ("/stream", "/preview"):
                     self._stream(q)
+                elif self._dispatch_preview_get(u.path):
+                    return
                 else:
                     self.send_response(404)
                     self.send_header("Content-Length", "0")
@@ -541,7 +572,8 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         def _vpn_gate(self, path):
             """VPN-only policy: requests that resolve or fetch from the internet are refused while the VPN
             isn't carrying traffic. Device control on the LAN (/stop, /status, /devices...) still works."""
-            if path not in _NET_PATHS:
+            is_preview_net = path.startswith("/preview/") and not path.endswith("/close")
+            if path not in _NET_PATHS and not is_preview_net:
                 return True
             from ..utils.vpn import vpn_status
             ok, detail = vpn_status()
@@ -592,11 +624,16 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     "/media_server": self._share_get,
                     "/stream": self._stream,
                     "/preview": self._stream,
+                    "/screen/pull": self._screen_pull,
+                    "/screen/chunks": self._screen_chunks,
+                    "/screen/status": self._screen_status,
                     "/cast/last": self._cast_last,
                     "/last_cast": self._cast_last,
                 }.get(u.path)
                 if handler:
                     handler(q)
+                elif self._dispatch_preview_get(u.path):
+                    return
                 else:
                     self._json({"ok": False, "error": "not found"}, 404)
             except Exception as e:
@@ -617,12 +654,37 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     length = int(self.headers.get("Content-Length", 0) or 0)
                 except ValueError:
                     length = 0
-                max_len = 1048576 if u.path in ("/playlists", "/playlists/import", "/playlists/update") else 262144
+                if u.path == "/screen/chunk":
+                    max_len = 16777216
+                elif u.path in ("/playlists", "/playlists/import", "/playlists/update"):
+                    max_len = 1048576
+                else:
+                    max_len = 262144
                 if length > max_len:
                     self._json({"ok": False, "error": "request too large"}, 413)
                     return
+                if u.path == "/screen/chunk":
+                    raw_body = self.rfile.read(length) if length > 0 else b""
+                    if not self._vpn_gate(u.path):
+                        return
+                    self._screen_chunk(urllib.parse.parse_qs(u.query), raw_body)
+                    return
                 body = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else ""
                 if not self._vpn_gate(u.path):
+                    return
+                if u.path == "/screen/start":
+                    self._screen_start(urllib.parse.parse_qs(u.query), body)
+                    return
+                if u.path == "/screen/stop":
+                    self._screen_stop(urllib.parse.parse_qs(u.query), body)
+                    return
+                if u.path == "/preview/plan":
+                    self._preview_plan(body)
+                    return
+                m_pclose = re.match(r"^/preview/([A-Za-z0-9_-]+)/close$", u.path)
+                if m_pclose:
+                    from ..preview import close_preview_session
+                    self._json({"ok": True, "closed": close_preview_session(m_pclose.group(1))})
                     return
                 q = urllib.parse.parse_qs(body)
                 q_url = urllib.parse.parse_qs(u.query)
@@ -870,6 +932,8 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             )
             try:
                 CastPipeline.default().execute(ctx)
+                if ctx.strategy != "screen-cast":
+                    screen_hub.stop_all("superseded")
                 self._json({
                     "ok": True,
                     "casting": True,
@@ -1070,12 +1134,237 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             )
             self._json({"ok": True, "quality": val, "casting": True})
 
+        def _parse_json_or_qs(self, q, raw_body: str = "") -> Dict[str, Any]:
+            data: Dict[str, Any] = {}
+            if raw_body and raw_body.strip():
+                try:
+                    parsed = json.loads(raw_body)
+                    if isinstance(parsed, dict):
+                        data.update(parsed)
+                except Exception:
+                    pass
+            for k, v in q.items():
+                if k not in data and v:
+                    data[k] = v[0]
+            return data
+
+        def _screen_start(self, q, raw_body: str = ""):
+            data = self._parse_json_or_qs(q, raw_body)
+            title = str(data.get("title") or "Tab / Screen Cast")
+            try:
+                width = int(data.get("width") or data.get("w") or 0)
+            except (TypeError, ValueError):
+                width = 0
+            try:
+                height = int(data.get("height") or data.get("h") or 0)
+            except (TypeError, ValueError):
+                height = 0
+            try:
+                fps = int(data.get("fps") or 30)
+            except (TypeError, ValueError):
+                fps = 30
+            mime_type = str(data.get("mimeType") or data.get("mime_type") or "video/webm")
+
+            sess = screen_hub.create(
+                title=title,
+                width=width,
+                height=height,
+                fps=fps,
+                mime_type=mime_type,
+            )
+            actual_port = getattr(getattr(self, "server", None), "server_port", port) or port
+            pull_qs = urllib.parse.urlencode({
+                "sid": sess.sid,
+                "token": TOKEN,
+                "w": sess.width,
+                "h": sess.height,
+                "fps": sess.fps,
+            })
+            pull_url = f"http://127.0.0.1:{actual_port}/screen/pull?{pull_qs}"
+            log(f"control: screen session {sess.sid} started ({sess.width}x{sess.height}@{sess.fps}, {sess.mime_type})")
+            self._json({
+                "ok": True,
+                "sid": sess.sid,
+                "pull_url": pull_url,
+                "status": sess.status(),
+            })
+
+        def _screen_chunk(self, q, raw_body: bytes):
+            sid = (q.get("sid", [""])[0]).strip()
+            if not sid:
+                self._json({"ok": False, "error": "missing sid"}, 400)
+                return
+            sess = screen_hub.get(sid)
+            if sess is None:
+                self._json({"ok": False, "error": "unknown screen session"}, 404)
+                return
+            if sess.closed:
+                self._json({"ok": False, "error": "screen session closed", "closed": True}, 409)
+                return
+            ok = sess.push(raw_body)
+            self._json({"ok": ok, "sid": sid, "bytes_received": sess.bytes_received})
+
+        def _screen_stop(self, q, raw_body: str = ""):
+            data = self._parse_json_or_qs(q, raw_body)
+            sid = str(data.get("sid") or "").strip()
+            reason = str(data.get("reason") or "stopped")
+            if sid:
+                stopped = 1 if screen_hub.stop(sid, reason=reason) else 0
+            else:
+                stopped = screen_hub.stop_all(reason=reason)
+            self._json({"ok": True, "stopped": stopped})
+
+        def _screen_status(self, q):
+            sid = (q.get("sid", [""])[0]).strip()
+            if sid:
+                sess = screen_hub.get(sid)
+                if sess is None:
+                    self._json({"ok": False, "error": "unknown screen session"}, 404)
+                    return
+                self._json({"ok": True, "session": sess.status()})
+                return
+            self._json({"ok": True, "sessions": screen_hub.list_status()})
+
+        def _screen_chunks(self, q):
+            sid = (q.get("sid", [""])[0]).strip()
+            try:
+                since = int((q.get("since", ["0"])[0]).strip() or "0")
+            except ValueError:
+                since = 0
+            sess = screen_hub.get(sid) if sid else None
+            if sess is None:
+                # Fallback: serve persisted disk recording from prior session / daemon restart
+                rec_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "streaming-lan-cast", "recordings")
+                disk_path = ""
+                disk_mime = "video/webm"
+                if sid and sid.isalnum():
+                    for ext, m in ((".webm", "video/webm"), (".mp4", "video/mp4")):
+                        cand = os.path.join(rec_dir, f"slc_rec_{sid}{ext}")
+                        if os.path.isfile(cand):
+                            disk_path, disk_mime = cand, m
+                            break
+                if not disk_path:
+                    self._json({"ok": False, "error": "unknown screen session"}, 404)
+                    return
+                data = b""
+                if since == 0:
+                    try:
+                        with open(disk_path, "rb") as fp:
+                            data = fp.read()
+                    except OSError:
+                        data = b""
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Slc-Next-Seq", "1")
+                self.send_header("X-Slc-Closed", "1")
+                self.send_header("X-Slc-Mime", disk_mime)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Expose-Headers", "X-Slc-Next-Seq, X-Slc-Closed, X-Slc-Mime")
+                self.end_headers()
+                if data:
+                    try:
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                return
+            next_seq, data, is_closed = sess.read_chunks_since(since)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Slc-Next-Seq", str(next_seq))
+            self.send_header("X-Slc-Closed", "1" if is_closed else "0")
+            self.send_header("X-Slc-Mime", sess.mime_type or "video/webm")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "X-Slc-Next-Seq, X-Slc-Closed, X-Slc-Mime")
+            self.end_headers()
+            if data:
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+
+        def _screen_pull(self, q):
+            sid = (q.get("sid", [""])[0]).strip()
+            sess = screen_hub.get(sid) if sid else None
+            if sess is None:
+                self._json({"ok": False, "error": "unknown screen session"}, 404)
+                return
+            from_start = (q.get("from", [""])[0]).strip() == "0"
+            rec_path = sess.recording_path
+            if sess.closed and rec_path and os.path.isfile(rec_path):
+                size = os.path.getsize(rec_path)
+                rng_hdr = (self.headers.get("Range") or "").strip()
+                start, end = 0, max(0, size - 1)
+                status = 200
+                if rng_hdr.startswith("bytes=") and size > 0:
+                    spec = rng_hdr[6:].split(",")[0].strip()
+                    p0, _, p1 = spec.partition("-")
+                    try:
+                        if p0:
+                            start = max(0, int(p0))
+                            end = int(p1) if p1 else (size - 1)
+                        elif p1:
+                            start = max(0, size - int(p1))
+                        end = min(end, size - 1)
+                        if start <= end < size:
+                            status = 206
+                        else:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.end_headers()
+                            return
+                    except ValueError:
+                        start, end, status = 0, size - 1, 200
+                length = (end - start + 1) if size > 0 else 0
+                self.send_response(status)
+                self.send_header("Content-Type", sess.mime_type or "video/webm")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(length))
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    with open(rec_path, "rb") as fp:
+                        fp.seek(start)
+                        rem = length
+                        while rem > 0:
+                            buf = fp.read(min(262144, rem))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            rem -= len(buf)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", sess.mime_type or "video/webm")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                it = sess.iter_from_start() if from_start else sess.wait_and_iter()
+                for chunk in it:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
         def _stop(self, q):
             _safe_unlink(PROXY_ERR_FILE)
             _safe_unlink(PROXY_LINK_FILE)
             from ..config import PLAYLIST_FILE
             _safe_unlink(PLAYLIST_FILE)
             _finalize_and_record_previous_attempt(state_mgr.state.url, state_mgr.state.device, wait_s=3.0)
+            screen_hub.stop_all("stop")
             clear_session()
             pid = _read_pidfile()
             dev = state_mgr.state.device
@@ -1184,7 +1473,8 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
 
         def _queue_get(self, q=None):
             from ..servers.media_server import get_queue_items
-            items = get_queue_items()
+            from ..servers.queue_quality import quality_of
+            items = [dict(it, res=quality_of(it) or it.get("res") or "") for it in get_queue_items()]
             self._json({"ok": True, "items": items, "count": len(items)})
 
         def _queue_post(self, q, body):
@@ -1209,6 +1499,10 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     pass
             if isinstance(items, list):
                 save_queue_items(items, mode=mode)
+                from ..servers.queue_quality import quality_of
+                for it in items:
+                    if isinstance(it, dict):
+                        quality_of(it)          # start looking now, so the lists have it soon
             self._json({"ok": True, "count": len(items) if isinstance(items, list) else 0, "mode": mode or "playlist"})
 
         def _parse_body_dict(self, q, body):
@@ -1483,163 +1777,82 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         def _send_stream_cors(self):
             ao = self._allow_origin()
             self.send_header("Access-Control-Allow-Origin", ao or "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Range, X-LanCast-Token, Content-Type")
-            self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Type")
+            self.send_header(
+                "Access-Control-Expose-Headers",
+                "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Slc-Error, X-Slc-Reason, X-Slc-Duration, X-Slc-Live, X-Slc-Yt-State",
+            )
             if ao:
                 self.send_header("Vary", "Origin")
 
-        def _stream_ffmpeg_fmp4(self, media_url: str, headers: Dict[str, str], audio_url: str = "", start_at: float = 0.0) -> bool:
-            """Remux an HLS or separate-audio DASH stream into fragmented MP4 for browser <video>."""
-            ff = _ffmpeg_bin()
-            if not ff:
-                return False
+        def _send_stream_error(self, code: int, msg: str, reason: str = ""):
+            clean_msg = re.sub(r"[\r\n\x00]+", " ", str(msg or "")).strip()[:240]
+            payload = json.dumps({"ok": False, "code": code, "reason": reason, "error": clean_msg}).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            if clean_msg:
+                self.send_header("X-Slc-Error", clean_msg)
+            if reason:
+                self.send_header("X-Slc-Reason", re.sub(r"[\r\n\x00]+", "", str(reason))[:64])
+            self._send_stream_cors()
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
 
-            hdr_lines = []
-            ua = ""
-            for k, v in (headers or {}).items():
-                ks = str(k).strip()
-                vs = re.sub(r"[\r\n\x00]+", "", str(v or "").strip())
-                if not ks or not vs:
-                    continue
-                if ks.lower() == "user-agent":
-                    ua = vs
-                else:
-                    hdr_lines.append(f"{ks}: {vs}")
-            hdr_blob = ("\r\n".join(hdr_lines) + "\r\n") if hdr_lines else ""
+        def _preview_plan(self, body: str):
+            from ..preview import PreviewPlanError, create_preview_plan
+            try:
+                payload = json.loads(body) if body else {}
+            except Exception:
+                self._send_stream_error(400, "Invalid JSON payload", reason="invalid_json")
+                return
+            if not isinstance(payload, dict):
+                self._send_stream_error(400, "Expected JSON object", reason="invalid_payload")
+                return
+            url = str(payload.get("url") or "").strip()
+            page_url = str(payload.get("page_url") or "").strip()
+            quality = _safe_quality(str(payload.get("quality") or "").strip())
+            title = str(payload.get("title") or "").strip()
+            headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+            candidates = payload.get("candidates") if isinstance(payload.get("candidates"), list) else []
+            supported_codecs = payload.get("supported_codecs") if isinstance(payload.get("supported_codecs"), list) else None
+            tok = (self.headers.get("X-LanCast-Token") or "").strip() or TOKEN
+            try:
+                sess = create_preview_plan(
+                    url=url,
+                    page_url=page_url,
+                    quality=quality,
+                    headers=headers,
+                    candidates=candidates,
+                    supported_codecs=supported_codecs,
+                    title=title,
+                )
+            except PreviewPlanError as exc:
+                self._send_stream_error(exc.code, exc.message, reason=exc.reason)
+                return
+            self._json(sess.to_plan_dict(token=tok))
 
-            def _build_cmd(audio_codec: str, use_adtstoasc: bool) -> List[str]:
-                cmd = [ff, "-nostdin", "-loglevel", "error"]
-                if ua:
-                    cmd.extend(["-user_agent", ua])
-                if hdr_blob:
-                    cmd.extend(["-headers", hdr_blob])
-                if start_at and start_at > 0:
-                    cmd.extend(["-ss", f"{float(start_at):.3f}"])
-                cmd.extend(["-i", media_url])
-                if audio_url:
-                    if ua:
-                        cmd.extend(["-user_agent", ua])
-                    if hdr_blob:
-                        cmd.extend(["-headers", hdr_blob])
-                    cmd.extend(["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0"])
-                cmd.extend(["-c:v", "copy", "-c:a", audio_codec])
-                if use_adtstoasc and not audio_url:
-                    cmd.extend(["-bsf:a", "aac_adtstoasc"])
-                cmd.extend([
-                    "-f", "mp4",
-                    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-                    "pipe:1",
-                ])
-                return cmd
-
-            attempts = [("copy", True), ("aac", False)] if not audio_url else [("copy", False), ("aac", False)]
-            for audio_codec, use_adt in attempts:
-                proc = None
-                stderr_lines: List[str] = []
-                try:
-                    proc = subprocess.Popen(
-                        _build_cmd(audio_codec, use_adt),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        creationflags=NO_WINDOW,
-                    )
-                    if proc.stderr:
-                        def _drain_err(pipe=proc.stderr, sink=stderr_lines):
-                            try:
-                                for raw_ln in pipe:
-                                    txt = raw_ln.decode("utf-8", "replace").strip()
-                                    if txt:
-                                        sink.append(txt[:240])
-                                        if len(sink) > 12:
-                                            del sink[0]
-                            except Exception:
-                                pass
-                        threading.Thread(target=_drain_err, daemon=True).start()
-
-                    out_fd = -1
-                    if proc.stdout:
-                        try:
-                            out_fd = proc.stdout.fileno()
-                        except Exception:
-                            out_fd = -1
-                    first_chunk = b""
-                    if out_fd >= 0:
-                        ready, _, _ = select.select([out_fd], [], [], 15.0)
-                        if ready:
-                            first_chunk = os.read(out_fd, 65536)
-                        else:
-                            log(f"control: ffmpeg preview remux timed out waiting for headers ({audio_codec})", logging.DEBUG)
-                    elif proc.stdout:
-                        first_chunk = proc.stdout.read(8192)
-                    if not first_chunk:
-                        if stderr_lines:
-                            log(f"control: ffmpeg preview remux failed ({audio_codec}): {' | '.join(stderr_lines[-3:])}", logging.DEBUG)
-                        if proc.poll() is None:
-                            proc.terminate()
-                            proc.wait(timeout=2)
-                        continue
-                    self.send_response(200)
-                    self.send_header("Content-Type", "video/mp4")
-                    self.send_header("Accept-Ranges", "none")
-                    self._send_stream_cors()
-                    self.end_headers()
-                    self.wfile.write(first_chunk)
-                    while True:
-                        chunk = os.read(out_fd, 65536) if out_fd >= 0 else (proc.stdout.read(65536) if proc.stdout else b"")
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                    return True
-                except (BrokenPipeError, ConnectionResetError):
-                    return True
-                except Exception as exc:
-                    log(f"control: ffmpeg preview remux error: {exc}", logging.DEBUG)
-                finally:
-                    if proc is not None:
-                        try:
-                            if proc.poll() is None:
-                                proc.terminate()
-                                proc.wait(timeout=2)
-                        except Exception:
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
+        def _dispatch_preview_get(self, path: str) -> bool:
+            from ..preview import serve_preview_init, serve_preview_live, serve_preview_media, serve_preview_segment
+            m_media = re.match(r"^/preview/([A-Za-z0-9_-]+)/media$", path)
+            if m_media:
+                serve_preview_media(self, m_media.group(1))
+                return True
+            m_live = re.match(r"^/preview/([A-Za-z0-9_-]+)/live$", path)
+            if m_live:
+                serve_preview_live(self, m_live.group(1))
+                return True
+            m_init = re.match(r"^/preview/([A-Za-z0-9_-]+)/init/([A-Za-z0-9_-]+)(?:/([A-Za-z0-9_-]+))?$", path)
+            if m_init:
+                serve_preview_init(self, m_init.group(1), m_init.group(2), m_init.group(3) or "0")
+                return True
+            m_seg = re.match(r"^/preview/([A-Za-z0-9_-]+)/seg/([A-Za-z0-9_-]+)/(\d+)$", path)
+            if m_seg:
+                serve_preview_segment(self, m_seg.group(1), m_seg.group(2), int(m_seg.group(3)))
+                return True
             return False
-
-        def _rewrite_m3u8_for_preview(self, text: str, base_url: str, headers: Dict[str, str]) -> str:
-            """Rewrite relative/absolute URIs in an HLS playlist to route through /stream."""
-            tok = (self.headers.get("X-LanCast-Token") or "").strip()
-            if not tok:
-                try:
-                    tok = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("token", [""])[0]
-                except Exception:
-                    tok = ""
-            hdr_param = json.dumps(headers) if headers else ""
-
-            def _proxy_uri(raw_uri: str) -> str:
-                abs_uri = urllib.parse.urljoin(base_url, raw_uri)
-                qp = {"url": abs_uri}
-                if tok:
-                    qp["token"] = tok
-                if hdr_param:
-                    qp["headers"] = hdr_param
-                return "/stream?" + urllib.parse.urlencode(qp)
-
-            out_lines = []
-            for line in text.splitlines():
-                s = line.strip()
-                if not s:
-                    out_lines.append(line)
-                elif s.startswith("#"):
-                    if 'URI="' in s:
-                        s = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{_proxy_uri(m.group(1))}"', s)
-                    out_lines.append(s)
-                else:
-                    out_lines.append(_proxy_uri(s))
-            return "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
 
         def _serve_mp4_bytes(self, data: bytes, dummy_hdr: bool = False):
             from ..servers.mp4_hls_slicer import format_range_response
@@ -1679,18 +1892,11 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
             raw_url = normalize_media_url((q.get("url", [""])[0] or "").strip())
             if not raw_url or not _is_http_url(raw_url):
                 log(f"stream: rejected invalid url={raw_url[:80]!r}", logging.WARNING)
-                self.send_error(400, "Missing or invalid http(s) url parameter")
+                self._send_stream_error(400, "Missing or invalid http(s) url parameter", reason="invalid_url")
                 return
 
             page_url = normalize_media_url((q.get("page_url", [""])[0] or "").strip())
-            preview_mode = (q.get("preview", [""])[0] or "").strip().lower() in ("1", "true", "yes")
             fallback_dummy = (q.get("fallback_dummy", [""])[0] or "").strip().lower() in ("1", "true", "yes")
-            try:
-                start_at = max(0.0, float(q.get("t", ["0"])[0] or 0.0))
-            except ValueError:
-                start_at = 0.0
-            req_format = (q.get("format", [""])[0] or "").strip().lower()
-            log(f"stream: {self.command} preview={preview_mode} range={self.headers.get('Range') or '-'} url={_redact_url(raw_url)[:120]}")
 
             headers_raw = q.get("headers", [""])[0]
             headers = {}
@@ -1736,217 +1942,32 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 prefix = upstream_range.rstrip("-")
                 upstream_range = f"{prefix}-{prefix.split('=')[-1]}"
 
-            candidates = []
-            if _is_http_url(raw_url):
-                candidates.append(raw_url)
-            medias_param = q.get("medias", [""])[0]
-            if medias_param:
-                try:
-                    m_list = json.loads(medias_param)
-                    if isinstance(m_list, list):
-                        for u in m_list:
-                            u_norm = normalize_media_url(u)
-                            if u_norm and _is_http_url(u_norm) and u_norm not in candidates:
-                                candidates.append(u_norm)
-                except Exception:
-                    pass
-
-            from ..servers.media_server import get_queue_items
-            for it in get_queue_items():
-                if it.get("url") == raw_url or it.get("media") == raw_url:
-                    for u in (it.get("medias") or []):
-                        u_norm = normalize_media_url(u)
-                        if u_norm and _is_http_url(u_norm) and u_norm not in candidates:
-                            candidates.append(u_norm)
-                    if it.get("media"):
-                        im_norm = normalize_media_url(it["media"])
-                        if im_norm and _is_http_url(im_norm) and im_norm not in candidates:
-                            candidates.append(im_norm)
-
-            if len(candidates) <= 2:
-                for alt_q in ("1440P", "1080P", "720P", "2048P", "2160P"):
-                    for base_u in list(candidates)[:1]:
-                        if re.search(r"\b(2048P|2160P|1440P|1080P|720P)\b", base_u, re.I):
-                            syn = re.sub(r"\b(2048P|2160P|1440P|1080P|720P)\b", alt_q, base_u, flags=re.I)
-                            if syn not in candidates:
-                                candidates.append(syn)
-
-            def _is_hls_candidate(u: str, ct: str = "") -> bool:
-                path_low = urllib.parse.urlsplit(u).path.lower()
-                ctl = (ct or "").lower()
-                return path_low.endswith((".m3u8", ".m3u")) or "mpegurl" in ctl
-
             from ..servers.fetch import FetchClient, NullPacer
             client = FetchClient(pacer=NullPacer(max_bytes=0), default_headers=headers)
             resp = None
-            chosen_cand = raw_url
-            chosen_audio = ""
-            last_err = "No candidates"
-
-            def _try_fetch(cand_url: str):
-                nonlocal last_err
-                cand_range = None if _is_hls_candidate(cand_url) else upstream_range
-                try:
-                    r = client.fetch(cand_url, timeout=12.0, range_header=cand_range)
-                    status = r.status_code
-                    ct = r.headers.get("Content-Type", "")
-                    if status in (200, 206) and not ("text/html" in ct.lower() and not cand_url.endswith(".html")):
-                        return r
-                    r.close()
-                    last_err = f"HTTP {status} {ct}"
-                except Exception as e:
-                    last_err = str(e)
-                return None
-
-            for cand in candidates:
-                r = _try_fetch(cand)
-                if r is not None:
-                    resp = r
-                    chosen_cand = cand
-                    break
+            last_err = "Upstream rejected"
+            try:
+                resp = client.fetch(raw_url, timeout=12.0, range_header=upstream_range)
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status_code not in (200, 206) or ("text/html" in ct and not raw_url.split("?")[0].lower().endswith(".html")):
+                    last_err = f"HTTP {resp.status_code} {ct}"
+                    resp.close()
+                    resp = None
+            except Exception as exc:
+                last_err = str(exc)
+                resp = None
 
             if resp is None:
-                # Fallback 1: dynamically resolve page URL via ResolverRegistry (YouTube/Twitch/Kick/etc.)
-                resolve_target = page_url if _is_http_url(page_url) else raw_url
-                if _is_http_url(resolve_target) and not re.search(r"\.(?:mp4|m3u8|webm|mpd)(?:\?|$)", resolve_target, re.I):
-                    try:
-                        resolved_sources = ResolverRegistry.resolve(resolve_target, hmap=headers)
-                    except Exception as e:
-                        log(f"_stream: ResolverRegistry failed for {resolve_target[:80]}: {e}", logging.INFO)
-                        resolved_sources = []
-                    for src in resolved_sources or []:
-                        if getattr(src, "auth", None) and getattr(src.auth, "headers", None):
-                            for hk, hv in src.auth.headers.items():
-                                if hk and hv and not any(ek.lower() == hk.lower() for ek in headers):
-                                    headers[hk] = hv
-                        # Prefer progressive direct file rendition for browser preview when available
-                        picked_url = ""
-                        picked_audio = ""
-                        rends = list(getattr(src, "renditions", None) or [])
-                        if preview_mode and rends:
-                            prog = [
-                                rd for rd in rends
-                                if getattr(rd, "url", "")
-                                and getattr(rd, "audio", "muxed") != "separate"
-                                and not getattr(rd, "audio_url", "")
-                                and not _is_hls_candidate(rd.url)
-                                and not urllib.parse.urlsplit(rd.url).path.lower().endswith(".mpd")
-                            ]
-                            if prog:
-                                prog.sort(key=lambda rd: int(getattr(rd, "height", 0) or 0), reverse=True)
-                                picked_url = prog[0].url
-                        if not picked_url:
-                            picked_url = getattr(src, "url", "") or ""
-                            picked_audio = getattr(src, "audio_url", "") or ""
-                            if not picked_audio and rends:
-                                sep = [rd for rd in rends if getattr(rd, "url", "") and getattr(rd, "audio_url", "")]
-                                if sep:
-                                    sep.sort(key=lambda rd: int(getattr(rd, "height", 0) or 0), reverse=True)
-                                    picked_url = sep[0].url
-                                    picked_audio = sep[0].audio_url
-                        if picked_url and _is_http_url(picked_url):
-                            if picked_audio and (preview_mode or req_format == "mp4"):
-                                chosen_cand = picked_url
-                                chosen_audio = picked_audio
-                                break
-                            r = _try_fetch(picked_url)
-                            if r is not None:
-                                resp = r
-                                chosen_cand = picked_url
-                                chosen_audio = picked_audio
-                                break
-
-            if resp is None and not chosen_audio:
-                # Fallback 2: dynamically scrape parent page HTML for direct video ladder sources
-                scrape_target = page_url if _is_http_url(page_url) else raw_url
-                if _is_http_url(scrape_target) and not re.search(r"\.(?:mp4|m3u8|webm)(?:\?|$)", scrape_target, re.I):
-                    discovered = extract_page_media_sources(scrape_target, default_headers=headers)
-                    for cand in discovered:
-                        if cand in candidates:
-                            continue
-                        r = _try_fetch(cand)
-                        if r is not None:
-                            resp = r
-                            chosen_cand = cand
-                            break
-
-            if resp is None and not chosen_audio:
-                log(f"stream: 502 upstream rejected url={_redact_url(raw_url)[:100]} err={last_err}", logging.WARNING)
                 if fallback_dummy:
                     from ..servers.mp4_hls_slicer import generate_white_mp4_bytes
                     d_bytes = generate_white_mp4_bytes(5.0)
                     if d_bytes:
                         self._serve_mp4_bytes(d_bytes, dummy_hdr=True)
                         return
-                self.send_error(502, f"Upstream rejected media request: {last_err}")
+                self._send_stream_error(502, f"Upstream rejected media request: {last_err}", reason="upstream_rejected")
                 return
 
-            is_hls = _is_hls_candidate(chosen_cand, resp.headers.get("Content-Type", "") if resp else "")
-            if (is_hls or chosen_audio) and (preview_mode or req_format == "mp4"):
-                if is_hls and not chosen_audio and resp is not None and self.command != "HEAD":
-                    try:
-                        m3u8_text = b"".join(resp.iter_content(65536)).decode("utf-8", "replace")
-                        if "#EXT-X-STREAM-INF" in m3u8_text and "#EXTINF" not in m3u8_text:
-                            from ..servers.manifest.variants import parse_master_variants
-                            variants = parse_master_variants(chosen_cand, m3u8_text)
-                            if variants:
-                                req_q = (q.get("quality", [""])[0] or "").strip()
-                                picked = None
-                                if req_q and req_q != "best":
-                                    m_h = re.match(r"(\d+)", req_q)
-                                    if m_h:
-                                        want_h = int(m_h.group(1))
-                                        picked = next((v for v in variants if v.get("height") == want_h), None)
-                                        if picked is None:
-                                            le = [v for v in variants if (v.get("height") or 0) <= want_h]
-                                            picked = le[0] if le else variants[-1]
-                                if picked is None:
-                                    picked = variants[0]
-                                m_aud_grp = re.search(r'AUDIO="([^"]+)"', picked.get("inf") or "")
-                                if m_aud_grp:
-                                    grp = re.escape(m_aud_grp.group(1))
-                                    m_media = re.search(
-                                        rf'#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*GROUP-ID="{grp}"[^\n]*URI="([^"]+)"',
-                                        m3u8_text,
-                                    )
-                                    if m_media:
-                                        chosen_audio = urllib.parse.urljoin(chosen_cand, m_media.group(1))
-                                chosen_cand = picked["url"]
-                    except Exception:
-                        pass
-                if resp is not None:
-                    resp.close()
-                    resp = None
-                if self.command == "HEAD":
-                    self.send_response(200)
-                    self.send_header("Content-Type", "video/mp4")
-                    self.send_header("Accept-Ranges", "none")
-                    self._send_stream_cors()
-                    self.end_headers()
-                    return
-                if self._stream_ffmpeg_fmp4(chosen_cand, headers, audio_url=chosen_audio, start_at=start_at):
-                    return
-                if chosen_audio:
-                    self.send_error(502, "Failed to remux multi-track preview stream")
-                    return
-                # Re-fetch raw playlist for fallback below if ffmpeg isn't available
-                resp = _try_fetch(chosen_cand)
-                if resp is None:
-                    self.send_error(502, f"Upstream rejected media request: {last_err}")
-                    return
-
             try:
-                if is_hls and self.command != "HEAD":
-                    raw_playlist = b"".join(resp.iter_content(65536)).decode("utf-8", "replace")
-                    rewritten = self._rewrite_m3u8_for_preview(raw_playlist, chosen_cand, headers).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                    self.send_header("Content-Length", str(len(rewritten)))
-                    self._send_stream_cors()
-                    self.end_headers()
-                    self.wfile.write(rewritten)
-                    return
-
                 cr = resp.headers.get("Content-Range", "")
                 cr_match = re.search(r"bytes\s+(\d+)-(\d+)/(\d+)$", cr)
                 if cr_match:
@@ -1957,8 +1978,25 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     total_len = tot_m.group(1) if tot_m else ""
                     range_len = None
 
+                body = iter(resp.iter_content(65536)) if self.command != "HEAD" else iter(())
+                head, wrapped_at, kind = b"", 0, ""
+                if upstream_range == "bytes=0-":
+                    pictures = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8")
+                    for chunk in body:
+                        head += chunk
+                        if len(head) >= 4 and (not head.startswith(pictures) or len(head) >= 8192):
+                            break
+                    if head.startswith(pictures):
+                        kind, at = media_signature(head)
+                        wrapped_at = max(0, at)
+
                 send_partial = bool(range_hdr and (resp.status_code == 206 or cr))
-                if send_partial:
+                if wrapped_at:
+                    self.send_response(200)
+                    full = total_len or resp.headers.get("Content-Length", "")
+                    if str(full).isdigit():
+                        self.send_header("Content-Length", str(int(full) - wrapped_at))
+                elif send_partial:
                     self.send_response(206)
                     if cr:
                         self.send_header("Content-Range", cr)
@@ -1973,16 +2011,17 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     elif "Content-Length" in resp.headers:
                         self.send_header("Content-Length", resp.headers["Content-Length"])
 
-                self.send_header("Content-Type", resp.headers.get("Content-Type", "video/mp4"))
-                self.send_header("Accept-Ranges", "bytes")
+                ctype = resp.headers.get("Content-Type", "video/mp4")
+                if wrapped_at:
+                    ctype = "video/mp2t" if kind == "ts" else "video/mp4"
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "none" if wrapped_at else "bytes")
                 self._send_stream_cors()
                 self.end_headers()
-
-                if self.command == "HEAD":
-                    return
-
-                for chunk in resp.iter_content(65536):
-                    self.wfile.write(chunk)
+                if self.command != "HEAD":
+                    self.wfile.write(head[wrapped_at:])
+                    for chunk in body:
+                        self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
@@ -2795,6 +2834,10 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
         server.serve_forever()
     finally:
         _SHUTDOWN_EVENT.set()
+        try:
+            screen_hub.stop_all("shutdown")
+        except Exception:
+            pass
         try:
             from ..servers.media_server import stop_media_server
             stop_media_server()

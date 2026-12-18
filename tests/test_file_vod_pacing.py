@@ -78,6 +78,17 @@ class TestFileVodPacing(unittest.TestCase):
         self.assertEqual(data, BODY)
         self.assertLess(dt, 1.5)
 
+    def test_a_seek_past_the_window_is_not_held_back(self):
+        # 6 MiB over 600 s, window 200 s, playback at 0: a read from 500 s is past the window, and the
+        # 100 s left after it fit inside once the clock has moved there
+        clock = PlaybackClock()
+        clock.report(0.0)
+        start = len(BODY) * 5 // 6
+        data, dt = self._get(Pacer(clock, max_ahead_s=200), duration=600.0, rng=f"bytes={start}-")
+        self.assertEqual(data, BODY[start:])
+        self.assertLess(dt, 4.0)                 # held back, it would wait 8 s first
+        self.assertGreaterEqual(clock.position(), 499.0)
+
     def test_renderer_duration_turns_pacing_on(self):
         # no probe duration; the renderer reports 4 s for 6 MiB (12.6 Mbit/s). With the position held
         # at 0 and the smallest window (1 s), the first ~1.6 MB stream at once and the other ~4.7 MB

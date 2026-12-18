@@ -51,20 +51,13 @@ def _dash_url_refresher(page_url, format_ids, upstreams, min_gap=10.0):
     return refresh
 
 
-def _probe_dash_ranges(url, ua):
-    """Probe byte offsets for DASH MP4 header (init) and index (sidx)."""
-    client = FetchClient(NullPacer(), default_headers={"User-Agent": ua})
-    try:
-        head = client.fetch_bytes(url, headers={"Range": "bytes=0-262143"}, timeout=15)
-    except Exception as e:
-        log(f"cast: DASH probe fetch failed: {type(e).__name__}: {str(e)[:60]}")
-        return None
+def _scan_mp4_index(buf: bytes):
     off, moov_end, sidx = 0, 0, None
-    while off + 8 <= len(head):
-        size = int.from_bytes(head[off:off + 4], "big")
-        typ = head[off + 4:off + 8]
-        if size == 1 and off + 16 <= len(head):
-            size = int.from_bytes(head[off + 8:off + 16], "big")
+    while off + 8 <= len(buf):
+        size = int.from_bytes(buf[off:off + 4], "big")
+        typ = buf[off + 4:off + 8]
+        if size == 1 and off + 16 <= len(buf):
+            size = int.from_bytes(buf[off + 8:off + 16], "big")
         if size <= 0:
             break
         if typ == b"moov":
@@ -73,6 +66,38 @@ def _probe_dash_ranges(url, ua):
             sidx = (off, off + size - 1)
             break
         off += size
+    return moov_end, sidx
+
+
+def _probe_dash_ranges(url, ua, max_probe_bytes: int = 4 * 1024 * 1024):
+    """Probe byte offsets for DASH MP4 header (init) and index (sidx), extending past 512KB when needed."""
+    client = FetchClient(NullPacer(), default_headers={"User-Agent": ua})
+    try:
+        head = client.fetch_bytes(url, headers={"Range": "bytes=0-262143"}, timeout=15)
+    except Exception as e:
+        log(f"cast: DASH probe fetch failed: {type(e).__name__}: {str(e)[:60]}")
+        return None
+    moov_end, sidx = _scan_mp4_index(head)
+    if (not moov_end or not sidx) and len(head) >= 262144:
+        try:
+            tail = client.fetch_bytes(url, headers={"Range": "bytes=262144-524287"}, timeout=15)
+            if tail:
+                head = head + tail
+                moov_end, sidx = _scan_mp4_index(head)
+        except Exception:
+            pass
+    while (not moov_end or not sidx) and len(head) < max_probe_bytes and len(head) >= 524288:
+        next_end = min(max_probe_bytes - 1, len(head) + 524288 - 1)
+        if next_end < len(head):
+            break
+        try:
+            more = client.fetch_bytes(url, headers={"Range": f"bytes={len(head)}-{next_end}"}, timeout=15)
+        except Exception:
+            break
+        if not more:
+            break
+        head = head + more
+        moov_end, sidx = _scan_mp4_index(head)
     if moov_end and sidx:
         return (moov_end - 1, sidx[0], sidx[1])
     log(f"cast: DASH probe found no mp4 index (moov={bool(moov_end)}, first bytes {head[4:8]!r})")

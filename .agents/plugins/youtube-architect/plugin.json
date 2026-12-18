@@ -1,0 +1,11 @@
+{
+  "name": "youtube-architect",
+  "displayName": "YouTube Architect",
+  "version": "1.0.0",
+  "description": "YouTube 3-state (live, ended-live/post-live, normal VOD, upcoming) architecture specialist for streaming-lan-cast.",
+  "suggestedPrompts": [
+    "Audit why a YouTube video is being treated as live instead of VOD",
+    "Implement the 3-state YouTube fix across extension and helper",
+    "Verify Chromecast dash-mpd and 4XVR remux-hls selection on a YouTube video"
+  ]
+}
