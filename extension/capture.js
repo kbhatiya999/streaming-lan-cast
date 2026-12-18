@@ -777,28 +777,50 @@ async function startContainerTabCapture() {
     return false;
   }
 
-  const idealW = (probeInfo.vw > 0) ? Math.max(1280, Math.min(3840, probeInfo.vw)) : 1920;
-  const idealH = (probeInfo.vh > 0) ? Math.max(720, Math.min(2160, probeInfo.vh)) : 1080;
+  const targetW = (probeInfo.vw > 0) ? Math.min(3840, probeInfo.vw) : 1280;
+  const targetH = (probeInfo.vh > 0) ? Math.min(2160, probeInfo.vh) : 720;
 
   let stream = null;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        mandatory: {
-          chromeMediaSource: "tab",
-          chromeMediaSourceId: res.streamId,
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          mandatory: {
+            chromeMediaSource: "tab",
+            chromeMediaSourceId: res.streamId,
+          },
         },
-      },
-      video: {
-        mandatory: {
-          chromeMediaSource: "tab",
-          chromeMediaSourceId: res.streamId,
-          maxWidth: idealW,
-          maxHeight: idealH,
-          maxFrameRate: 30,
+        video: {
+          mandatory: {
+            chromeMediaSource: "tab",
+            chromeMediaSourceId: res.streamId,
+            minWidth: targetW,
+            minHeight: targetH,
+            maxWidth: targetW,
+            maxHeight: targetH,
+            maxFrameRate: 30,
+          },
         },
-      },
-    });
+      });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          mandatory: {
+            chromeMediaSource: "tab",
+            chromeMediaSourceId: res.streamId,
+          },
+        },
+        video: {
+          mandatory: {
+            chromeMediaSource: "tab",
+            chromeMediaSourceId: res.streamId,
+            maxWidth: targetW,
+            maxHeight: targetH,
+            maxFrameRate: 30,
+          },
+        },
+      });
+    }
   } catch (e) {
     if (surgicalOn) {
       await browser.runtime.sendMessage({

@@ -1847,7 +1847,7 @@ async function applySurgicalStage(tabId, frameId, enable, opts = {}) {
     "html.slc-surgical-nocursor, html.slc-surgical-nocursor * { cursor:none !important; }";
 
   try {
-    await browser.scripting.executeScript({
+    const rMain = await browser.scripting.executeScript({
       target: { tabId, frameIds: [targetFrame] },
       args: [stageCss, hideCursor],
       func: (cssText, noCursor) => {
@@ -1860,7 +1860,7 @@ async function applySurgicalStage(tabId, frameId, enable, opts = {}) {
           const score = (playing ? 1e12 : 0) + area;
           return (!pick || score > pick.score) ? { v, score } : pick;
         }, null);
-        if (!best || !best.v) return false;
+        if (!best || !best.v) return null;
         const st = document.createElement("style");
         st.id = "slc-surgical-stage-style";
         st.textContent = cssText;
@@ -1873,7 +1873,16 @@ async function applySurgicalStage(tabId, frameId, enable, opts = {}) {
           cur = cur.parentElement;
         }
         best.v.classList.add("slc-surgical-stage");
-        return true;
+        const r = best.v.getBoundingClientRect();
+        const vw = best.v.videoWidth || r.width || 0;
+        const vh = best.v.videoHeight || r.height || 0;
+        let rw = Math.round(r.width || 0), rh = Math.round(r.height || 0);
+        if (vw > 0 && vh > 0 && rw > 0 && rh > 0) {
+          const scale = Math.min(rw / vw, rh / vh);
+          rw = Math.round(vw * scale);
+          rh = Math.round(vh * scale);
+        }
+        return { rw, rh, iw: window.innerWidth, ih: window.innerHeight };
       },
     });
     if (targetFrame !== 0) {
@@ -1902,9 +1911,10 @@ async function applySurgicalStage(tabId, frameId, enable, opts = {}) {
         },
       }).catch(() => {});
     }
-    return true;
+    const stageRes = rMain && rMain[0] && rMain[0].result;
+    return stageRes ? Object.assign({ ok: true }, stageRes) : { ok: true };
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 
@@ -2223,7 +2233,7 @@ function handleScreenAction(msg) {
     if (msg.frameId != null) screenState.frameId = Number(msg.frameId) || 0;
     return applySurgicalStage(msg.tabId, msg.frameId || 0, !!msg.enable, {
       hideCursor: msg.hideCursor !== false,
-    }).then((ok) => ({ ok }));
+    }).then((res) => (typeof res === "object" && res ? res : { ok: !!res }));
   }
   if (msg.action === "controlCaptureVideo") {
     return controlCaptureVideo(msg.tabId, msg.frameId, msg.op || "status", msg.time, msg.muteTab, msg.startAt);

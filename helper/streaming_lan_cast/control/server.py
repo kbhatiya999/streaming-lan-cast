@@ -624,8 +624,10 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                     "/media_server": self._share_get,
                     "/stream": self._stream,
                     "/preview": self._stream,
+                    "/download": self._download,
                     "/screen/pull": self._screen_pull,
                     "/screen/chunks": self._screen_chunks,
+                    "/screen/download": self._screen_download,
                     "/screen/status": self._screen_status,
                     "/cast/last": self._cast_last,
                     "/last_cast": self._cast_last,
@@ -1224,6 +1226,204 @@ def serve_control(port: int, entrypoint: Optional[str] = None) -> None:
                 self._json({"ok": True, "session": sess.status()})
                 return
             self._json({"ok": True, "sessions": screen_hub.list_status()})
+
+        def _screen_download(self, q):
+            raw_sids = (q.get("sids", [""])[0] or q.get("sid", [""])[0] or "").strip()
+            sids = [s.strip() for s in raw_sids.split(",") if s.strip() and s.strip().isalnum()]
+            title = (q.get("title", ["screen-recording"])[0] or "screen-recording").strip()
+            safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", title).strip(" .") or "screen-recording"
+            rec_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "streaming-lan-cast", "recordings")
+            paths: List[str] = []
+            mime = "video/webm"
+            for sid in sids:
+                sess = screen_hub.get(sid)
+                p = sess.recording_path if sess else ""
+                if sess and sess.mime_type:
+                    mime = sess.mime_type
+                if not p or not os.path.isfile(p):
+                    for ext, m in ((".webm", "video/webm"), (".mp4", "video/mp4")):
+                        cand = os.path.join(rec_dir, f"slc_rec_{sid}{ext}")
+                        if os.path.isfile(cand):
+                            p, mime = cand, m
+                            break
+                if p and os.path.isfile(p):
+                    paths.append(p)
+            if not paths:
+                self._json({"ok": False, "error": "no recorded file found"}, 404)
+                return
+            ext = ".mp4" if "mp4" in mime.lower() else ".webm"
+            fname = f"{safe_name[:80]}{ext}"
+            if len(paths) == 1:
+                size = os.path.getsize(paths[0])
+                self.send_response(200)
+                self.send_header("Content-Type", mime.split(";")[0] or "video/webm")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    with open(paths[0], "rb") as fp:
+                        while True:
+                            buf = fp.read(262144)
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+            ff = _ffmpeg_bin()
+            if not ff:
+                self._json({"ok": False, "error": "ffmpeg not found for multi-part download"}, 500)
+                return
+            import tempfile
+            list_fd, list_path = tempfile.mkstemp(prefix="slc_concat_", suffix=".txt")
+            try:
+                with os.fdopen(list_fd, "w", encoding="utf-8") as lf:
+                    for p in paths:
+                        esc = p.replace("'", "'\\''")
+                        lf.write(f"file '{esc}'\n")
+                out_fmt = "mp4" if ext == ".mp4" else "webm"
+                cmd = [ff, "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy"]
+                if out_fmt == "mp4":
+                    cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof"])
+                cmd.extend(["-f", out_fmt, "pipe:1"])
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4" if out_fmt == "mp4" else "video/webm")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                try:
+                    while True:
+                        buf = proc.stdout.read(262144)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    try: proc.terminate(); proc.wait(timeout=2)
+                    except Exception: pass
+            finally:
+                try: os.unlink(list_path)
+                except OSError: pass
+
+        def _download(self, q):
+            raw_url = normalize_media_url((q.get("url", [""])[0] or "").strip())
+            if not raw_url or not raw_url.startswith(("http://", "https://")):
+                self._send_stream_error(400, "Missing or invalid url", reason="invalid_url")
+                return
+            page_url = normalize_media_url((q.get("page_url", [""])[0] or "").strip())
+            req_quality = (q.get("quality", ["best"])[0] or "best").strip()
+            title = (q.get("title", ["video"])[0] or "video").strip()
+            safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", title).strip(" .") or "video"
+            hdrs: Dict[str, str] = {}
+            raw_h = (q.get("headers", [""])[0] or "").strip()
+            if raw_h:
+                try:
+                    parsed = json.loads(raw_h)
+                    if isinstance(parsed, dict):
+                        hdrs = {str(k): str(v) for k, v in parsed.items() if k and v}
+                except Exception:
+                    pass
+
+            from ..preview.planner import PreviewPlanError, plan_preview
+            try:
+                sess = plan_preview(
+                    source_url=raw_url,
+                    page_url=page_url,
+                    headers=hdrs,
+                    quality=req_quality,
+                    title=title,
+                )
+            except PreviewPlanError as exc:
+                self._send_stream_error(exc.code, exc.message, reason=exc.reason)
+                return
+
+            if sess.kind == "live":
+                self._send_stream_error(400, "Cannot download an unbounded live stream", reason="live")
+                return
+
+            tracks = getattr(sess, "tracks", None) or []
+            if not tracks:
+                self._send_stream_error(404, "No downloadable media track found", reason="no_track")
+                return
+
+            if sess.kind == "direct" and len(tracks) == 1 and getattr(tracks[0], "url", ""):
+                t0 = tracks[0]
+                ext = ".webm" if ".webm" in t0.url.lower() else ".mp4"
+                fname = f"{safe_name[:80]}{ext}"
+                client = FetchClient(headers=getattr(t0, "headers", None) or hdrs, impersonate=True)
+                try:
+                    resp = client.get(t0.url, stream=True, timeout=30.0)
+                except Exception as exc:
+                    self._send_stream_error(502, f"Download fetch failed: {exc}", reason="fetch_failed")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", resp.headers.get("Content-Type") or ("video/webm" if ext == ".webm" else "video/mp4"))
+                if resp.headers.get("Content-Length"):
+                    self.send_header("Content-Length", resp.headers["Content-Length"])
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    for chunk in resp.iter_content(chunk_size=262144):
+                        if chunk:
+                            self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
+            ff = _ffmpeg_bin()
+            if not ff:
+                self._send_stream_error(500, "ffmpeg not found", reason="no_ffmpeg")
+                return
+
+            cmd = [ff, "-hide_banner", "-loglevel", "error"]
+            bridge_stops = []
+            try:
+                for tr in tracks[:2]:
+                    t_url = getattr(tr, "url", "")
+                    t_hdrs = getattr(tr, "headers", None) or hdrs
+                    if not t_url:
+                        continue
+                    if "googlevideo.com" in t_url.lower():
+                        b_url, b_stop = start_fetch_bridge(t_url, t_hdrs)
+                        bridge_stops.append(b_stop)
+                        cmd.extend(["-i", b_url])
+                    else:
+                        if t_hdrs:
+                            h_lines = "".join(f"{k}: {v}\r\n" for k, v in t_hdrs.items())
+                            cmd.extend(["-headers", h_lines])
+                        cmd.extend(["-i", t_url])
+                cmd.extend(["-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+                fname = f"{safe_name[:80]}.mp4"
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                try:
+                    while True:
+                        buf = proc.stdout.read(262144)
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    try: proc.terminate(); proc.wait(timeout=2)
+                    except Exception: pass
+            finally:
+                for stp in bridge_stops:
+                    try: stp()
+                    except Exception: pass
 
         def _screen_chunks(self, q):
             sid = (q.get("sid", [""])[0]).strip()

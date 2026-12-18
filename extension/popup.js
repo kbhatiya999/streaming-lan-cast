@@ -2775,6 +2775,7 @@ async function updateSourceStatus(opts = {}) {
     resetDetectedState("");
     if (card) card.hidden = true;
     if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = true;
+    if ($("detectedDownloadBtn")) $("detectedDownloadBtn").hidden = true;
     if ($("grantTabBtn")) $("grantTabBtn").hidden = hasPerm || tb.id == null;
     if (st) st.textContent = (!hasPerm && tb.id != null)
       ? tOr("enableDetectHint", "Enable source detection (or click the extension toolbar icon on this tab) to read its video.")
@@ -2964,6 +2965,7 @@ async function updateSourceStatus(opts = {}) {
 
       card.hidden = false;
       if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = false;
+      if ($("detectedDownloadBtn")) $("detectedDownloadBtn").hidden = !($("screenCaptureCard") && $("screenCaptureCard").hidden);
       if (st) st.textContent = hasDrm ? (tOr("errDrm", "This stream is DRM-protected, so it can't be cast.")) : "";
       qSyncTrig("quality");
       if (mediaUrl) {
@@ -4102,6 +4104,61 @@ async function updateTuneSiteQualDisplay() {
     if (customInput) customInput.value = currentVal;
   }
 }
+
+function triggerHelperDownload(dlUrl, filename) {
+  const a = document.createElement("a");
+  a.href = dlUrl;
+  a.download = filename || "video.mp4";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 1000);
+}
+
+async function downloadMediaUrl({ url, pageUrl, title, quality, headers }) {
+  const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
+  const q = new URLSearchParams({
+    url: url || pageUrl || "",
+    title: title || "video",
+    quality: quality || "best",
+  });
+  if (pageUrl) q.set("page_url", pageUrl);
+  if (headers && typeof headers === "object" && Object.keys(headers).length) {
+    q.set("headers", JSON.stringify(headers));
+  }
+  if (tok) q.set("token", tok);
+  triggerHelperDownload(`${CONTROL}/download?${q.toString()}`, `${(title || "video").replace(/[^\w.-]+/g, "_")}.mp4`);
+}
+
+$("detectedDownloadBtn")?.addEventListener("click", async () => {
+  const tb = await activeTab();
+  const tabUrl = (tb && isHttpUrl(tb.url)) ? tb.url : "";
+  const det = tb && tb.id ? await browser.runtime.sendMessage({ cmd: "getDetected", tabId: tb.id }).catch(() => null) : null;
+  const pm = tb && tb.id ? await readPageMedia(tb.id).catch(() => null) : null;
+  if (pm && pm.drm) {
+    notify("DRM-protected stream — use Switch to Screen / Tab Cast -> Download Recording.", "err");
+    return;
+  }
+  let lr = { ladder: {} };
+  try {
+    if (tb && tb.id && !isSupported(tabUrl)) lr = await readPageLadder(tb.id).catch(() => ({ ladder: {} }));
+  } catch {}
+  const lad = effectivePageLadder(lr, tabUrl);
+  const rawSources = mergePlayerSources(((det && det.sources) || []).filter(s => s && isHttpUrl(s.url)), lr, tabUrl);
+  const pickedQ = (qCtx.quality && qCtx.quality.value) || "best";
+  const pickedH = pickedQ && pickedQ !== "best" && pickedQ !== "auto" ? qualityRank(pickedQ) : 0;
+  const pick = pickVideo({ sources: rawSources, ladder: lad, lr, pm, height: pickedH, score: prefScore });
+  let bestUrl = pick.url || tabUrl;
+  if (!bestUrl) { notify(t("noSourceFound") || "No downloadable media found", "err"); return; }
+  const title = (det && det.title) || (pm && pm.title) || (tb && tb.title) || "video";
+  await downloadMediaUrl({
+    url: normalizeMediaUrl(bestUrl),
+    pageUrl: tabUrl,
+    title,
+    quality: pickedQ,
+    headers: pick.headers || (rawSources[0] && rawSources[0].headers) || {},
+  });
+});
 
 $("detectedPlayBtn")?.addEventListener("click", async () => {
   const tb = await activeTab();
@@ -5251,6 +5308,23 @@ async function renderLibrary() {
         }
       });
       row.append(pb);
+      const db = qmk("button", "lib-dl-btn", "⬇");
+      db.title = "Download";
+      db.style.cssText = "padding:4px 7px; font-size:11px; cursor:pointer;";
+      db.addEventListener("click", () => {
+        const qVal = qSel ? qSel.value : "best";
+        const pick = entryPick(e, qVal);
+        const targetUrl = pick.url || e.page;
+        if (!targetUrl) { notify(t("noSourceFound") || "No downloadable source found", "err"); return; }
+        downloadMediaUrl({
+          url: normalizeMediaUrl(targetUrl),
+          pageUrl: e.page,
+          title: e.title || "video",
+          quality: qVal || "best",
+          headers: pick.headers || null,
+        });
+      });
+      row.append(db);
       const qb = qmk("button", "lib-plus-btn", "+");
       qb.title = tOr("addToQueue", "Add to Playlist / Queue");
       qb.addEventListener("click", () => addLibraryEntryToQueue(e, qb, qSel ? qSel.value : "best"));
@@ -5444,6 +5518,8 @@ function scRenderProgress(curSec = scState.savedSec, actualSec = null, paused = 
       aEl.textContent = "—";
     }
   }
+  const dlBtn = $("scDownloadBtn");
+  if (dlBtn) dlBtn.hidden = !(scState.savedSids.length > 0 || scState.uploadedChunks > 0);
   if (rBtn) rBtn.hidden = !!scState.activeSid || (!hasSaved && !(actualSec !== null && actualSec > 2));
   if (!scState.activeSid && hasSaved && actualSec !== null && Math.abs(actualSec - curSec) > 5) {
     const sb = $("scStatusBox");
@@ -5737,9 +5813,29 @@ async function scStartOnStream(stream, surgicalOn) {
   const vTrack = stream.getVideoTracks()[0], aTracks = stream.getAudioTracks();
   const vs = (vTrack && vTrack.getSettings && vTrack.getSettings()) || {};
   const capW = vs.width || 0, capH = vs.height || 0, capFps = Math.round(vs.frameRate || 30) || 30;
-  const boxW = surgicalOn ? (capW || scState.probe.vw || 0) : (scState.probe.rw || capW || 0);
-  const boxH = surgicalOn ? (capH || scState.probe.vh || 0) : (scState.probe.rh || capH || 0);
-  const effH = surgicalOn ? Math.max(capH, scState.probe.vh || 0) : (boxH || capH || 720);
+  const boxW = scState.probe.rw || capW || 0;
+  const boxH = scState.probe.rh || capH || 0;
+  const effH = Math.max(boxH || capH || 720, surgicalOn ? (scState.probe.vh || 0) : 0);
+  const renderCapQuality = (cw, ch, cf) => {
+    const pv = $("scProbeVal");
+    if (!pv) return;
+    const cTxt = (cw && ch) ? `${cw}×${ch}` : "unknown";
+    if (boxW > 0 && boxH > 0 && ch > 0 && boxH < ch) {
+      pv.textContent = `Video ${boxW}×${boxH} (${boxH}p) in ${cTxt} @${cf}fps`;
+    } else {
+      pv.textContent = `Video ${cTxt} (${ch}p) @${cf}fps`;
+    }
+  };
+  renderCapQuality(capW, capH, capFps);
+  setTimeout(() => {
+    if (!scState.activeSid || !vTrack || !vTrack.getSettings) return;
+    const s2 = vTrack.getSettings() || {};
+    if (s2.width && s2.height) {
+      scState.capW = s2.width;
+      scState.capH = s2.height;
+      renderCapQuality(s2.width, s2.height, Math.round(s2.frameRate || capFps) || capFps);
+    }
+  }, 600);
   const mime = scPickMime(aTracks.length > 0);
   const startRes = await call("/screen/start", {
     method: "POST",
@@ -5826,7 +5922,8 @@ async function scRunMethod(wantExt) {
       return;
     }
     if (useSurg && scState.tabId != null) {
-      await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: true, hideCursor: hideCur }).catch(() => {});
+      const sr = await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: true, hideCursor: hideCur }).catch(() => null);
+      if (sr && sr.rw && sr.rh) { scState.probe.rw = sr.rw; scState.probe.rh = sr.rh; }
     }
     await scStartOnStream(stream, useSurg);
     return;
@@ -5836,7 +5933,8 @@ async function scRunMethod(wantExt) {
     if (scState.tabId == null) return;
     if (!(await scEnsurePlaying())) return;
     if (useSurg) {
-      await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: true, hideCursor: hideCur }).catch(() => {});
+      const sr = await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: true, hideCursor: hideCur }).catch(() => null);
+      if (sr && sr.rw && sr.rh) { scState.probe.rw = sr.rw; scState.probe.rh = sr.rh; }
     }
     const res = await browser.runtime.sendMessage({ action: "getTabCaptureStreamId", tabId: scState.tabId }).catch(e => ({ ok: false, error: String(e) }));
     if (!(res && res.ok && res.streamId)) {
@@ -5845,13 +5943,31 @@ async function scRunMethod(wantExt) {
       if (s) s.textContent = "Tab Capture needs toolbar-icon click on tab, OR switch Method to Screen / Tab Picker.";
       return;
     }
-    const idealW = scState.probe.vw > 0 ? Math.max(1280, Math.min(3840, scState.probe.vw)) : 1920;
-    const idealH = scState.probe.vh > 0 ? Math.max(720, Math.min(2160, scState.probe.vh)) : 1080;
+    const targetW = scState.probe.vw > 0 ? Math.min(3840, scState.probe.vw) : 1280;
+    const targetH = scState.probe.vh > 0 ? Math.min(2160, scState.probe.vh) : 720;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: res.streamId } },
-        video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: res.streamId, maxWidth: idealW, maxHeight: idealH, maxFrameRate: 30 } },
-      });
+      let stream = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: res.streamId } },
+          video: {
+            mandatory: {
+              chromeMediaSource: "tab",
+              chromeMediaSourceId: res.streamId,
+              minWidth: targetW,
+              minHeight: targetH,
+              maxWidth: targetW,
+              maxHeight: targetH,
+              maxFrameRate: 30,
+            },
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: res.streamId } },
+          video: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: res.streamId, maxWidth: targetW, maxHeight: targetH, maxFrameRate: 30 } },
+        });
+      }
       await scStartOnStream(stream, useSurg);
     } catch (e) {
       if (useSurg) await browser.runtime.sendMessage({ action: "setSurgicalStage", tabId: scState.tabId, frameId: scState.probe.frameId || 0, enable: false }).catch(() => {});
@@ -5893,16 +6009,36 @@ async function scRunMethod(wantExt) {
   if (!scState.stopping && scState.activeSid && !scState.castFired) await scLaunchOutput();
 }
 
+async function scDownloadRecording() {
+  const sids = scState.savedSids.slice();
+  if (scState.activeSid && !sids.includes(scState.activeSid)) sids.push(scState.activeSid);
+  if (!sids.length) {
+    const sb = $("scStatusBox");
+    if (sb) sb.textContent = "No recorded segments yet.";
+    return;
+  }
+  const tok = authToken || ((await browser.storage.local.get(["token"])).token || "");
+  const q = new URLSearchParams({
+    sids: sids.join(","),
+    title: scState.title || "screen-recording",
+  });
+  if (tok) q.set("token", tok);
+  triggerHelperDownload(`${CONTROL}/screen/download?${q.toString()}`, `${(scState.title || "screen-recording").replace(/[^\w.-]+/g, "_")}.webm`);
+}
+
 $("scStratSelect")?.addEventListener("change", scSaveSiteConfig);
 $("scSurgicalCheck")?.addEventListener("change", scSaveSiteConfig);
 $("scHideCursorCheck")?.addEventListener("change", scSaveSiteConfig);
 $("scPlayBtn")?.addEventListener("click", () => scRunMethod(true));
 $("scCastBtn")?.addEventListener("click", () => scRunMethod(false));
 $("scResetBtn")?.addEventListener("click", scResetProgress);
+$("scDownloadBtn")?.addEventListener("click", scDownloadRecording);
 $("scStopBtn")?.addEventListener("click", () => scStop({ stopHelper: true }));
 $("scCloseBtn")?.addEventListener("click", () => {
   const card = $("screenCaptureCard");
   if (card) card.hidden = true;
+  if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = false;
+  if ($("detectedDownloadBtn")) $("detectedDownloadBtn").hidden = false;
   if (!scState.activeSid && scState.vidTimer) { clearInterval(scState.vidTimer); scState.vidTimer = null; }
 });
 
@@ -5919,9 +6055,13 @@ async function startScreenCast() {
     if (card) {
       if (!card.hidden && !scState.activeSid) {
         card.hidden = true;
+        if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = false;
+      if ($("detectedDownloadBtn")) $("detectedDownloadBtn").hidden = !($("screenCaptureCard") && $("screenCaptureCard").hidden);
         if (scState.vidTimer) { clearInterval(scState.vidTimer); scState.vidTimer = null; }
         return;
       }
+      if ($("detectedPlayBtn")) $("detectedPlayBtn").hidden = true;
+    if ($("detectedDownloadBtn")) $("detectedDownloadBtn").hidden = true;
       scState.tabId = tab && tab.id != null ? tab.id : null;
       scState.pageUrl = (tab && tab.url) || "";
       scState.title = (tab && tab.title) || "Tab / Screen Cast";
@@ -6005,7 +6145,7 @@ function playScreenRecordingInExtension(info) {
     const boxW = info.videoBoxW || 0;
     const boxH = info.videoBoxH || 0;
     let qTxt = "";
-    if (!info.surgical && boxW > 0 && boxH > 0 && capH > 0 && boxH < capH) {
+    if (boxW > 0 && boxH > 0 && capH > 0 && boxH < capH) {
       qTxt = `Video ${boxW}×${boxH} (${boxH}p) in ${capW}×${capH} screen · `;
     } else if (capW > 0 && capH > 0) {
       qTxt = `${capW}×${capH} (${capH}p) · `;
@@ -6090,6 +6230,7 @@ function playScreenRecordingInExtension(info) {
       since = 0;
       if (sb) {
         await waitUpdateEnd(sb);
+        try { sb.abort(); } catch {}
         if (sb.buffered.length > 0) {
           try { sb.timestampOffset = sb.buffered.end(sb.buffered.length - 1); } catch {}
         }
@@ -6146,6 +6287,8 @@ function playScreenRecordingInExtension(info) {
                 sb.appendBuffer(buf);
                 await waitUpdateEnd(sb);
               }
+            } else {
+              console.warn("MSE appendBuffer error:", err);
             }
           }
           since = Number.isFinite(nextSeq) ? nextSeq : since;

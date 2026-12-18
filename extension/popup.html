@@ -496,9 +496,10 @@
         </div>
         <div id="scStatusBox" class="muted" style="font-size:11px; margin-bottom:6px; line-height:1.3;">Ready to capture.</div>
         <div style="display:flex; flex-direction:column; gap:5px;">
-          <button id="scPlayBtn" type="button" class="btn-play-preview">▶ Play in Extension</button>
+          <button id="scPlayBtn" type="button" class="btn-play-preview">▶ Start Capture &amp; Play</button>
           <button id="scCastBtn" type="button" class="ghost" hidden>📡 Cast to Device</button>
           <button id="scResetBtn" type="button" class="ghost" hidden>↺ Reset to 0:00</button>
+          <button id="scDownloadBtn" type="button" class="ghost" hidden>⬇ Download Recording</button>
           <button id="scStopBtn" type="button" style="background:rgba(239,68,68,0.18); color:#fca5a5; border:1px solid rgba(239,68,68,0.45); border-radius:6px; padding:6px 10px; font-size:12px; font-weight:600; cursor:pointer;" hidden>■ Stop Capture</button>
         </div>
       </div>
@@ -522,6 +523,7 @@
       <button id="detectedPlayBtn" type="button" class="btn-play-preview" hidden>
         <span>▶</span> <span data-i18n="playInExtension">Play in Extension</span>
       </button>
+      <button id="detectedDownloadBtn" type="button" class="ghost" style="margin-top:6px;" hidden>⬇ Download</button>
       <button id="grantTabBtn" type="button" class="ghost" style="margin-top:6px;" hidden data-i18n="enableDetect">Enable source detection</button>
     </div>
     <!-- a stream address the user supplies; the cast button casts it instead of the page -->
