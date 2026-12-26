@@ -7,3 +7,16 @@ run = 'tr -d "\n" < "$HOME/.streaming-lan-cast/token" | pbcopy && echo "Token co
 [tasks.setup]
 description = "Set up this project's dev tools: register chrome-devtools-mcp with Claude Code"
 run = "claude mcp get chrome-devtools >/dev/null 2>&1 || claude mcp add chrome-devtools -- npx -y chrome-devtools-mcp@latest"
+
+# The helper is a login service of its own (installer/unix). These three only switch it, and work without Tilt.
+[tasks.start]
+description = "Start the installed helper service"
+run = "scripts/service.sh start"
+
+[tasks.stop]
+description = "Stop the helper until the next login (refuses while something is casting)"
+run = "scripts/service.sh stop"
+
+[tasks.status]
+description = "Is the helper running, and is anything casting? (exit 0 = running)"
+run = "scripts/service.sh status"
